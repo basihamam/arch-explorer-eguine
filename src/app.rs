@@ -1356,7 +1356,6 @@ impl ArchExplorer {
                         eprintln!("[Shortcuts] Yapıştırma işlemi başlatılıyor: {} öğe, hedef: {}, is_copy: {}", cb.paths.len(), target_dir, is_copy);
                         self.state.notify.info(format!("{} öğe yapıştırılıyor…", cb.paths.len()));
                         self.state.start_transfer(cb.paths, target_dir, is_copy);
-                        ctx.request_repaint();
                     } else {
                         eprintln!("[Shortcuts] Panoda yapıştırılacak dosya yok!");
                         self.state.notify.warning("Panoda yapıştırılacak dosya yok".into());
