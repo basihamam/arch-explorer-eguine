@@ -6,7 +6,6 @@ use crate::state::{AppState, NotifyKind};
 
 pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
     let c  = &t.colors;
-    let s  = &t.shape;
     let sp = &t.spacing;
 
     state.notify.tick();
@@ -14,27 +13,26 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
     if state.notify.items.is_empty() { return; }
 
     let screen = ctx.screen_rect();
-    let toast_w = 300.0;
-    let toast_h = 48.0;
-    let gap     = 8.0;
-    let margin  = 16.0;
-    // Durum çubuğunun (statusbar) üstünde kalacak şekilde hizala
-    let statusbar_h = t.layout.statusbar_height.max(28.0);
+    let toast_w = 320.0_f32;
+    let gap     = 10.0_f32;
+    let margin  = 20.0_f32;
+    // Durum çubuğunun (statusbar) üstünde zarifçe süzülecek şekilde mesafe
+    let statusbar_h = t.layout.statusbar_height.max(30.0);
     let mut current_bottom = screen.bottom() - statusbar_h - margin;
 
     let mut dismiss_idx: Option<usize> = None;
 
     for (i, notif) in state.notify.items.iter().enumerate() {
         let has_prog = notif.progress.is_some();
-        let cur_toast_h = if has_prog { 64.0_f32 } else { toast_h };
-        let y = current_bottom - cur_toast_h;
+        let est_h = if has_prog { 80.0_f32 } else { 62.0_f32 };
+        let y = current_bottom - est_h;
         current_bottom = y - gap;
 
-        let (icon_str, accent) = match notif.kind {
-            NotifyKind::Success => (super::icon(t, "success"), c.success()),
-            NotifyKind::Error   => (super::icon(t, "error"),   c.danger()),
-            NotifyKind::Warning => (super::icon(t, "warning"), c.warning()),
-            NotifyKind::Info    => (super::icon(t, "info"),    c.info()),
+        let (title, icon_str, accent) = match notif.kind {
+            NotifyKind::Success => ("Başarılı", super::icon(t, "success"), c.success()),
+            NotifyKind::Error   => ("Hata", super::icon(t, "error"),   c.danger()),
+            NotifyKind::Warning => ("Uyarı", super::icon(t, "warning"), c.warning()),
+            NotifyKind::Info    => ("Bilgi", super::icon(t, "info"),    c.info()),
         };
 
         // Fade out animasyonu
@@ -46,111 +44,139 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
             1.0
         };
 
-        egui::Area::new(Id::new(format!("toast_{}", i)))
-            .fixed_pos(Pos2::new(screen.right() - toast_w - margin, y))
+        // Slide in animasyonu (sağdan 20px süzülerek gelme)
+        let slide_offset = if elapsed < 180.0 {
+            (1.0 - (elapsed / 180.0)) * 20.0
+        } else {
+            0.0
+        };
+
+        let toast_x = screen.right() - toast_w - margin + slide_offset;
+
+        egui::Area::new(Id::new(format!("toast_card_{}", i)))
+            .fixed_pos(Pos2::new(toast_x, y))
             .order(Order::Tooltip)
             .show(ctx, |ui| {
-                let frame_resp = egui::Frame {
+                let frame = egui::Frame {
                     fill: Color32::from_rgba_unmultiplied(
                         c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
-                        (238.0 * alpha) as u8
+                        (246.0 * alpha) as u8
                     ),
-                    rounding: Rounding::same(s.radius_md),
+                    rounding: Rounding::same(12.0),
                     stroke: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(
-                        accent.r(), accent.g(), accent.b(), (130.0 * alpha) as u8
+                        accent.r(), accent.g(), accent.b(), (95.0 * alpha) as u8
                     )),
                     shadow: epaint::Shadow {
-                        offset: Vec2::new(0.0, 3.0),
-                        blur: 10.0,
+                        offset: Vec2::new(0.0, 5.0),
+                        blur: 16.0,
                         spread: 0.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (60.0 * alpha) as u8),
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (75.0 * alpha) as u8),
                     },
-                    inner_margin: Margin::symmetric(sp.md, sp.sm),
+                    inner_margin: Margin::symmetric(14.0, 10.0),
                     ..Default::default()
-                }
-                .show(ui, |ui| {
-                    ui.set_width(toast_w);
+                };
+
+                let frame_resp = frame.show(ui, |ui| {
+                    ui.set_width(toast_w - 28.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            // Sol tarafta renkli vurgu şeridi
-                            let strip_rect = Rect::from_min_size(
-                                ui.min_rect().min,
-                                Vec2::new(3.5, cur_toast_h - sp.sm * 2.0),
-                            );
+                            // 1. Şık Dairesel / Yuvarlatılmış İkon Rozeti (Icon Badge)
+                            let badge_size = 28.0;
+                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(badge_size), Sense::hover());
+                            // İkon rozetinin yumuşak renkli arka planı (tinted background)
                             ui.painter().rect_filled(
-                                strip_rect,
-                                Rounding::same(1.75),
-                                Color32::from_rgba_unmultiplied(
-                                    accent.r(), accent.g(), accent.b(), (210.0 * alpha) as u8
-                                ),
+                                badge_rect,
+                                Rounding::same(8.5),
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (45.0 * alpha) as u8)
+                            );
+                            // İnce kenarlık
+                            ui.painter().rect_stroke(
+                                badge_rect,
+                                Rounding::same(8.5),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (90.0 * alpha) as u8))
+                            );
+                            // Rozet içindeki parlak ikon
+                            ui.painter().text(
+                                badge_rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon_str,
+                                FontId::new(t.icons.size_md.max(14.0), FontFamily::Monospace),
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8)
                             );
 
-                            ui.add_space(sp.sm);
+                            ui.add_space(8.0);
 
-                            // Durum ikonu
-                            ui.label(
-                                RichText::new(icon_str)
-                                    .color(Color32::from_rgba_unmultiplied(
-                                        accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8
-                                    ))
-                                    .size(t.icons.size_md)
-                            );
+                            // 2. Metin Alanı (Başlık + Mesaj)
+                            let content_w = toast_w - 28.0 - badge_size - 8.0 - 24.0;
+                            ui.allocate_ui(Vec2::new(content_w, 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(title)
+                                            .color(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8))
+                                            .size(11.0)
+                                            .strong()
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&notif.message)
+                                                .color(Color32::from_rgba_unmultiplied(c.text_primary().r(), c.text_primary().g(), c.text_primary().b(), (235.0 * alpha) as u8))
+                                                .size(12.0)
+                                        ).wrap()
+                                    );
+                                });
+                            });
 
-                            // Mesaj metni (kapatma butonu için sağdan yer bırakarak)
-                            let msg_w = toast_w - sp.md * 2.0 - 52.0;
-                            ui.add_sized(
-                                [msg_w, 0.0],
-                                egui::Label::new(
-                                    RichText::new(&notif.message)
-                                        .color(Color32::from_rgba_unmultiplied(
-                                            c.text_primary().r(), c.text_primary().g(), c.text_primary().b(),
-                                            (255.0 * alpha) as u8
-                                        ))
-                                        .size(t.typography.size_sm)
-                                ).wrap()
-                            );
-
-                            // Sağ üst kapatma (×) butonu
-                            let close_resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new("×")
-                                        .color(Color32::from_rgba_unmultiplied(
-                                            c.text_secondary().r(), c.text_secondary().g(), c.text_secondary().b(),
-                                            (190.0 * alpha) as u8
-                                        ))
-                                        .size(13.0)
-                                        .strong()
-                                )
-                                .frame(false)
-                            );
-                            if close_resp.clicked() {
-                                dismiss_idx = Some(i);
-                            }
+                            // 3. Sağ Üst Minimal Kapatma Butonu (Hover Efektli)
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                if close_resp.hovered() {
+                                    ui.painter().circle_filled(
+                                        close_rect.center(),
+                                        9.0,
+                                        Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), (200.0 * alpha) as u8)
+                                    );
+                                }
+                                let close_color = if close_resp.hovered() {
+                                    c.text_primary()
+                                } else {
+                                    c.text_secondary()
+                                };
+                                ui.painter().text(
+                                    close_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::new(13.0, FontFamily::Proportional),
+                                    Color32::from_rgba_unmultiplied(close_color.r(), close_color.g(), close_color.b(), (200.0 * alpha) as u8)
+                                );
+                                if close_resp.clicked() {
+                                    dismiss_idx = Some(i);
+                                }
+                            });
                         });
 
-                        // İlerleme çubuğu ve yüzde
+                        // 4. İlerleme Çubuğu (Varsa)
                         if let Some(prog) = notif.progress {
-                            ui.add_space(3.0);
+                            ui.add_space(6.0);
                             let percent = (prog * 100.0).clamp(0.0, 100.0) as u32;
-                            let bar_w = toast_w - sp.md * 2.0;
-                            let bar_h = 4.0_f32;
+                            let bar_w = toast_w - 28.0;
+                            let bar_h = 4.5_f32;
 
                             ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w - 42.0, bar_h), Sense::hover());
-                                // Arka plan bar
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w - 44.0, bar_h), Sense::hover());
+                                // Arka plan oluğu
                                 ui.painter().rect_filled(
                                     rect,
-                                    Rounding::same(2.0),
-                                    Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), (180.0 * alpha) as u8),
+                                    Rounding::same(2.5),
+                                    Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), (200.0 * alpha) as u8),
                                 );
-                                // Doluluk barı
+                                // İlerleme dolgusu
                                 let fill_w = rect.width() * prog;
                                 if fill_w > 0.0 {
                                     let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, bar_h));
                                     ui.painter().rect_filled(
                                         fill_rect,
-                                        Rounding::same(2.0),
-                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (240.0 * alpha) as u8),
+                                        Rounding::same(2.5),
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8),
                                     );
                                 }
 
@@ -158,6 +184,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                                     RichText::new(format!("%{}", percent))
                                         .color(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8))
                                         .size(11.0)
+                                        .monospace()
                                         .strong()
                                 );
                             });
@@ -171,7 +198,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
             });
 
         // Animasyon için repaint
-        if alpha < 1.0 {
+        if alpha < 1.0 || elapsed < 180.0 {
             ctx.request_repaint();
         }
     }

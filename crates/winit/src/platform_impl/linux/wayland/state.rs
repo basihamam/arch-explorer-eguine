@@ -683,8 +683,44 @@ impl WinitState {
                 (None, None)
             }
         } else {
-            // Preview verilmediğinde boş/mor yüzey oluşturma; uygulamanın kendi egui rozeti tek başına çizilsin
-            (None, None)
+            // Preview verilmediğinde bile harici uygulamalara sürüklerken şık koyu temalı bir rozet göster
+            let width = 64usize;
+            let height = 64usize;
+            let stride = width * 4;
+            if let Ok(mut pool) = SlotPool::new(width * height * 4, &self.shm) {
+                if let Ok((buffer, canvas)) = pool.create_buffer(width as i32, height as i32, stride as i32, Format::Argb8888) {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let idx = (y * width + x) * 4;
+                            let rx = if x < 8 { 8 - x } else if x >= width - 8 { x - (width - 9) } else { 0 };
+                            let ry = if y < 8 { 8 - y } else if y >= height - 8 { y - (height - 9) } else { 0 };
+                            if rx * rx + ry * ry > 64 {
+                                continue;
+                            }
+                            let is_border = x <= 1 || x >= width - 2 || y <= 1 || y >= height - 2 || (rx * rx + ry * ry >= 45);
+                            if is_border {
+                                canvas[idx] = 250;     // B (sapphire accent)
+                                canvas[idx + 1] = 180; // G
+                                canvas[idx + 2] = 137; // R
+                                canvas[idx + 3] = 255; // A
+                            } else {
+                                canvas[idx] = 37;      // B (Catppuccin crust koyu arka plan)
+                                canvas[idx + 1] = 24;  // G
+                                canvas[idx + 2] = 24;  // R
+                                canvas[idx + 3] = 230; // A
+                            }
+                        }
+                    }
+                    buffer.attach_to(&icon_surface).ok();
+                    icon_surface.damage(0, 0, width as i32, height as i32);
+                    icon_surface.commit();
+                    (Some(icon_surface), Some(pool))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
         };
 
         if let Some(ref icon_surf) = icon_surf_opt {

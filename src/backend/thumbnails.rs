@@ -361,9 +361,9 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
     } else {
         // Görsel olmayan dosyalar için şık neon dosya/klasör kartı
         let (base_b, base_g, base_r) = if is_dir {
-            (40, 180, 240) // Amber klasör sarısı
+            (60, 200, 250) // Sıcak amber klasör sarısı
         } else {
-            (240, 100, 130) // Şık mor-mavi belge tonu
+            (250, 180, 137) // Şık Catppuccin safir/cam göbeği tonu
         };
 
         for y in 0..H {
@@ -388,11 +388,11 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
                     bgra[idx + 2] = base_r;
                     bgra[idx + 3] = 230;
                 } else {
-                    // Yarı saydam gövde
-                    bgra[idx] = (base_b as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 1] = (base_g as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 2] = (base_r as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 3] = 230;
+                    // Yarı saydam koyu tema gövdesi (Catppuccin crust)
+                    bgra[idx] = 37;
+                    bgra[idx + 1] = 24;
+                    bgra[idx + 2] = 24;
+                    bgra[idx + 3] = 235;
                 }
             }
         }

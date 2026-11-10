@@ -570,4 +570,27 @@ mod tests {
         assert_eq!(state.notify.items.len(), 3, "En fazla 3 aktif bildirim tutulmalı");
         assert_eq!(state.notify.items.last().unwrap().message, "Mesaj 4");
     }
+
+    #[test]
+    fn test_14_notifications_render_and_styling() {
+        use crate::state::AppState;
+        use crate::theme::types::AexTheme;
+
+        let mut state = AppState::new();
+        state.notify.info("1 dosya panoya kopyalandı".to_string());
+        state.notify.success("İşlem başarıyla tamamlandı".to_string());
+        state.notify.update_progress("transfer_1", "Dosyalar aktarılıyor...".to_string(), 0.65);
+
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {
+                crate::ui::notifications::render(ctx, &t, &mut state);
+            });
+        });
+
+        assert_eq!(state.notify.items.len(), 3);
+        assert!(state.notify.items[2].progress.is_some());
+    }
 }

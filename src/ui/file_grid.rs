@@ -2618,9 +2618,9 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
 
 pub fn spawn_native_drag(sources: &[String]) {
     if sources.is_empty() { return; }
-    // Wayland'e ek preview yüzeyi (sarı kare) vermiyoruz; uygulamamızın zarif egui cam rozeti çiziliyor.
-    // Böylece çift drag önizlemesi (sarı kare + rozet) oluşmaz!
-    winit::start_drag_files(sources.to_vec(), None);
+    // Wayland için dosyanın gerçek thumbnail'i veya şık koyu tema kartı önizlemesi üretilip verilir
+    let preview = crate::backend::thumbnails::generate_drag_preview_bgra(sources);
+    winit::start_drag_files(sources.to_vec(), preview);
 }
 
 /// Tek ikili (Single-binary) bünyesinde çalışan yerel Wayland & GTK drag-drop motoru
