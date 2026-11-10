@@ -504,4 +504,70 @@ mod tests {
         // Temizlik
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_12_breadcrumb_navigation_preserves_history_and_arrows() {
+        use crate::state::NavigationState;
+
+        let mut nav = NavigationState::new();
+        nav.current_path = "/home/lordblue".to_string();
+        nav.history = std::collections::VecDeque::from(vec!["/home/lordblue".to_string()]);
+        nav.history_idx = 0;
+
+        // Klasörlere derinlemesine git
+        nav.push("/home/lordblue/Downloads".to_string());
+        nav.push("/home/lordblue/Downloads/3D_Modeller".to_string());
+        assert_eq!(nav.history_idx, 2);
+        assert!(nav.can_go_back());
+        assert!(!nav.can_go_forward());
+
+        // Kullanıcı yukarıdaki yol çubuğundan (breadcrumb) "Downloads"a tıkladığında:
+        // Eski kod geçmişi silip öne ekliyordu (ileri oku devre dışı kalıyordu).
+        // navigate_breadcrumb ile geçmiş indeksi geri sarılır ve ileri oku aktif kalır!
+        nav.navigate_breadcrumb("/home/lordblue/Downloads".to_string());
+        assert_eq!(nav.current_path, "/home/lordblue/Downloads");
+        assert_eq!(nav.history_idx, 1);
+        assert!(nav.can_go_back(), "Geri oku aktif olmalı (/home/lordblue)");
+        assert!(nav.can_go_forward(), "İleri oku aktif olmalı (/home/lordblue/Downloads/3D_Modeller)");
+
+        // Tekrar breadcrumb'dan kök "/home/lordblue"ya tıklandığında:
+        nav.navigate_breadcrumb("/home/lordblue".to_string());
+        assert_eq!(nav.current_path, "/home/lordblue");
+        assert_eq!(nav.history_idx, 0);
+        assert!(!nav.can_go_back(), "En başta olduğu için geri pasif");
+        assert!(nav.can_go_forward(), "İleri aktif olmalı");
+
+        // Şimdi ileri okuna (go_forward) basıldığında Downloads'a geri dönebilmeli!
+        nav.go_forward();
+        assert_eq!(nav.current_path, "/home/lordblue/Downloads");
+        assert_eq!(nav.history_idx, 1);
+        assert!(nav.can_go_forward(), "Hala bir ileri adım daha var");
+
+        nav.go_forward();
+        assert_eq!(nav.current_path, "/home/lordblue/Downloads/3D_Modeller");
+        assert_eq!(nav.history_idx, 2);
+        assert!(!nav.can_go_forward());
+    }
+
+    #[test]
+    fn test_13_notify_toast_deduplication_and_limit() {
+        use crate::state::AppState;
+
+        let mut state = AppState::new();
+
+        // 1. Üç farklı bildirim ekle
+        state.notify.info("Mesaj 1".to_string());
+        state.notify.info("Mesaj 2".to_string());
+        state.notify.info("Mesaj 3".to_string());
+        assert_eq!(state.notify.items.len(), 3);
+
+        // 2. Aynı mesajı tekrar ekle (duplikasyon kontrolü)
+        state.notify.info("Mesaj 2".to_string());
+        assert_eq!(state.notify.items.len(), 3, "Aynı mesaj eklenince bildirim sayısı artmamalı");
+
+        // 3. 4. farklı bildirim ekle (ekranı kaplamamak için en fazla 3 bildirim tutulur)
+        state.notify.info("Mesaj 4".to_string());
+        assert_eq!(state.notify.items.len(), 3, "En fazla 3 aktif bildirim tutulmalı");
+        assert_eq!(state.notify.items.last().unwrap().message, "Mesaj 4");
+    }
 }

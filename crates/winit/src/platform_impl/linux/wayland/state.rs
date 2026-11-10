@@ -683,32 +683,8 @@ impl WinitState {
                 (None, None)
             }
         } else {
-            // Default pill card fallback
-            let width = 160;
-            let height = 36;
-            let stride = width * 4;
-            if let Ok(mut pool) = SlotPool::new(width * height * 4, &self.shm) {
-                if let Ok((buffer, canvas)) = pool.create_buffer(width as i32, height as i32, stride as i32, Format::Argb8888) {
-                    for (i, chunk) in canvas.chunks_exact_mut(4).enumerate() {
-                        let px = (i % width) as i32;
-                        let py = (i / width) as i32;
-                        let is_border = px < 2 || px >= width as i32 - 2 || py < 2 || py >= height as i32 - 2;
-                        if is_border {
-                            chunk[0] = 255; chunk[1] = 140; chunk[2] = 160; chunk[3] = 255;
-                        } else {
-                            chunk[0] = 240; chunk[1] = 85; chunk[2] = 120; chunk[3] = 210;
-                        }
-                    }
-                    buffer.attach_to(&icon_surface).ok();
-                    icon_surface.damage(0, 0, width as i32, height as i32);
-                    icon_surface.commit();
-                    (Some(icon_surface), Some(pool))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
+            // Preview verilmediğinde boş/mor yüzey oluşturma; uygulamanın kendi egui rozeti tek başına çizilsin
+            (None, None)
         };
 
         if let Some(ref icon_surf) = icon_surf_opt {

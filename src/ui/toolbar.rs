@@ -520,7 +520,7 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
                 if segments.is_empty() {
                     wants_edit = true;
                 } else {
-                    state.navigate(root_target);
+                    state.navigate_breadcrumb(root_target);
                 }
             }
             if root_resp.secondary_clicked() {
@@ -602,7 +602,7 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
 
                     if ell_resp.clicked() {
                         any_seg_clicked = true;
-                        state.navigate(jump_path);
+                        state.navigate_breadcrumb(jump_path);
                     }
                     if ell_resp.secondary_clicked() {
                         any_seg_clicked = true;
@@ -702,7 +702,7 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
                     if is_last {
                         wants_edit = true;
                     } else {
-                        state.navigate(nav_path);
+                        state.navigate_breadcrumb(nav_path);
                     }
                 }
                 if seg_resp.secondary_clicked() {

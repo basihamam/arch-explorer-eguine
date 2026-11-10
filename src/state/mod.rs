@@ -419,6 +419,56 @@ impl NavigationState {
         self.current_path != "/"
     }
 
+    /// Breadcrumb tıklandığında veya üst dizine geçildiğinde geçmişi akıllı yönet
+    pub fn navigate_breadcrumb(&mut self, path: String) {
+        let trimmed_target = path.trim_end_matches('/').to_string();
+        let trimmed_current = self.current_path.trim_end_matches('/').to_string();
+
+        if trimmed_target == trimmed_current {
+            return;
+        }
+
+        // 1. Önceki geçmişte bu yol var mı kontrol et (en son eşleşeni bul)
+        if let Some(pos) = self.history.iter().take(self.history_idx).rposition(|p| p.trim_end_matches('/') == trimmed_target) {
+            self.history_idx = pos;
+            self.current_path = self.history[pos].clone();
+            return;
+        }
+
+        // 2. İleri geçmişte bu yol var mı kontrol et
+        if self.history_idx + 1 < self.history.len() {
+            if let Some(offset) = self.history.iter().skip(self.history_idx + 1).position(|p| p.trim_end_matches('/') == trimmed_target) {
+                self.history_idx += 1 + offset;
+                self.current_path = self.history[self.history_idx].clone();
+                return;
+            }
+        }
+
+        // 3. Hedef yol mevcut konumun bir üst/ebeveyn klasörü ise:
+        // Kullanıcı yukarı veya geri gidiyor demektir!
+        // İleri geçmişi yok etmek yerine hedefi araya ekleyip history_idx'i oraya çekelim,
+        // böylece sağ ok (ileri) aktif kalır ve az önce çıkılan klasöre ileri ok ile dönülebilir!
+        let is_parent = if trimmed_target.is_empty() {
+            true
+        } else {
+            trimmed_current.starts_with(&trimmed_target)
+                && trimmed_current.get(trimmed_target.len()..).map_or(false, |s| s.starts_with('/'))
+        };
+
+        if is_parent {
+            self.history.insert(self.history_idx, path.clone());
+            self.current_path = path;
+            if self.history.len() > 100 {
+                self.history.pop_front();
+                self.history_idx = self.history_idx.saturating_sub(1);
+            }
+            return;
+        }
+
+        // 4. Tamamen bağımsız bir yeni dizine tıklandıysa standart push yap
+        self.push(path);
+    }
+
     /// Yeni path'e git — history'ye ekle, ileri geçmişi sil
     pub fn push(&mut self, path: String) {
         // İleri geçmişi sil
@@ -471,7 +521,7 @@ impl NavigationState {
             });
 
         if let Some(ref p) = parent {
-            self.push(p.clone());
+            self.navigate_breadcrumb(p.clone());
         }
         parent
     }
@@ -878,6 +928,23 @@ impl NotifyState {
     }
 
     fn push(&mut self, kind: NotifyKind, message: String, duration_ms: u64) {
+        // Eğer aynı mesaj zaten varsa süresini ve zamanını yenile (duplikasyon önleme)
+        if let Some(existing) = self.items.iter_mut().find(|n| n.message == message) {
+            existing.kind = kind;
+            existing.created = Instant::now();
+            existing.duration_ms = duration_ms;
+            return;
+        }
+
+        // Ekranda en fazla 3 aktif bildirim tut, fazlasını temizle
+        if self.items.len() >= 3 {
+            if let Some(pos) = self.items.iter().position(|n| n.progress.is_none()) {
+                self.items.remove(pos);
+            } else {
+                self.items.remove(0);
+            }
+        }
+
         self.items.push(NotifItem {
             id: None,
             kind,
@@ -1690,6 +1757,22 @@ impl AppState {
         self.tabs.active_mut().path = path.clone();
         self.tabs.active_mut().update_label();
         self.apply_dir_view_settings(&path);
+        self.selection.clear();
+        self.search.clear();
+        self.panels.close_context_menu();
+        if self.panels.active == ActivePanel::DevicesView {
+            self.panels.close();
+        }
+        self.dir.is_loading = false;
+        self.needs_reload = true;
+        self.sync_terminal_cwd();
+    }
+
+    pub fn navigate_breadcrumb(&mut self, path: String) {
+        self.nav.navigate_breadcrumb(path.clone());
+        self.tabs.active_mut().path = self.nav.current_path.clone();
+        self.tabs.active_mut().update_label();
+        self.apply_dir_view_settings(&self.nav.current_path.clone());
         self.selection.clear();
         self.search.clear();
         self.panels.close_context_menu();
