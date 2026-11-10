@@ -828,7 +828,11 @@ fn masonry_grid_item(
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
 
-    if state.drag.dragging && entry.is_dir && is_pointer_over {
+    let is_self_dragged = state.drag.sources.iter().any(|s| {
+        s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
+    });
+
+    if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
         state.drag.target_dir = Some(entry.path.clone());
         ui.painter().rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(2.5_f32, c.accent()));
         ui.painter().rect_filled(rect, Rounding::same(s.radius_md),
@@ -1282,7 +1286,11 @@ fn grid_item(
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
 
-    if state.drag.dragging && entry.is_dir && is_pointer_over {
+    let is_self_dragged = state.drag.sources.iter().any(|s| {
+        s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
+    });
+
+    if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
         state.drag.target_dir = Some(entry.path.clone());
         // Prominent glowing border & tint for drop target
         ui.painter().rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(2.5_f32, c.accent()));
@@ -1886,7 +1894,11 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     .map(|p| rect.contains(p))
                     .unwrap_or(false);
 
-                if state.drag.dragging && entry.is_dir && is_pointer_over {
+                let is_self_dragged = state.drag.sources.iter().any(|s| {
+                    s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
+                });
+
+                if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
                     state.drag.target_dir = Some(entry.path.clone());
                     // Highlighting for drop target
                     ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(2.0_f32, c.accent()));
@@ -2559,7 +2571,11 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             .map(|p| rect.contains(p))
                             .unwrap_or(false);
 
-                        if state.drag.dragging && entry.is_dir && is_pointer_over {
+                        let is_self_dragged = state.drag.sources.iter().any(|s| {
+                            s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
+                        });
+
+                        if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
                             state.drag.target_dir = Some(entry.path.clone());
                             ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(2.0_f32, c.accent()));
                             if ui.input(|i| i.pointer.any_released()) {

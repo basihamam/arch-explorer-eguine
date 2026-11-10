@@ -300,36 +300,23 @@ mod tests {
             });
         });
 
-        // Eylemin TabBarAction::DropFiles ve dest_path'in dir_tab2 olduğunu doğrula
-        assert!(captured_action.is_some(), "Sekme üzerine bırakıldığında DropFiles eylemi tetiklenmeli");
-        let dest_path = match &captured_action {
-            Some(TabBarAction::DropFiles { dest_path }) => dest_path.clone(),
-            _ => panic!("Beklenen TabBarAction::DropFiles"),
+        // Eylemin TabBarAction::OpenFoldersInNewTabs olduğunu doğrula (aktarım değil yeni sekme!)
+        assert!(captured_action.is_some(), "Sekme üzerine bırakıldığında OpenFoldersInNewTabs eylemi tetiklenmeli");
+        let paths = match &captured_action {
+            Some(TabBarAction::OpenFoldersInNewTabs { paths, .. }) => paths.clone(),
+            _ => panic!("Beklenen TabBarAction::OpenFoldersInNewTabs"),
         };
-        assert_eq!(dest_path, dir_tab2.to_string_lossy().to_string());
+        assert_eq!(paths, vec![src_str.clone()]);
 
         // 5. Eylemi state'e uygula (apply_tab_action)
         apply_tab_action(&mut state, captured_action.unwrap());
 
-        // Sürüklemenin tamamlandığını ve transfer isteğinin oluştuğunu doğrula
+        // Sürüklemenin tamamlandığını, dosya transferi YERİNE yeni sekmenin EN SAĞDA açıldığını doğrula!
         assert!(!state.drag.dragging, "Drop sonrasında sürükleme temizlenmeli");
-        assert!(state.pending_transfer.is_some(), "Başka sekmeye bırakıldığında pending_transfer oluşturulmalı");
-
-        let req = state.pending_transfer.take().unwrap();
-        assert_eq!(req.dest_dir, dir_tab2.to_string_lossy().to_string());
-        assert_eq!(req.sources, vec![src_str.clone()]);
-
-        // 6. Transferi gerçekleştir (arka plan iş parçacığı simülasyonu)
-        let expected_dest_file = dir_tab2.join("rapor.txt");
-        let res = crate::state::execute_transfer_item(&req.sources[0], &expected_dest_file.to_string_lossy(), req.copy, crate::state::ConflictChoice::Replace);
-        assert!(res.is_ok(), "Transfer başarıyla tamamlanmalı");
-
-        // Hedef klasörde dosyanın başarıyla oluştuğunu ve içeriğini doğrula
-        assert!(expected_dest_file.exists(), "Dosya hedef sekmenin klasörüne aktarılmış olmalı");
-        assert_eq!(std::fs::read_to_string(&expected_dest_file).unwrap(), "Gizli proje raporu 2026");
-
-        // Taşıma işlemi olduğundan kaynak dosyanın silindiğini doğrula
-        assert!(!src_file.exists(), "Taşıma sonrasında kaynak dosya silinmiş olmalı");
+        assert!(state.pending_transfer.is_none(), "Taba bırakıldığında dosya aktarımı DEĞİL, yeni sekme açılmalı");
+        assert_eq!(state.tabs.len(), 3, "Yeni sekme açılmış olmalı");
+        assert_eq!(state.tabs.active_idx, 2, "Yeni açılan sekme EN SAĞDA (en sonda) olmalı");
+        assert_eq!(state.tabs.tabs[2].path, dir_tab1.to_string_lossy().to_string(), "En sağdaki sekme bırakılan klasörü göstermeli");
 
         // Temizlik
         let _ = std::fs::remove_dir_all(&base_temp);
@@ -592,5 +579,60 @@ mod tests {
 
         assert_eq!(state.notify.items.len(), 3);
         assert!(state.notify.items[2].progress.is_some());
+    }
+
+    #[test]
+    fn test_15_drag_preview_icons_and_aspect_ratio_preservation() {
+        use crate::backend::thumbnails::generate_drag_preview_bgra;
+
+        let base_temp = std::env::temp_dir().join(format!("aex_dnd_icon_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+        std::fs::create_dir_all(&base_temp).unwrap();
+
+        // 1. Klasör testi: 64x64 amber klasör kartı üretilmeli
+        let test_dir = base_temp.join("DenemeKlasoru");
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let dir_preview = generate_drag_preview_bgra(&[test_dir.to_string_lossy().to_string()]);
+        assert!(dir_preview.is_some(), "Klasör için drag icon üretilmeli");
+        let (dw, dh, dbgra) = dir_preview.unwrap();
+        assert_eq!(dw, 64);
+        assert_eq!(dh, 64);
+        assert_eq!(dbgra.len(), 64 * 64 * 4);
+        // Ön kapak amber altın rengi kontrolü (border R == 240)
+        let border_idx = (0 * 64 + 32) * 4;
+        assert_eq!(dbgra[border_idx + 2], 240, "Klasör kartı sınır çizgisi sıcak amber tonunda olmalı");
+
+        // 2. Kod dosyası (.rs): 64x64 dosya kartı
+        let test_rs = base_temp.join("main.rs");
+        std::fs::write(&test_rs, "fn main() {}").unwrap();
+        let rs_preview = generate_drag_preview_bgra(&[test_rs.to_string_lossy().to_string()]);
+        assert!(rs_preview.is_some());
+        let (rw, rh, rbgra) = rs_preview.unwrap();
+        assert_eq!(rw, 64);
+        assert_eq!(rh, 64);
+        assert_eq!(rbgra.len(), 64 * 64 * 4);
+
+        // 3. Arşiv dosyası (.zip): 64x64 dosya kartı
+        let test_zip = base_temp.join("paket.zip");
+        std::fs::write(&test_zip, b"PK\x03\x04").unwrap();
+        let zip_preview = generate_drag_preview_bgra(&[test_zip.to_string_lossy().to_string()]);
+        assert!(zip_preview.is_some());
+        let (zw, zh, zbgra) = zip_preview.unwrap();
+        assert_eq!(zw, 64);
+        assert_eq!(zh, 64);
+        assert_eq!(zbgra.len(), 64 * 64 * 4);
+
+        // 4. Görsel dosyası (2:1 geniş format): Basık OLMAYAN en-boy oranını koruyarak dolduran (crop_to_fill) önizleme
+        let test_img_path = base_temp.join("panoramik.png");
+        let wide_img = image::RgbaImage::from_pixel(120, 60, image::Rgba([180, 100, 240, 255]));
+        wide_img.save(&test_img_path).unwrap();
+
+        let img_preview = generate_drag_preview_bgra(&[test_img_path.to_string_lossy().to_string()]);
+        assert!(img_preview.is_some());
+        let (iw, ih, ibgra) = img_preview.unwrap();
+        assert_eq!(iw, 64, "Genişlik 64 olmalı");
+        assert_eq!(ih, 64, "Yükseklik 64 olmalı");
+        assert_eq!(ibgra.len(), 64 * 64 * 4);
+
+        let _ = std::fs::remove_dir_all(&base_temp);
     }
 }

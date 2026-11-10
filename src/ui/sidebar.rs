@@ -241,7 +241,10 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
         .or_else(|| ui.ctx().pointer_hover_pos())
         .map(|p| item_rect.contains(p))
         .unwrap_or(false);
-    let is_drag_over = state.drag.dragging && pointer_over;
+    let is_self_dragged = state.drag.sources.iter().any(|s| {
+        s == &bm.path || std::path::Path::new(&bm.path).starts_with(std::path::Path::new(s))
+    });
+    let is_drag_over = state.drag.dragging && pointer_over && !is_self_dragged;
 
     // Smooth hover animation
     let bm_hov_id = Id::new(format!("bm_hov_{}", bm.path));
@@ -740,7 +743,14 @@ fn quick_item(
         .or_else(|| ui.ctx().pointer_hover_pos())
         .map(|p| rect.contains(p))
         .unwrap_or(false);
-    let is_drag_over = is_dragging && drop_target.is_some() && pointer_over_quick;
+    let is_self_dragged = if let Some(ref target) = drop_target {
+        state.drag.sources.iter().any(|s| {
+            s == target || std::path::Path::new(target.as_str()).starts_with(std::path::Path::new(s))
+        })
+    } else {
+        false
+    };
+    let is_drag_over = is_dragging && drop_target.is_some() && pointer_over_quick && !is_self_dragged;
 
     if is_drag_over {
         ui.painter().rect_filled(

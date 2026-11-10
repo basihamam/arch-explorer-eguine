@@ -2025,6 +2025,18 @@ impl ArchExplorer {
                 self.state.active_context_path()
             };
 
+            let pointer_pos = ctx.pointer_interact_pos()
+                .or_else(|| ctx.pointer_latest_pos())
+                .or_else(|| ctx.pointer_hover_pos())
+                .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+
+            let is_over_tab_bar = if let Some(p) = pointer_pos {
+                let tab_bar_rect = ctx.data_mut(|d| d.get_temp::<egui::Rect>(egui::Id::new("tab_bar_rect")));
+                tab_bar_rect.map_or_else(|| p.y < 76.0, |r| r.contains(p) || p.y <= r.bottom())
+            } else {
+                false
+            };
+
             let copy_mode = self.state.drag.copy_mode;
             let sources = if !paths.is_empty() {
                 paths.clone()
@@ -2036,28 +2048,56 @@ impl ArchExplorer {
             self.state.drag.last_drag_sources.clear();
             self.state.drag.last_drag_time = None;
 
-            // Sürüklenen dosya kendi bulunduğu klasöre bırakıldıysa (iptal / no-op): Asla kopya oluşturma!
-            let effective_sources: Vec<String> = sources.into_iter().filter(|s| {
-                let s_path = std::path::Path::new(s);
-                if let Some(parent) = s_path.parent() {
-                    let is_same_dir = match (parent.canonicalize(), std::path::Path::new(&target_dir).canonicalize()) {
-                        (Ok(p1), Ok(p2)) => p1 == p2,
-                        _ => parent.to_string_lossy().trim_end_matches('/') == target_dir.trim_end_matches('/'),
-                    };
-                    !is_same_dir
+            if is_over_tab_bar {
+                // Eğer bu sürükleme kendi uygulamamızdan geldiyse (is_internal_drag veya is_from_self),
+                // tab_bar.rs (egui) bu olayı zaten işleyip yeni sekmeyi açtı!
+                // Tekrar sekme açarak çift sekme (duplicate tab) oluşmasını engelle!
+                if is_internal_drag || is_from_self {
+                    log::info!("Files dropped onto TabBar from internal drag, already handled by tab_bar (no duplicate)");
                 } else {
-                    true
+                    // Sadece harici uygulamalardan (Nautilus, Dolphin, tarayıcı vb.) sekme çubuğuna bırakıldığında aç:
+                    log::info!("External files dropped onto TabBar, opening as new tabs at the end: {:?}", sources);
+                    for s in sources {
+                        let p = std::path::Path::new(&s);
+                        let target = if p.is_dir() {
+                            s.clone()
+                        } else if let Some(parent) = p.parent() {
+                            parent.to_string_lossy().to_string()
+                        } else {
+                            s.clone()
+                        };
+                        let name = std::path::Path::new(&target).file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| target.clone());
+                        self.state.open_in_new_tab_at_end(target);
+                        self.state.notify.info(format!("Yeni sekme açıldı: {}", name));
+                    }
                 }
-            }).collect();
-
-            if effective_sources.is_empty() {
-                log::info!("Drag dropped back to source directory, no-op");
-            } else {
-                let is_copy = if is_internal_drag { copy_mode } else { true };
-                log::info!("Files dropped into {} (copy={}): {:?}", target_dir, is_copy, effective_sources);
-                self.state.notify.info(format!("{} öğe aktarılıyor -> {}", effective_sources.len(), target_dir));
-                self.state.start_transfer_drag(effective_sources, target_dir, is_copy);
                 ctx.request_repaint();
+            } else {
+                // Sürüklenen dosya kendi bulunduğu klasöre bırakıldıysa (iptal / no-op): Asla kopya oluşturma!
+                let effective_sources: Vec<String> = sources.into_iter().filter(|s| {
+                    let s_path = std::path::Path::new(s);
+                    if let Some(parent) = s_path.parent() {
+                        let is_same_dir = match (parent.canonicalize(), std::path::Path::new(&target_dir).canonicalize()) {
+                            (Ok(p1), Ok(p2)) => p1 == p2,
+                            _ => parent.to_string_lossy().trim_end_matches('/') == target_dir.trim_end_matches('/'),
+                        };
+                        !is_same_dir
+                    } else {
+                        true
+                    }
+                }).collect();
+
+                if effective_sources.is_empty() {
+                    log::info!("Drag dropped back to source directory, no-op");
+                } else {
+                    let is_copy = if is_internal_drag { copy_mode } else { true };
+                    log::info!("Files dropped into {} (copy={}): {:?}", target_dir, is_copy, effective_sources);
+                    self.state.notify.info(format!("{} öğe aktarılıyor -> {}", effective_sources.len(), target_dir));
+                    self.state.start_transfer_drag(effective_sources, target_dir, is_copy);
+                    ctx.request_repaint();
+                }
             }
         }
 

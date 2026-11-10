@@ -16,7 +16,34 @@ pub enum TabBarAction {
 pub fn apply_tab_action(state: &mut AppState, action: TabBarAction) {
     match action {
         TabBarAction::DropFiles { dest_path } => {
-            state.drop_files_into_dir(dest_path);
+            // Taba bırakıldığında dosya aktarımı yapılmaz, yeni sekme olarak EN SAĞDA açılır!
+            let sources = state.drag.sources.clone();
+            state.drag.cancel();
+            state.drag.last_drag_sources.clear();
+            state.drag.last_drag_time = None;
+            if !sources.is_empty() {
+                for s in sources {
+                    let p = std::path::Path::new(&s);
+                    let target = if p.is_dir() {
+                        s.clone()
+                    } else if let Some(parent) = p.parent() {
+                        parent.to_string_lossy().to_string()
+                    } else {
+                        s.clone()
+                    };
+                    let name = std::path::Path::new(&target).file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| target.clone());
+                    state.open_in_new_tab_at_end(target);
+                    state.notify.info(format!("Yeni sekme açıldı: {}", name));
+                }
+            } else {
+                let name = std::path::Path::new(&dest_path).file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dest_path.clone());
+                state.open_in_new_tab_at_end(dest_path);
+                state.notify.info(format!("Yeni sekme açıldı: {}", name));
+            }
         }
         TabBarAction::OpenFoldersInNewTabs { pane_is_left, paths } => {
             let left_active = state.active_pane == PaneId::Left;
@@ -24,8 +51,22 @@ pub fn apply_tab_action(state: &mut AppState, action: TabBarAction) {
                 state.switch_active_pane();
             }
             state.drag.cancel();
+            state.drag.last_drag_sources.clear();
+            state.drag.last_drag_time = None;
             for folder_path in paths {
-                state.open_in_new_tab(folder_path);
+                let p = std::path::Path::new(&folder_path);
+                let target = if p.is_dir() {
+                    folder_path.clone()
+                } else if let Some(parent) = p.parent() {
+                    parent.to_string_lossy().to_string()
+                } else {
+                    folder_path.clone()
+                };
+                let name = std::path::Path::new(&target).file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| target.clone());
+                state.open_in_new_tab_at_end(target);
+                state.notify.info(format!("Yeni sekme açıldı: {}", name));
             }
         }
         TabBarAction::FocusPane { pane_is_left } => {
@@ -95,6 +136,7 @@ pub fn render_top_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         })
         .show(ctx, |ui| {
             ui.set_height(tab_h);
+            ui.ctx().data_mut(|d| d.insert_temp(Id::new("tab_bar_rect"), ui.max_rect()));
             render_tab_bar_ui(ui, t, state);
         });
 }
@@ -252,10 +294,10 @@ pub fn render_tab_half(
         ui.ctx().data_mut(|d| d.remove_temp::<(bool, usize, f64)>(Id::new("spring_loaded_tab_hover")));
     }
     let folder_sources: Vec<String> = if is_dragging {
-        drag_sources.into_iter().filter(|s| {
+        drag_sources.iter().filter(|s| {
             let p = std::path::Path::new(s);
             p.is_dir() || (s.starts_with("adb://") && (s.ends_with('/') || !s.split('/').last().unwrap_or("").contains('.')))
-        }).collect()
+        }).cloned().collect()
     } else {
         Vec::new()
     };
@@ -313,9 +355,21 @@ pub fn render_tab_half(
                 ui.painter().rect_stroke(rect, Rounding::ZERO, Stroke::new(1.5, c.accent()));
             }
 
-            // Drop release on tab
+            // Drop release on tab: Taba bırakıldığında dosya aktarımı yapılmaz, yeni sekme olarak EN SAĞDA açılır!
             if is_dragging && is_pointer_in_tab && ui.input(|i| i.pointer.any_released()) && action.is_none() {
-                *action = Some(TabBarAction::DropFiles { dest_path: tab.path.clone() });
+                let to_open = if !folder_sources.is_empty() {
+                    folder_sources.clone()
+                } else if !drag_sources.is_empty() {
+                    drag_sources.clone()
+                } else {
+                    vec![]
+                };
+                if !to_open.is_empty() {
+                    *action = Some(TabBarAction::OpenFoldersInNewTabs {
+                        pane_is_left: is_left,
+                        paths: to_open,
+                    });
+                }
                 ui.ctx().data_mut(|d| d.remove_temp::<(bool, usize, f64)>(Id::new("spring_loaded_tab_hover")));
             } else if is_drag_over && !(is_active_tab && is_pane_active) {
                 // Spring-loaded tab switch (~400ms hover)
@@ -855,11 +909,11 @@ mod tests {
                 let mut action = None;
                 // Render tab bar with pointer over first tab
                 render_tab_half(ui, &t, &state.tabs, true, true, 400.0, 34.0, &mut action);
-                assert!(action.is_some(), "DropFiles action should be triggered on drop release over tab");
-                if let Some(TabBarAction::DropFiles { dest_path }) = action {
-                    assert_eq!(dest_path, state.tabs.tabs[0].path);
+                assert!(action.is_some(), "OpenFoldersInNewTabs action should be triggered on drop release over tab");
+                if let Some(TabBarAction::OpenFoldersInNewTabs { paths, .. }) = action {
+                    assert_eq!(paths, vec!["/tmp/test.txt".to_string()]);
                 } else {
-                    panic!("Expected TabBarAction::DropFiles");
+                    panic!("Expected TabBarAction::OpenFoldersInNewTabs");
                 }
             });
         });

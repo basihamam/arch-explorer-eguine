@@ -669,9 +669,8 @@ impl WinitState {
             let stride = width * 4;
             if let Ok(mut pool) = SlotPool::new(width * height * 4, &self.shm) {
                 if let Ok((buffer, canvas)) = pool.create_buffer(width as i32, height as i32, stride as i32, Format::Argb8888) {
-                    if bgra.len() == width * height * 4 {
-                        canvas.copy_from_slice(&bgra);
-                    }
+                    let copy_len = bgra.len().min(canvas.len());
+                    canvas[..copy_len].copy_from_slice(&bgra[..copy_len]);
                     buffer.attach_to(&icon_surface).ok();
                     icon_surface.damage(0, 0, width as i32, height as i32);
                     icon_surface.commit();

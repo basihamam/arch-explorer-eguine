@@ -298,14 +298,14 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
     let mut loaded_img: Option<image::RgbaImage> = None;
     if let Some(jpeg) = get_thumbnail(first, ThumbQuality::Low) {
         if let Ok(dyn_img) = image::load_from_memory(&jpeg) {
-            loaded_img = Some(dyn_img.thumbnail_exact(W as u32, H as u32).to_rgba8());
+            loaded_img = Some(crop_to_fill(dyn_img, W as u32, H as u32).to_rgba8());
         }
     }
     if loaded_img.is_none() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") {
             if let Ok(dyn_img) = image::open(path) {
-                loaded_img = Some(dyn_img.thumbnail_exact(W as u32, H as u32).to_rgba8());
+                loaded_img = Some(crop_to_fill(dyn_img, W as u32, H as u32).to_rgba8());
             }
         }
     }
@@ -314,10 +314,6 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
     let mut bgra = vec![0u8; W * H * 4];
 
     if let Some(rgba) = loaded_img {
-        let (img_w, img_h) = rgba.dimensions();
-        let off_x = ((W as i32 - img_w as i32) / 2).max(0) as usize;
-        let off_y = ((H as i32 - img_h as i32) / 2).max(0) as usize;
-
         for y in 0..H {
             for x in 0..W {
                 let idx = (y * W + x) * 4;
@@ -340,30 +336,20 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
                     continue;
                 }
 
-                // Önizleme pikseli
-                if x >= off_x && x < off_x + img_w as usize && y >= off_y && y < off_y + img_h as usize {
-                    let ix = (x - off_x) as u32;
-                    let iy = (y - off_y) as u32;
-                    let p = rgba.get_pixel(ix, iy);
-                    let a = p[3] as f32 / 255.0;
-                    bgra[idx] = (p[2] as f32 * a) as u8;     // B (premultiplied)
-                    bgra[idx + 1] = (p[1] as f32 * a) as u8; // G
-                    bgra[idx + 2] = (p[0] as f32 * a) as u8; // R
-                    bgra[idx + 3] = p[3];                    // A
-                } else {
-                    bgra[idx] = 30;
-                    bgra[idx + 1] = 20;
-                    bgra[idx + 2] = 20;
-                    bgra[idx + 3] = 220;
-                }
+                let p = rgba.get_pixel(x as u32, y as u32);
+                let a = p[3] as f32 / 255.0;
+                bgra[idx] = (p[2] as f32 * a) as u8;     // B (premultiplied)
+                bgra[idx + 1] = (p[1] as f32 * a) as u8; // G
+                bgra[idx + 2] = (p[0] as f32 * a) as u8; // R
+                bgra[idx + 3] = p[3];                    // A
             }
         }
     } else {
         // Görsel olmayan dosyalar için şık neon dosya/klasör kartı
         let (base_b, base_g, base_r) = if is_dir {
-            (60, 200, 250) // Sıcak amber klasör sarısı
+            (40, 180, 240) // Amber klasör sarısı
         } else {
-            (250, 180, 137) // Şık Catppuccin safir/cam göbeği tonu
+            (240, 100, 130) // Şık mor-mavi belge tonu
         };
 
         for y in 0..H {
@@ -388,17 +374,16 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
                     bgra[idx + 2] = base_r;
                     bgra[idx + 3] = 230;
                 } else {
-                    // Yarı saydam koyu tema gövdesi (Catppuccin crust)
-                    bgra[idx] = 37;
-                    bgra[idx + 1] = 24;
-                    bgra[idx + 2] = 24;
-                    bgra[idx + 3] = 235;
+                    // Yarı saydam gövde
+                    bgra[idx] = (base_b as f32 * 0.25) as u8 + 15;
+                    bgra[idx + 1] = (base_g as f32 * 0.25) as u8 + 15;
+                    bgra[idx + 2] = (base_r as f32 * 0.25) as u8 + 15;
+                    bgra[idx + 3] = 230;
                 }
             }
         }
     }
 
-    // Çoklu seçim rozeti (+N badge)
     if count > 1 {
         let cx: i32 = 50;
         let cy: i32 = 50;

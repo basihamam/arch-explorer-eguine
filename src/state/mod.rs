@@ -1919,6 +1919,62 @@ impl AppState {
         self.sync_terminal_cwd();
     }
 
+    /// Yeni bir sekmeyi en sağda (listenin en sonunda) açar ve ona geçer
+    pub fn open_in_new_tab_at_end(&mut self, path: String) {
+        // Çift sekme koruması: En sağdaki sekme zaten bu yolu gösteriyorsa mükerrer sekme açma
+        if let Some(last_tab) = self.tabs.tabs.last() {
+            if last_tab.path == path {
+                let last_idx = self.tabs.tabs.len() - 1;
+                self.tabs.switch_to(last_idx);
+                self.needs_reload = true;
+                return;
+            }
+        }
+
+        // 1. Mevcut tab'ın state'ini kaydet
+        {
+            let tab = self.tabs.active_mut();
+            tab.path        = self.nav.current_path.clone();
+            tab.history     = self.nav.history.clone();
+            tab.history_idx = self.nav.history_idx;
+            tab.selection   = self.selection.selected.clone();
+            tab.search_query = self.search.query.clone();
+            tab.entries     = Some(self.dir.entries.clone());
+            tab.view_mode   = Some(self.view_mode.clone());
+            tab.view_scale  = Some(self.view_scale);
+            tab.media_grid_style = Some(self.media_grid_style);
+            tab.sort_by     = Some(self.dir.sort_by);
+            tab.sort_asc    = Some(self.dir.sort_asc);
+            tab.update_label();
+        }
+
+        // 2. Yeni tab'ı en sağa (listenin sonuna) ekle ve ona geç
+        self.tabs.new_tab_at_end(path.clone());
+        let new_idx = self.tabs.active_idx;
+        self.tabs.switch_to(new_idx);
+
+        // 3. Yeni tab'ın state'ini aktif navigation'a yükle
+        {
+            let tab = self.tabs.active();
+            self.nav.current_path = tab.path.clone();
+            self.nav.history      = tab.history.clone();
+            self.nav.history_idx  = tab.history_idx;
+            self.selection.selected = tab.selection.clone();
+            self.search.query     = tab.search_query.clone();
+            self.search.active    = !tab.search_query.is_empty();
+            self.dir.sort_by      = SortBy::Name;
+            self.dir.sort_asc     = true;
+        }
+
+        self.apply_dir_view_settings(&path);
+        self.tabs.active_mut().view_mode = Some(self.view_mode.clone());
+        self.tabs.active_mut().view_scale = Some(self.view_scale);
+        self.tabs.active_mut().media_grid_style = Some(self.media_grid_style);
+
+        self.needs_reload = true;
+        self.sync_terminal_cwd();
+    }
+
     pub fn close_current_tab(&mut self) {
         let idx = self.tabs.active_idx;
         if self.tabs.len() <= 1 { return; }
@@ -2801,6 +2857,11 @@ impl TabState {
     pub fn new_tab(&mut self, path: String) {
         self.tabs.insert(self.active_idx + 1, TabEntry::new(path));
         self.active_idx += 1;
+    }
+
+    pub fn new_tab_at_end(&mut self, path: String) {
+        self.tabs.push(TabEntry::new(path));
+        self.active_idx = self.tabs.len() - 1;
     }
 
     pub fn close_tab(&mut self, idx: usize) {
