@@ -1168,8 +1168,6 @@ impl eframe::App for ArchExplorer {
 
         if is_active {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
@@ -1570,7 +1568,7 @@ impl ArchExplorer {
 
         // ── Ana layout: sidebar | content | preview ──────────────────────
         let sidebar_resp = egui::SidePanel::left("sidebar")
-            .width_range(120.0..=300.0)
+            .width_range(120.0..=380.0)
             .default_width(t.layout.sidebar_width)
             .resizable(true)
             .show_separator_line(false)
@@ -1578,12 +1576,31 @@ impl ArchExplorer {
                 crate::ui::sidebar::render(ui, t, &mut self.state, &self.tx, &self.runtime);
             });
 
-        // Sidebar resizer kontrolü (şeffaf çoklu seçimi engellemek için)
+        // Sidebar resizer kontrolü (şeffaf çoklu seçimi engellemek için mandallama/latching)
         let sidebar_rect = sidebar_resp.response.rect;
         let is_primary_down = ctx.input(|i| i.pointer.primary_down());
         let press_origin = ctx.input(|i| i.pointer.press_origin());
-        let sidebar_is_resizing = is_primary_down && press_origin.map(|p| (p.x - sidebar_rect.right()).abs() < 16.0).unwrap_or(false);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("is_resizing_sidebar"), sidebar_is_resizing));
+
+        let resizing_sb_id = egui::Id::new("sidebar_resizing_in_progress");
+        let mut sidebar_is_resizing: bool = ctx.data_mut(|d| d.get_temp(resizing_sb_id).unwrap_or(false));
+
+        if is_primary_down {
+            if !sidebar_is_resizing {
+                if let Some(p) = press_origin {
+                    // Tıklama sol panelin sağ kenarı veya sol panelin sınırları içindeyse mandalla
+                    if (p.x - sidebar_rect.right()).abs() < 24.0 || sidebar_rect.contains(p) {
+                        sidebar_is_resizing = true;
+                    }
+                }
+            }
+        } else {
+            sidebar_is_resizing = false;
+        }
+
+        ctx.data_mut(|d| {
+            d.insert_temp(resizing_sb_id, sidebar_is_resizing);
+            d.insert_temp(egui::Id::new("is_resizing_sidebar"), sidebar_is_resizing);
+        });
 
         // ── Preview Auto Open / Close based on preview_mode ──────────────
         // Çoklu seçim veya rubber-band şeffaf seçim önizleme panelini KESİNLİKLE kapatmaz!

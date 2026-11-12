@@ -60,7 +60,8 @@ fn main() -> eframe::Result<()> {
     env_logger::Builder::from_default_env()
         .filter_level(log::LevelFilter::Info)
         .filter_module("wgpu_core", log::LevelFilter::Warn)
-        .filter_module("wgpu_hal", log::LevelFilter::Warn)
+        .filter_module("wgpu_hal", log::LevelFilter::Error)   // Mesa 26.2 Wayland present mode 1000361000 uyarısını sustur
+        .filter_module("egui_wgpu", log::LevelFilter::Error)  // Hyprland boştayken düşen kare uyarılarını sustur
         .filter_module("naga", log::LevelFilter::Warn)
         .init();
 

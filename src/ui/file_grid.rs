@@ -221,7 +221,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
-            let safe_left_margin = 0.0;
+            let safe_left_margin = 16.0;
             let safe_bottom_margin = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin).max(18.0) + 6.0;
             let safe_bg_rect = Rect::from_min_max(
                 Pos2::new(bg_rect.min.x + safe_left_margin, bg_rect.min.y),
@@ -263,7 +263,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview {
+            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -1376,7 +1376,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
-            let safe_left_margin = 0.0;
+            let safe_left_margin = 16.0;
             let safe_bottom_margin = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin).max(18.0) + 6.0;
             let safe_bg_rect = Rect::from_min_max(
                 Pos2::new(bg_rect.min.x + safe_left_margin, bg_rect.min.y),
@@ -1416,7 +1416,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview {
+            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -2251,7 +2251,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
 
             if is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
-                    if bg_rect.contains(origin) {
+                    if bg_rect.contains(origin) && origin.x > bg_rect.min.x + 16.0 {
                         let drag_delta = cur_pos - origin;
                         if drag_delta.length() > 4.0 {
                             let already_active = ui.ctx().data_mut(|d| d.get_temp::<Pos2>(rb_id).is_some());
@@ -2267,7 +2267,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview {
+            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);

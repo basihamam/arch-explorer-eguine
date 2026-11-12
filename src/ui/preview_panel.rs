@@ -914,11 +914,13 @@ fn render_text(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
             ..Default::default()
         }
         .show(ui, |ui| {
-            egui::ScrollArea::both()
+            ui.set_max_width(max_w);
+            egui::ScrollArea::vertical()
                 .id_source("preview_text_scroll_inner")
                 .max_height(avail_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width(max_w);
                     ui.add(
                         egui::Label::new(
                             RichText::new(content)

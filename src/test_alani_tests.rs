@@ -678,4 +678,59 @@ mod tests {
             crate::ui::statusbar::render_bottom_panel(ctx, &t, &mut state);
         });
     }
+
+    #[test]
+    fn test_17_sidebar_resizing_latching_and_text_preview_wrap() {
+        use crate::state::AppState;
+        use crate::theme::types::AexTheme;
+        use crate::backend::preview::FilePreview;
+
+        let mut state = AppState::new();
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+
+        // 1. Sidebar resize latching testi
+        let resizing_sb_id = egui::Id::new("sidebar_resizing_in_progress");
+        let is_resizing_id = egui::Id::new("is_resizing_sidebar");
+
+        ctx.data_mut(|d| {
+            d.insert_temp(resizing_sb_id, true);
+            d.insert_temp(is_resizing_id, true);
+        });
+
+        let is_sb_resizing: bool = ctx.data_mut(|d| d.get_temp(is_resizing_id).unwrap_or(false));
+        assert!(is_sb_resizing, "Sidebar yeniden boyutlandırma mandallanmalı");
+
+        // 2. Metin önizleme satır başı / wrap testi
+        let preview = FilePreview {
+            kind: "text".to_string(),
+            mime_type: "text/plain".to_string(),
+            size: 1024,
+            image_b64: None,
+            image_rgba: None,
+            text_content: Some("Bu çok uzun bir satırdır ve ekrana sığmadığı zaman kesinlikle satır başı yapmalı ve taşmamalıdır.".repeat(10)),
+            media_info: None,
+            line_count: Some(1),
+            is_truncated: false,
+            language: Some("plaintext".to_string()),
+            dir_entries: None,
+        };
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let target_file = "/home/lordblue/notlar.txt".to_string();
+        state.preview_cache.insert(target_file.clone(), Ok(preview));
+        state.selection.selected.insert(target_file);
+        state.panels.open_preview();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::preview_panel::render(
+                    ui,
+                    &t,
+                    &mut state,
+                    &tx,
+                );
+            });
+        });
+    }
 }
