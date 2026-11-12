@@ -779,10 +779,12 @@ fn masonry_grid_item(
             } else {
                 state.selection.select_only(entry.path.clone());
             }
+            state.set_action_paths("Seçildi", &[entry.path.clone()]);
         } else {
             let modifiers = ui.input(|i| i.modifiers);
             if !modifiers.ctrl && !modifiers.command && !modifiers.shift {
                 state.selection.clear();
+                state.last_action = None;
             }
         }
     }
@@ -794,6 +796,7 @@ fn masonry_grid_item(
         if clicked_on_item {
             if !state.selection.is_selected(&entry.path) {
                 state.selection.select_only(entry.path.clone());
+                state.set_action_paths("Seçildi", &[entry.path.clone()]);
             }
             state.panels.context_menu = Some(ContextMenuState {
                 x: pos.x,
@@ -1233,11 +1236,13 @@ fn grid_item(
             } else {
                 state.selection.select_only(entry.path.clone());
             }
+            state.set_action_paths("Seçildi", &[entry.path.clone()]);
         } else {
             // Clicked in empty cell margin -> clear selection (empty canvas click)
             let modifiers = ui.input(|i| i.modifiers);
             if !modifiers.ctrl && !modifiers.command && !modifiers.shift {
                 state.selection.clear();
+                state.last_action = None;
             }
         }
     }
@@ -1253,6 +1258,7 @@ fn grid_item(
         if clicked_on_item {
             if !state.selection.is_selected(&entry.path) {
                 state.selection.select_only(entry.path.clone());
+                state.set_action_paths("Seçildi", &[entry.path.clone()]);
             }
             state.panels.context_menu = Some(ContextMenuState {
                 x: pos.x, y: pos.y, target: Some(entry.clone()),
@@ -1850,8 +1856,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         } else {
                             state.selection.select_only(entry.path.clone());
                         }
+                        state.set_action_paths("Seçildi", &[entry.path.clone()]);
                     } else if !is_ctrl && !is_shift {
                         state.selection.clear();
+                        state.last_action = None;
                     }
                 }
 
@@ -1864,6 +1872,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     if clicked_on_item {
                         if !state.selection.is_selected_at(&entry.path, idx) {
                             state.selection.select_only(entry.path.clone());
+                            state.set_action_paths("Seçildi", &[entry.path.clone()]);
                         }
                         state.panels.context_menu = Some(ContextMenuState {
                             x: pos.x, y: pos.y, target: Some(entry.clone()),
@@ -2539,6 +2548,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             } else {
                                 state.selection.select_only(entry.path.clone());
                             }
+                            state.set_action_paths("Seçildi", &[entry.path.clone()]);
                         }
 
                         if resp.double_clicked() && !is_renaming {
@@ -2549,6 +2559,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             let pos = ui.ctx().pointer_interact_pos().unwrap_or_else(|| rect.center());
                             if !state.selection.is_selected(&entry.path) {
                                 state.selection.select_only(entry.path.clone());
+                                state.set_action_paths("Seçildi", &[entry.path.clone()]);
                             }
                             state.panels.context_menu = Some(ContextMenuState {
                                 x: pos.x, y: pos.y, target: Some(entry.clone()),

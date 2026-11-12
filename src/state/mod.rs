@@ -1103,7 +1103,7 @@ impl TerminalState {
     }
 
     pub fn toggle(&mut self, path: Option<String>) {
-        if self.open && path.is_none() {
+        if self.open {
             self.open = false;
         } else {
             self.open = true;
@@ -1494,6 +1494,7 @@ pub struct AppState {
     pub list_columns: ListViewColumns,
     pub perf_settings: PerfSettings,
     pub pending_transfer: Option<TransferRequest>,
+    pub last_action: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1635,6 +1636,7 @@ impl AppState {
             list_columns:             load_list_columns(),
             perf_settings:            load_perf_settings(),
             pending_transfer:         None,
+            last_action:              None,
         };
 
         let init_path = app_state.nav.current_path.clone();
@@ -1787,6 +1789,32 @@ impl AppState {
     pub fn open_terminal(&mut self, path: Option<String>) {
         let target = path.unwrap_or_else(|| self.active_pane_dir());
         self.terminal.open_with_path(target);
+    }
+
+    pub fn toggle_terminal(&mut self, path: Option<String>) {
+        if self.terminal.open {
+            self.terminal.close();
+        } else {
+            let target = path.unwrap_or_else(|| self.active_pane_dir());
+            self.terminal.open_with_path(target);
+        }
+    }
+
+    pub fn set_action_status(&mut self, action: &str, name: &str) {
+        self.last_action = Some(format!("{}: {}", action, name));
+    }
+
+    pub fn set_action_paths(&mut self, action: &str, paths: &[String]) {
+        if paths.is_empty() { return; }
+        let first_name = std::path::Path::new(&paths[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| paths[0].clone());
+        if paths.len() == 1 {
+            self.last_action = Some(format!("{}: {}", action, first_name));
+        } else {
+            self.last_action = Some(format!("{}: {} (+{} öğe)", action, first_name, paths.len() - 1));
+        }
     }
 
     /// Tab geçişi — mevcut tab'ın TAMAMI kaydedilir, yeni tab restore edilir
@@ -2558,7 +2586,15 @@ impl AppState {
                     self.select_paths_and_queue(target_paths);
                 }
             }
-            self.notify.success(format!("{} öğe başarıyla aktarıldı ({})", total_completed, dest_dir));
+            if total_completed > 0 {
+                let dest_name = std::path::Path::new(&dest_dir)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dest_dir.clone());
+                self.notify.success(format!("{} öğe başarıyla aktarıldı ({})", total_completed, dest_name));
+            } else {
+                self.notify.info("İşlem tamamlandı (aktarılan öğe yok)".into());
+            }
         } else {
             let item = diag.queue[diag.current_idx].clone();
             let ext = std::path::Path::new(&item.src_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -2604,7 +2640,15 @@ impl AppState {
                         self.select_paths_and_queue(target_paths);
                     }
                 }
-                self.notify.success(format!("{} öğe başarıyla aktarıldı ({})", total_completed, dest_dir));
+                if total_completed > 0 {
+                let dest_name = std::path::Path::new(&dest_dir)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dest_dir.clone());
+                self.notify.success(format!("{} öğe başarıyla aktarıldı ({})", total_completed, dest_name));
+            } else {
+                self.notify.info("İşlem tamamlandı (aktarılan öğe yok)".into());
+            }
             } else {
                 self.conflict_dialog = Some(diag);
             }

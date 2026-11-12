@@ -635,4 +635,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base_temp);
     }
+
+    #[test]
+    fn test_16_statusbar_action_indicator_and_terminal_toggle() {
+        use crate::state::AppState;
+        use crate::theme::types::AexTheme;
+
+        let mut state = AppState::new();
+
+        // 1. Terminal Toggle Testi: Tekrar tıklandığında terminal kapanmalı
+        assert!(!state.terminal.open);
+        state.toggle_terminal(Some("/home/lordblue".to_string()));
+        assert!(state.terminal.open, "Terminal açılmalı");
+        assert_eq!(state.terminal.cwd, "/home/lordblue");
+
+        // Tekrar tıklanınca kapanmalı
+        state.toggle_terminal(None);
+        assert!(!state.terminal.open, "Terminal tekrar tıklanınca kapanmalı");
+
+        // 2. Statusbar Eylem ve Dosya Adı Göstergesi
+        state.set_action_paths("Kopyalandı", &["/home/lordblue/resim.png".to_string()]);
+        assert_eq!(state.last_action, Some("Kopyalandı: resim.png".to_string()));
+
+        state.set_action_paths("Seçildi", &["/home/lordblue/kod.rs".to_string()]);
+        assert_eq!(state.last_action, Some("Seçildi: kod.rs".to_string()));
+
+        // Statusbar alt panel render testi
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            crate::ui::statusbar::render_bottom_panel(ctx, &t, &mut state);
+        });
+    }
 }

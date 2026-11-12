@@ -188,7 +188,7 @@ pub fn render(
             });
             quick_item(ui, t, state, icon(t, "terminal"), "Terminal", None, |s| {
                 let cur = s.active_context_path();
-                s.open_terminal(Some(cur));
+                s.toggle_terminal(Some(cur));
             });
 
             // Sidebar sağ border

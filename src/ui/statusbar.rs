@@ -37,7 +37,62 @@ pub fn render_bottom_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 
 fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let c  = &t.colors;
+    let s  = &t.shape;
     let sp = &t.spacing;
+    let bar_rect = ui.max_rect();
+
+    // ── En son gerçekleştirilen eylem ve ilgili öğe (Merkez Rozeti) ─────────
+    let action_text = if let Some(ref act) = state.last_action {
+        act.clone()
+    } else if state.selection.count() > 0 {
+        let sel_paths = state.selected_paths();
+        if !sel_paths.is_empty() {
+            let first_name = std::path::Path::new(&sel_paths[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| sel_paths[0].clone());
+            if sel_paths.len() == 1 {
+                format!("Seçildi: {}", first_name)
+            } else {
+                format!("Seçildi: {} (+{} öğe)", first_name, sel_paths.len() - 1)
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    if !action_text.is_empty() {
+        let max_chars = 46;
+        let display_text = if action_text.chars().count() > max_chars {
+            let truncated: String = action_text.chars().take(max_chars - 3).collect();
+            format!("{}...", truncated)
+        } else {
+            action_text
+        };
+
+        let font_id = FontId::new(t.typography.size_xs, FontFamily::Proportional);
+        let galley = ui.painter().layout_no_wrap(display_text, font_id, c.text_primary());
+        let pill_size = Vec2::new(galley.size().x + 16.0, (bar_rect.height() - 6.0).min(20.0));
+        let pill_rect = Rect::from_center_size(bar_rect.center(), pill_size);
+
+        ui.painter().rect_filled(
+            pill_rect,
+            Rounding::same(s.radius_sm.min(4.0)),
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 180),
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            Rounding::same(s.radius_sm.min(4.0)),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120)),
+        );
+        ui.painter().galley(
+            pill_rect.center() - galley.size() / 2.0,
+            galley,
+            c.text_primary(),
+        );
+    }
 
     ui.horizontal_centered(|ui| {
         let total = state.dir.entries.len();

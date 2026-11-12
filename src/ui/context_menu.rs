@@ -115,6 +115,7 @@ pub fn render(
                         if ctx_item(ui, t, icon(t, "cut"), "Cut", Some("Ctrl+X")).ctx_act() {
                             let count = selected.len();
                             crate::backend::clipboard::clipboard_cut(selected.clone()).ok();
+                            state.set_action_paths("Kesildi", &selected);
                             state.notify.info(format!("{} öğe panoya kesildi", count));
                             state.panels.close_context_menu();
                         }
@@ -127,6 +128,7 @@ pub fn render(
                         if ctx_item(ui, t, icon(t, "copy"), "Copy", Some("Ctrl+C")).ctx_act() {
                             let count = selected.len();
                             crate::backend::clipboard::clipboard_copy(selected.clone()).ok();
+                            state.set_action_paths("Kopyalandı", &selected);
                             state.notify.info(format!("{} öğe panoya kopyalandı", count));
                             state.panels.close_context_menu();
                         }
@@ -153,6 +155,7 @@ pub fn render(
                                 if !is_copy {
                                     let _ = crate::backend::clipboard::clipboard_clear();
                                 }
+                                state.set_action_paths("Yapıştırıldı", &cb.paths);
                                 state.start_transfer(cb.paths, p, is_copy);
                             }
                             state.panels.close_context_menu();

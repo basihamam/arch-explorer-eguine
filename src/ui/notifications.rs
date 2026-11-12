@@ -14,7 +14,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
     if state.notify.items.is_empty() { return; }
 
     let screen = ctx.screen_rect();
-    let toast_w = 310.0_f32;
+    let toast_w = 320.0_f32;
     let gap     = 8.0_f32;
     let margin  = 16.0_f32;
     // Durum çubuğunun (statusbar) üstünde kalacak şekilde hizala
@@ -63,7 +63,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                     ),
                     rounding: Rounding::same(s.radius_md),
                     stroke: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(
-                        accent.r(), accent.g(), accent.b(), (120.0 * alpha) as u8
+                        c.border().r(), c.border().g(), c.border().b(), (140.0 * alpha) as u8
                     )),
                     shadow: epaint::Shadow {
                         offset: Vec2::new(0.0, 3.0),
@@ -92,8 +92,8 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 
                             ui.add_space(sp.xs);
 
-                            // Mesaj metni (kapatma butonu için sağdan yer bırakarak wrap)
-                            let msg_w = toast_w - sp.md * 2.0 - 54.0;
+                            // Mesaj metni (kapatma butonu için sağdan 24px güvenli alan bırakarak wrap)
+                            let msg_w = toast_w - sp.md * 2.0 - 52.0;
                             ui.add_sized(
                                 [msg_w, 0.0],
                                 egui::Label::new(
@@ -102,34 +102,9 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                                             c.text_primary().r(), c.text_primary().g(), c.text_primary().b(),
                                             (255.0 * alpha) as u8
                                         ))
-                                        .size(t.typography.size_sm)
+                                        .font(FontId::new(t.typography.size_sm, FontFamily::Proportional))
                                 ).wrap()
                             );
-
-                            // Sağ üst kapatma (×) butonu
-                            let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                            if close_resp.hovered() {
-                                ui.painter().circle_filled(
-                                    close_rect.center(),
-                                    9.0,
-                                    Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), (200.0 * alpha) as u8)
-                                );
-                            }
-                            let close_color = if close_resp.hovered() {
-                                c.text_primary()
-                            } else {
-                                c.text_secondary()
-                            };
-                            ui.painter().text(
-                                close_rect.center(),
-                                Align2::CENTER_CENTER,
-                                "×",
-                                FontId::new(13.0, FontFamily::Proportional),
-                                Color32::from_rgba_unmultiplied(close_color.r(), close_color.g(), close_color.b(), (200.0 * alpha) as u8)
-                            );
-                            if close_resp.clicked() {
-                                dismiss_idx = Some(i);
-                            }
                         });
 
                         // İlerleme çubuğu ve yüzde
@@ -161,7 +136,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                                 ui.label(
                                     RichText::new(format!("%{}", percent))
                                         .color(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * alpha) as u8))
-                                        .size(11.0)
+                                        .font(FontId::new(11.0, FontFamily::Proportional))
                                         .strong()
                                 );
                             });
@@ -169,22 +144,49 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                     });
                 });
 
-                // Sol tarafta kartın boyuna tam oturan zarif dikey renkli şerit
                 let frame_rect = frame_resp.response.rect;
-                let strip_h = (frame_rect.height() - 10.0).max(12.0);
+
+                // Sol tarafta kartın boyuna tam oturan zarif dikey renkli şerit
+                let strip_h = (frame_rect.height() - 8.0).max(12.0);
                 let strip_rect = Rect::from_min_size(
-                    Pos2::new(frame_rect.left() + 2.5, frame_rect.top() + 5.0),
+                    Pos2::new(frame_rect.left() + 2.0, frame_rect.top() + 4.0),
                     Vec2::new(3.5, strip_h),
                 );
                 ui.painter().rect_filled(
                     strip_rect,
                     Rounding::same(1.75),
                     Color32::from_rgba_unmultiplied(
-                        accent.r(), accent.g(), accent.b(), (220.0 * alpha) as u8
+                        accent.r(), accent.g(), accent.b(), (230.0 * alpha) as u8
                     ),
                 );
 
-                if frame_resp.response.clicked() {
+                // Sağ üst köşeye sabitlenmiş minimal kapatma (×) butonu
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(frame_rect.right() - 14.0, frame_rect.top() + 14.0),
+                    Vec2::splat(18.0),
+                );
+                let close_resp = ui.interact(close_rect, Id::new(format!("toast_close_{}", i)), Sense::click());
+                if close_resp.hovered() {
+                    ui.painter().circle_filled(
+                        close_rect.center(),
+                        8.0,
+                        Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), (200.0 * alpha) as u8)
+                    );
+                }
+                let close_color = if close_resp.hovered() {
+                    c.text_primary()
+                } else {
+                    c.text_secondary()
+                };
+                ui.painter().text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::new(13.0, FontFamily::Proportional),
+                    Color32::from_rgba_unmultiplied(close_color.r(), close_color.g(), close_color.b(), (200.0 * alpha) as u8)
+                );
+
+                if close_resp.clicked() || frame_resp.response.clicked() {
                     dismiss_idx = Some(i);
                 }
             });

@@ -1286,6 +1286,7 @@ impl ArchExplorer {
                 if !paths.is_empty() {
                     let count = paths.len();
                     crate::backend::clipboard::clipboard_copy(paths.clone()).ok();
+                    self.state.set_action_paths("Kopyalandı", &paths);
                     self.state.notify.info(format!("{} öğe kopyalandı", count));
                 }
             }
@@ -1301,6 +1302,7 @@ impl ArchExplorer {
                 if !paths.is_empty() {
                     let count = paths.len();
                     crate::backend::clipboard::clipboard_cut(paths.clone()).ok();
+                    self.state.set_action_paths("Kesildi", &paths);
                     self.state.notify.info(format!("{} öğe kesildi", count));
                 }
             }
@@ -1354,6 +1356,7 @@ impl ArchExplorer {
                             let _ = crate::backend::clipboard::clipboard_clear();
                         }
                         eprintln!("[Shortcuts] Yapıştırma işlemi başlatılıyor: {} öğe, hedef: {}, is_copy: {}", cb.paths.len(), target_dir, is_copy);
+                        self.state.set_action_paths("Yapıştırıldı", &cb.paths);
                         self.state.notify.info(format!("{} öğe yapıştırılıyor…", cb.paths.len()));
                         self.state.start_transfer(cb.paths, target_dir, is_copy);
                     } else {
@@ -1416,6 +1419,7 @@ impl ArchExplorer {
                                     .unwrap_or_else(|| visible_entries[0].path.clone());
                                 self.state.selection.select_range(&visible_entries, &anchor, &target_path, i.modifiers.ctrl);
                             } else {
+                                self.state.set_action_paths("Seçildi", &[target_path.clone()]);
                                 self.state.selection.select_only(target_path);
                             }
                         }
