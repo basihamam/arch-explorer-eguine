@@ -41,8 +41,19 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let sp = &t.spacing;
     let bar_rect = ui.max_rect();
 
-    // ── En son gerçekleştirilen eylem ve ilgili öğe (Merkez Rozeti) ─────────
-    let action_text = if let Some(ref act) = state.last_action {
+    // ── En son gerçekleştirilen eylem ve ilgili öğe (Merkez Göstergesi) ────
+    let action_text = if state.drag.dragging && !state.drag.sources.is_empty() {
+        let first_name = std::path::Path::new(&state.drag.sources[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| state.drag.sources[0].clone());
+        let mode = if state.drag.copy_mode { "Kopyalanıyor" } else { "Sürükleniyor" };
+        if state.drag.sources.len() == 1 {
+            format!("{}: {}", mode, first_name)
+        } else {
+            format!("{}: {} (+{} öğe)", mode, first_name, state.drag.sources.len() - 1)
+        }
+    } else if let Some(ref act) = state.last_action {
         act.clone()
     } else if state.selection.count() > 0 {
         let sel_paths = state.selected_paths();
@@ -64,7 +75,7 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     };
 
     if !action_text.is_empty() {
-        let max_chars = 46;
+        let max_chars = 50;
         let display_text = if action_text.chars().count() > max_chars {
             let truncated: String = action_text.chars().take(max_chars - 3).collect();
             format!("{}...", truncated)
@@ -73,24 +84,15 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         };
 
         let font_id = FontId::new(t.typography.size_xs, FontFamily::Proportional);
-        let galley = ui.painter().layout_no_wrap(display_text, font_id, c.text_primary());
-        let pill_size = Vec2::new(galley.size().x + 16.0, (bar_rect.height() - 6.0).min(20.0));
-        let pill_rect = Rect::from_center_size(bar_rect.center(), pill_size);
+        let text_color = if state.drag.dragging { c.accent() } else { c.text_primary() };
 
-        ui.painter().rect_filled(
-            pill_rect,
-            Rounding::same(s.radius_sm.min(4.0)),
-            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 180),
-        );
-        ui.painter().rect_stroke(
-            pill_rect,
-            Rounding::same(s.radius_sm.min(4.0)),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120)),
-        );
-        ui.painter().galley(
-            pill_rect.center() - galley.size() / 2.0,
-            galley,
-            c.text_primary(),
+        // Arka plan kutusu tamamen kaldırıldı; metin doğrudan merkezde temizce süzülüyor
+        ui.painter().text(
+            bar_rect.center(),
+            Align2::CENTER_CENTER,
+            display_text,
+            font_id,
+            text_color,
         );
     }
 

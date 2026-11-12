@@ -1607,7 +1607,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                     let lru_id = egui::Id::new("list_thumb_lru_keys");
                                     let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
                                     lru.push_back(th_key);
-                                    while lru.len() > 300 {
+                                    while lru.len() > 120 {
                                         if let Some(old_key) = lru.pop_front() {
                                             d.remove::<egui::TextureHandle>(egui::Id::new(&old_key));
                                         }
@@ -3436,11 +3436,11 @@ fn draw_grid_thumbnail(
             d.remove::<(egui::ColorImage, String)>(
                 egui::Id::new(format!("traw_{}", k)));
 
-            // LRU texture memory management: keep max 300 textures in egui memory
+            // LRU texture memory management: keep max 120 textures in egui memory
             let lru_id = egui::Id::new("grid_thumb_lru_keys");
             let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
             lru.push_back(k.clone());
-            while lru.len() > 300 {
+            while lru.len() > 120 {
                 if let Some(old_key) = lru.pop_front() {
                     d.remove::<egui::TextureHandle>(egui::Id::new(&old_key));
                 }

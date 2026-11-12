@@ -922,6 +922,11 @@ impl ArchExplorer {
                     if self.state.preview_loading.as_deref() == Some(&path) {
                         self.state.preview_loading = None;
                     }
+                    if self.state.preview_cache.len() >= 50 {
+                        if let Some(k) = self.state.preview_cache.keys().next().cloned() {
+                            self.state.preview_cache.remove(&k);
+                        }
+                    }
                     self.state.preview_cache.insert(path, result);
                 }
                 BackendMsg::GitStatusLoaded(status) => {

@@ -660,9 +660,20 @@ mod tests {
         state.set_action_paths("Seçildi", &["/home/lordblue/kod.rs".to_string()]);
         assert_eq!(state.last_action, Some("Seçildi: kod.rs".to_string()));
 
-        // Statusbar alt panel render testi
+        // 3. Drag durumunda statusbar göstergesi
+        state.drag.dragging = true;
+        state.drag.copy_mode = false;
+        state.drag.sources = vec!["/home/lordblue/belge.pdf".to_string()];
+        
         let ctx = egui::Context::default();
         let t = AexTheme::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            crate::ui::statusbar::render_bottom_panel(ctx, &t, &mut state);
+        });
+
+        // Copy mode drag
+        state.drag.copy_mode = true;
+        state.drag.sources.push("/home/lordblue/muzik.mp3".to_string());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             crate::ui::statusbar::render_bottom_panel(ctx, &t, &mut state);
         });
