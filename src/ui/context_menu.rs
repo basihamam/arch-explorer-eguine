@@ -863,6 +863,7 @@ pub fn try_create_dir_or_elevate(state: &mut AppState, dir_path: String) {
                 args: vec!["-p".to_string(), dir_path],
                 reload: true,
                 auth_type: None,
+                step: 1,
             });
             state.pending_root_wrong = false;
         } else {
@@ -920,6 +921,7 @@ pub fn try_create_file_or_elevate(state: &mut AppState, file_path: String) {
                 args: vec![file_path],
                 reload: true,
                 auth_type: None,
+                step: 1,
             });
             state.pending_root_wrong = false;
         } else {
@@ -1057,6 +1059,7 @@ pub(crate) fn try_delete_or_elevate(state: &mut AppState, paths: Vec<String>, pe
                         args: vec!["-c".to_string(), full_cmd],
                         reload: true,
                         auth_type: None,
+                        step: 1,
                     });
                     state.pending_root_wrong = false;
                     return;
@@ -1101,6 +1104,7 @@ pub(crate) fn try_delete_or_elevate(state: &mut AppState, paths: Vec<String>, pe
             args,
             reload: true,
             auth_type: None,
+            step: 1,
         });
         state.pending_root_wrong = false;
     } else {

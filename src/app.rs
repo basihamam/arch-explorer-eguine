@@ -172,6 +172,7 @@ impl ArchExplorer {
                 args: vec![],
                 reload: true,
                 auth_type: Some("become_root".to_string()),
+                step: 1,
             });
             app.state.pending_root_wrong = false;
         }
@@ -873,6 +874,7 @@ impl ArchExplorer {
                             args: vec![path.clone()],
                             reload: true,
                             auth_type: Some(format!("dir_access:{}", path)),
+                            step: 1,
                         });
                         self.state.pending_root_wrong = false;
                     }
@@ -1027,8 +1029,10 @@ impl ArchExplorer {
                     }
                 }
                 BackendMsg::RootAuthDone { success, message, reload } => {
+                    self.state.root_auth_loading = false;
                     if success {
                         self.state.notify.success(message);
+                        self.state.is_root_active = true;
                         if reload {
                             self.state.refresh();
                         }
@@ -1037,9 +1041,11 @@ impl ArchExplorer {
                     }
                     self.state.pending_root_auth = None;
                     self.state.pending_root_wrong = false;
+                    self.state.root_auth_password.clear();
                 }
                 BackendMsg::RootAuthWrongPassword => {
                     self.state.pending_root_wrong = true;
+                    self.state.root_auth_loading = false;
                 }
                 BackendMsg::PreviewLoaded { path, result } => {
                     if self.state.preview_loading.as_deref() == Some(&path) {
@@ -1174,6 +1180,7 @@ impl ArchExplorer {
                         args: vec![path.clone()],
                         reload: true,
                         auth_type: Some(format!("dir_access:{}", path)),
+                        step: 1,
                     });
                     sw.state.pending_root_wrong = false;
                 }
@@ -1299,8 +1306,10 @@ impl ArchExplorer {
                 }
             }
             BackendMsg::RootAuthDone { success, message, reload } => {
+                sw.state.root_auth_loading = false;
                 if success {
                     sw.state.notify.success(message);
+                    sw.state.is_root_active = true;
                     if reload {
                         sw.state.refresh();
                     }
@@ -1309,9 +1318,11 @@ impl ArchExplorer {
                 }
                 sw.state.pending_root_auth = None;
                 sw.state.pending_root_wrong = false;
+                sw.state.root_auth_password.clear();
             }
             BackendMsg::RootAuthWrongPassword => {
                 sw.state.pending_root_wrong = true;
+                sw.state.root_auth_loading = false;
             }
             BackendMsg::PreviewLoaded { path, result } => {
                 if sw.state.preview_loading.as_deref() == Some(&path) {
@@ -3233,36 +3244,49 @@ fn render_root_auth_dialog(
     let sp = &t.spacing;
 
     let screen = ctx.screen_rect();
-    let pw = 460.0_f32;
-    let ph = 240.0_f32;
+    let pw = 500.0_f32;
+    let ph = 310.0_f32;
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
-    let pass_id = Id::new("root_auth_pass");
     let show_id = Id::new("root_auth_show");
+    let foc_step2_id = Id::new("root_pw_foc_step2");
 
     egui::Area::new(Id::new("root_auth_backdrop"))
         .fixed_pos(screen.min).order(Order::Background)
         .show(ctx, |ui| {
-            ui.painter().rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 140));
+            ui.painter().rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
             let r = ui.allocate_rect(screen, Sense::click());
             let click_pos = ctx.input(|i| i.pointer.interact_pos());
             if r.clicked() && click_pos.map(|p| !d_rect.contains(p) && p.y > 36.0).unwrap_or(false) {
                 state.pending_root_auth = None;
                 state.pending_root_wrong = false;
+                state.root_auth_password.clear();
+                state.root_auth_loading = false;
                 ctx.data_mut(|d| {
-                    d.remove::<String>(pass_id);
-                    d.remove::<bool>(Id::new("root_pw_foc"));
+                    d.remove::<bool>(foc_step2_id);
                 });
             }
         });
 
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.pending_root_auth = None;
+        state.pending_root_wrong = false;
+        state.root_auth_password.clear();
+        state.root_auth_loading = false;
+        ctx.data_mut(|d| {
+            d.remove::<bool>(foc_step2_id);
+        });
+        return;
+    }
+
+    let current_step = req.step;
     let wrong = state.pending_root_wrong;
-    let mut password: String = if wrong {
-        ctx.data_mut(|d| d.get_temp(pass_id).unwrap_or_default())
-    } else {
-        String::new()
-    };
+    let is_loading = state.root_auth_loading;
     let mut show_pw: bool = ctx.data_mut(|d| d.get_temp(show_id).unwrap_or(false));
+    let mut advance_to_step_2 = false;
+    let mut go_back_to_step_1 = false;
+    let mut cancel = false;
+    let mut submit = false;
 
     egui::Area::new(Id::new("root_auth_dialog"))
         .fixed_pos(d_rect.min)
@@ -3273,296 +3297,473 @@ fn render_root_auth_dialog(
                 rounding: Rounding::same(s.radius_lg),
                 stroke: Stroke::new(1.0_f32, c.border()),
                 inner_margin: Margin::same(sp.lg),
-                shadow: epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 100) },
+                shadow: epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 120) },
                 ..Default::default()
             }.show(ui, |ui| {
                 ui.set_width(pw - sp.lg * 2.0);
 
+                // ── Titlebar ───────────────────────────────────────────────
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("🔐 Root Authentication").color(c.accent()).size(t.typography.size_base).strong());
+                    ui.label(RichText::new("🛡️ Root & Yönetici Doğrulaması").color(c.accent()).size(t.typography.size_base).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("✕").clicked() {
-                            state.pending_root_auth = None;
-                            state.pending_root_wrong = false;
-                            ctx.data_mut(|d| {
-                                d.remove::<String>(pass_id);
-                                d.remove::<bool>(Id::new("root_pw_foc"));
-                            });
+                            cancel = true;
                         }
                     });
                 });
+
                 ui.add_space(sp.xs);
-                ui.label(RichText::new(&req.title).color(c.text_secondary()).size(t.typography.size_xs));
 
-                if wrong {
-                    ui.add_space(sp.xs);
-                    ui.label(RichText::new("Yanlış şifre — tekrar deneyin").color(c.danger()).size(t.typography.size_xs));
-                }
-
-                ui.add_space(sp.md);
-
-                let mut submit = false;
+                // ── Stepped Breadcrumb / Indicator ─────────────────────────
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Password:").color(c.text_primary()).size(t.typography.size_sm));
-                    ui.add_space(sp.xs);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut password)
-                            .password(!show_pw)
-                            .desired_width(260.0)
-                            .hint_text("Sudo password…")
-                    );
-                    let foc_id = Id::new("root_pw_foc");
-                    let foc: bool = ui.ctx().data_mut(|d| d.get_temp(foc_id).unwrap_or(false));
-                    if !foc {
-                        resp.request_focus();
-                        ui.ctx().data_mut(|d| d.insert_temp(foc_id, true));
-                    }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        submit = true;
-                    }
+                    let s1_active = current_step == 1;
+                    let s2_active = current_step >= 2;
+
+                    // Adım 1 rozeti
+                    let s1_bg = if s1_active { c.bg_surface1() } else { c.bg_surface0() };
+                    let s1_stroke = if s1_active { Stroke::new(1.0_f32, c.accent()) } else { Stroke::NONE };
+                    egui::Frame {
+                        fill: s1_bg,
+                        rounding: Rounding::same(s.radius_sm),
+                        stroke: s1_stroke,
+                        inner_margin: Margin::symmetric(sp.sm, sp.xs),
+                        ..Default::default()
+                    }.show(ui, |ui| {
+                        if s2_active {
+                            ui.label(RichText::new("✓ 1. Hedef ve Risk Onayı").color(c.success()).size(t.typography.size_xs).strong());
+                        } else {
+                            ui.label(RichText::new("❶ 1. Güvenlik ve Hedef Onayı").color(if s1_active { c.accent() } else { c.text_secondary() }).size(t.typography.size_xs).strong());
+                        }
+                    });
+
+                    ui.label(RichText::new("➔").color(c.text_hint()).size(t.typography.size_xs));
+
+                    // Adım 2 rozeti
+                    let s2_bg = if s2_active { c.bg_surface1() } else { c.bg_surface0() };
+                    let s2_stroke = if s2_active { Stroke::new(1.0_f32, c.accent()) } else { Stroke::NONE };
+                    egui::Frame {
+                        fill: s2_bg,
+                        rounding: Rounding::same(s.radius_sm),
+                        stroke: s2_stroke,
+                        inner_margin: Margin::symmetric(sp.sm, sp.xs),
+                        ..Default::default()
+                    }.show(ui, |ui| {
+                        ui.label(RichText::new("❷ 2. Sudo Parolası").color(if s2_active { c.accent() } else { c.text_hint() }).size(t.typography.size_xs).strong());
+                    });
                 });
 
+                ui.add_space(sp.sm);
+                ui.separator();
                 ui.add_space(sp.xs);
-                ui.checkbox(&mut show_pw, RichText::new("Show password").color(c.text_hint()).size(t.typography.size_xs));
 
-                ui.add_space(sp.lg);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Authenticate").color(Color32::WHITE).size(t.typography.size_sm))
-                            .fill(c.accent())
-                            .rounding(Rounding::same(s.radius_sm))).clicked()
+                if current_step == 1 {
+                    // ═════════════════════════════════════════════════════════
+                    // ADIM 1: GÜVENLİK VE HEDEF ANALİZİ / ONAYI
+                    // ═════════════════════════════════════════════════════════
+                    egui::Frame {
+                        fill: c.bg_surface0(),
+                        rounding: Rounding::same(s.radius_sm),
+                        stroke: Stroke::new(1.0_f32, c.border()),
+                        inner_margin: Margin::same(sp.md),
+                        ..Default::default()
+                    }.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(ref atype) = req.auth_type {
+                            if let Some(target_dir) = atype.strip_prefix("dir_access:") {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("📁 Hedef Klasör:").color(c.text_secondary()).size(t.typography.size_sm).strong());
+                                    ui.label(RichText::new(target_dir).color(c.accent()).size(t.typography.size_sm).monospace());
+                                });
+                                ui.add_space(sp.xs);
+                                ui.label(RichText::new("Bu dizin sistem izinleriyle korunmaktadır. İçeriğini görüntülemek için geçici root yetkisi istenmektedir.")
+                                    .color(c.text_primary()).size(t.typography.size_xs));
+                            } else if atype == "become_root" {
+                                ui.label(RichText::new("⚡ Oturum Düzeyinde Root Yetkisi").color(c.accent()).size(t.typography.size_sm).strong());
+                                ui.add_space(sp.xs);
+                                ui.label(RichText::new("Tüm dosya işlemlerinin bu oturum süresince yönetici haklarıyla yapılması talep edildi.")
+                                    .color(c.text_primary()).size(t.typography.size_xs));
+                            } else {
+                                ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_sm));
+                            }
+                        } else if req.cmd == "rm" {
+                            ui.label(RichText::new("🗑️ Korumalı Dosyaları Silme / Çöp Kutusu").color(c.danger()).size(t.typography.size_sm).strong());
+                            ui.add_space(sp.xs);
+                            ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_xs));
+                            if req.args.len() > 1 {
+                                ui.label(RichText::new(format!("İşlem görecek dosya/klasör sayısı: {}", req.args.len().saturating_sub(1)))
+                                    .color(c.text_secondary()).size(t.typography.size_xs));
+                            }
+                        } else {
+                            ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_sm));
+                            ui.label(RichText::new(format!("Komut: {} {:?}", req.cmd, req.args)).color(c.text_hint()).size(t.typography.size_xs).monospace());
+                        }
+                    });
+
+                    ui.add_space(sp.sm);
+                    // Güvenlik uyarısı
+                    egui::Frame {
+                        fill: c.warning().linear_multiply(0.12_f32),
+                        rounding: Rounding::same(s.radius_sm),
+                        stroke: Stroke::new(1.0_f32, c.warning().linear_multiply(0.5_f32)),
+                        inner_margin: Margin::symmetric(sp.md, sp.xs),
+                        ..Default::default()
+                    }.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("⚠️").size(t.typography.size_sm));
+                            ui.label(RichText::new("Sistem dosyalarında yetkilendirme işlemi geri alınamaz değişiklikler yapabilir. Devam etmek için şifre adımına geçiniz.")
+                                .color(c.text_primary()).size(t.typography.size_xs));
+                        });
+                    });
+
+                    ui.add_space(sp.lg);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Onayla ve Şifreye İlerle ➔").color(Color32::WHITE).size(t.typography.size_sm).strong())
+                                .fill(c.accent())
+                                .rounding(Rounding::same(s.radius_sm))).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                advance_to_step_2 = true;
+                            }
+                            ui.add_space(sp.sm);
+                            if ui.add(egui::Button::new(RichText::new("Vazgeç").color(c.text_secondary()).size(t.typography.size_sm))
+                                .fill(c.bg_surface0())
+                                .rounding(Rounding::same(s.radius_sm))).clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+                } else {
+                    // ═════════════════════════════════════════════════════════
+                    // ADIM 2: YÖNETİCİ (SUDO) ŞİFRE GİRİŞİ
+                    // ═════════════════════════════════════════════════════════
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Hedef:").color(c.text_secondary()).size(t.typography.size_xs));
+                        let summary = if let Some(ref atype) = req.auth_type {
+                            if let Some(td) = atype.strip_prefix("dir_access:") {
+                                td.to_string()
+                            } else {
+                                req.title.clone()
+                            }
+                        } else {
+                            req.title.clone()
+                        };
+                        ui.label(RichText::new(summary).color(c.accent()).size(t.typography.size_xs).monospace());
+                    });
+
+                    if wrong {
+                        ui.add_space(sp.xs);
+                        egui::Frame {
+                            fill: c.danger().linear_multiply(0.15_f32),
+                            rounding: Rounding::same(s.radius_sm),
+                            stroke: Stroke::new(1.0_f32, c.danger()),
+                            inner_margin: Margin::symmetric(sp.md, sp.xs),
+                            ..Default::default()
+                        }.show(ui, |ui| {
+                            ui.label(RichText::new("🚫 Hatalı şifre — lütfen tekrar deneyiniz!").color(c.danger()).size(t.typography.size_xs).strong());
+                        });
+                    }
+
+                    ui.add_space(sp.sm);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sudo Parolası:").color(c.text_primary()).size(t.typography.size_sm));
+                        ui.add_space(sp.xs);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.root_auth_password)
+                                .password(!show_pw)
+                                .desired_width(280.0)
+                                .hint_text("Sudo parolanızı yazın…")
+                        );
+                        let foc: bool = ui.ctx().data_mut(|d| d.get_temp(foc_step2_id).unwrap_or(false));
+                        if !foc {
+                            resp.request_focus();
+                            ui.ctx().data_mut(|d| d.insert_temp(foc_step2_id, true));
+                        }
+                        if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                            || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                         {
                             submit = true;
                         }
-                        ui.add_space(sp.sm);
-                        if ui.add(egui::Button::new(RichText::new("Cancel").color(c.text_secondary()).size(t.typography.size_sm))
-                            .fill(c.bg_surface0())
-                            .rounding(Rounding::same(s.radius_sm))).clicked()
-                        {
-                            state.pending_root_auth = None;
-                            state.pending_root_wrong = false;
-                            ctx.data_mut(|d| {
-                                d.remove::<String>(pass_id);
-                                d.remove::<bool>(Id::new("root_pw_foc"));
-                            });
-                        }
                     });
-                });
 
-                if submit && !password.is_empty() {
-                    let pw_clone = password.clone();
-                    let tx_clone = tx.clone();
-                    let req_clone = req.clone();
-                    let show_hidden = state.dir.show_hidden;
+                    ui.add_space(sp.xs);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut show_pw, RichText::new("Şifreyi göster").color(c.text_hint()).size(t.typography.size_xs));
+                        ui.add_space(sp.md);
+                        ui.checkbox(&mut state.root_auth_remember_session, RichText::new("Bu oturum boyunca yetkiyi hatırla").color(c.text_secondary()).size(t.typography.size_xs));
+                    });
 
-                    std::thread::spawn(move || {
-                        use std::io::Write;
-                        use std::process::{Command, Stdio};
-
-                        // Özel durum: Dizin erişimi için root yetkisi
-                        if let Some(ref atype) = req_clone.auth_type {
-                            if atype == "become_root" {
-                                // Sudo doğrulaması
-                                let mut test_child = match Command::new("sudo")
-                                    .args(["-S", "true"])
-                                    .stdin(Stdio::piped())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::piped())
-                                    .spawn()
-                                {
-                                    Ok(c) => c,
-                                    Err(e) => {
-                                        tx_clone.send(BackendMsg::RootAuthDone { success: false, message: format!("Spawn failed: {}", e), reload: false }).ok();
-                                        return;
-                                    }
-                                };
-                                if let Some(mut stdin) = test_child.stdin.take() {
-                                    let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
-                                }
-                                if let Ok(out) = test_child.wait_with_output() {
-                                    if out.status.success() {
-                                        crate::backend::fs_ops::set_root_password(pw_clone.clone());
-                                        tx_clone.send(BackendMsg::RootAuthDone {
-                                            success: true,
-                                            message: "Root yetkileri oturum için aktif edildi".to_string(),
-                                            reload: req_clone.reload,
-                                        }).ok();
-                                    } else {
-                                        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                                        if stderr.to_lowercase().contains("incorrect password")
-                                            || stderr.to_lowercase().contains("try again")
-                                            || stderr.to_lowercase().contains("yanlış")
-                                        {
-                                            tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
-                                        } else {
-                                            tx_clone.send(BackendMsg::RootAuthDone {
-                                                success: false,
-                                                message: format!("Yetkilendirme başarısız: {}", stderr.trim()),
-                                                reload: false,
-                                            }).ok();
-                                        }
-                                    }
-                                }
-                                return;
-                            } else if let Some(target_dir) = atype.strip_prefix("dir_access:") {
-                                match crate::backend::fs_ops::list_directory_with_sudo(target_dir.to_string(), show_hidden, &pw_clone) {
-                                    Ok(listing) => {
-                                        // Şifre doğru! Oturum boyunca hatırla ki alt klasörlere de rahatça girilsin
-                                        crate::backend::fs_ops::set_root_password(pw_clone.clone());
-                                        tx_clone.send(BackendMsg::DirectoryLoaded(listing)).ok();
-                                        tx_clone.send(BackendMsg::RootAuthDone {
-                                            success: true,
-                                            message: format!("Yetki sağlandı: {}", target_dir),
-                                            reload: false,
-                                        }).ok();
-                                        return;
-                                    }
-                                    Err(err) if err == "WRONG_PASSWORD" => {
-                                        tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
-                                        return;
-                                    }
-                                    Err(e) => {
-                                        tx_clone.send(BackendMsg::RootAuthDone {
-                                            success: false,
-                                            message: format!("Dizin okunamadı: {}", e),
-                                            reload: false,
-                                        }).ok();
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Genel sudo komutu çalıştırma
-                        let is_large_rm = req_clone.cmd == "rm" && req_clone.args.len() > 500;
-                        let run_result = if is_large_rm {
-                            let flag = if req_clone.args.first().map_or(false, |a| a.starts_with('-')) {
-                                Some(req_clone.args[0].clone())
+                    ui.add_space(sp.md);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let submit_btn_label = if is_loading {
+                                "⏳ Doğrulanıyor…"
                             } else {
-                                None
+                                "Yetkilendir ve Uygula"
                             };
-                            let files = if flag.is_some() { &req_clone.args[1..] } else { &req_clone.args[..] };
-                            let mut all_err = String::new();
-                            let mut success = true;
-
-                            for chunk in files.chunks(500) {
-                                let mut sub_args = vec!["-S".to_string(), req_clone.cmd.clone()];
-                                if let Some(ref f) = flag {
-                                    sub_args.push(f.clone());
-                                }
-                                sub_args.extend_from_slice(chunk);
-
-                                let mut child = match Command::new("sudo")
-                                    .args(&sub_args)
-                                    .stdin(Stdio::piped())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::piped())
-                                    .spawn()
-                                {
-                                    Ok(c) => c,
-                                    Err(e) => {
-                                        all_err = format!("Spawn failed: {}", e);
-                                        success = false;
-                                        break;
-                                    }
-                                };
-                                if let Some(mut stdin) = child.stdin.take() {
-                                    let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
-                                }
-                                match child.wait_with_output() {
-                                    Ok(out) => {
-                                        if !out.status.success() {
-                                            all_err = String::from_utf8_lossy(&out.stderr).to_string();
-                                            success = false;
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        all_err = e.to_string();
-                                        success = false;
-                                        break;
-                                    }
-                                }
+                            let can_submit = !is_loading && !state.root_auth_password.is_empty();
+                            let submit_btn = ui.add_enabled(
+                                can_submit,
+                                egui::Button::new(RichText::new(submit_btn_label).color(Color32::WHITE).size(t.typography.size_sm).strong())
+                                    .fill(if can_submit { c.accent() } else { c.bg_surface0() })
+                                    .rounding(Rounding::same(s.radius_sm))
+                            );
+                            if submit_btn.clicked() {
+                                submit = true;
                             }
-                            if success { Ok(()) } else { Err(all_err) }
-                        } else {
-                            let mut child = match Command::new("sudo")
-                                .args(["-S", &req_clone.cmd])
-                                .args(&req_clone.args)
-                                .stdin(Stdio::piped())
-                                .stdout(Stdio::piped())
-                                .stderr(Stdio::piped())
-                                .spawn()
+
+                            ui.add_space(sp.sm);
+                            if ui.add_enabled(!is_loading, egui::Button::new(RichText::new("◀ Geri").color(c.text_secondary()).size(t.typography.size_sm))
+                                .fill(c.bg_surface0())
+                                .rounding(Rounding::same(s.radius_sm))).clicked()
                             {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    tx_clone.send(BackendMsg::RootAuthDone { success: false, message: format!("Spawn failed: {}", e), reload: false }).ok();
-                                    return;
-                                }
-                            };
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
+                                go_back_to_step_1 = true;
                             }
-                            match child.wait_with_output() {
-                                Ok(out) => {
-                                    if out.status.success() {
-                                        Ok(())
-                                    } else {
-                                        Err(String::from_utf8_lossy(&out.stderr).to_string())
-                                    }
-                                }
-                                Err(e) => Err(e.to_string()),
-                            }
-                        };
 
-                        match run_result {
-                            Ok(()) => {
-                                crate::backend::fs_ops::set_root_password(pw_clone.clone());
-                                tx_clone.send(BackendMsg::RootAuthDone {
-                                    success: true,
-                                    message: format!("İşlem başarıyla tamamlandı: {}", req_clone.title),
-                                    reload: req_clone.reload,
-                                }).ok();
+                            ui.add_space(sp.sm);
+                            if ui.add_enabled(!is_loading, egui::Button::new(RichText::new("Vazgeç").color(c.text_secondary()).size(t.typography.size_sm))
+                                .fill(c.bg_surface0())
+                                .rounding(Rounding::same(s.radius_sm))).clicked()
+                            {
+                                cancel = true;
                             }
-                            Err(stderr) => {
-                                if stderr.to_lowercase().contains("incorrect password")
-                                    || stderr.to_lowercase().contains("try again")
-                                    || stderr.to_lowercase().contains("yanlış")
-                                {
-                                    tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
-                                } else {
-                                    tx_clone.send(BackendMsg::RootAuthDone {
-                                        success: false,
-                                        message: format!("Hata: {}", stderr.trim()),
-                                        reload: false,
-                                    }).ok();
-                                }
-                            }
-                        }
+                        });
                     });
-                    password.clear();
                 }
             });
         });
 
-    if state.pending_root_auth.is_none() {
+    ctx.data_mut(|d| {
+        d.insert_temp(show_id, show_pw);
+    });
+
+    if advance_to_step_2 {
+        if let Some(ref mut r) = state.pending_root_auth {
+            r.step = 2;
+        }
         ctx.data_mut(|d| {
-            d.remove::<String>(pass_id);
-            d.remove::<bool>(Id::new("root_pw_foc"));
-        });
-    } else {
-        ctx.data_mut(|d| {
-            d.insert_temp(pass_id, password);
-            d.insert_temp(show_id, show_pw);
+            d.remove::<bool>(foc_step2_id);
         });
     }
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.pending_root_auth = None;
+    if go_back_to_step_1 {
+        if let Some(ref mut r) = state.pending_root_auth {
+            r.step = 1;
+        }
         state.pending_root_wrong = false;
         ctx.data_mut(|d| {
-            d.remove::<String>(pass_id);
-            d.remove::<bool>(Id::new("root_pw_foc"));
+            d.remove::<bool>(foc_step2_id);
+        });
+    }
+
+    if cancel {
+        state.pending_root_auth = None;
+        state.pending_root_wrong = false;
+        state.root_auth_password.clear();
+        state.root_auth_loading = false;
+        ctx.data_mut(|d| {
+            d.remove::<bool>(foc_step2_id);
+        });
+        return;
+    }
+
+    if submit && !state.root_auth_password.is_empty() && !state.root_auth_loading {
+        state.root_auth_loading = true;
+        let pw_clone = state.root_auth_password.clone();
+        let tx_clone = tx.clone();
+        let req_clone = req.clone();
+        let show_hidden = state.dir.show_hidden;
+        let remember = state.root_auth_remember_session;
+
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+
+            // Özel durum: Dizin erişimi için root yetkisi
+            if let Some(ref atype) = req_clone.auth_type {
+                if atype == "become_root" {
+                    let mut test_child = match Command::new("sudo")
+                        .args(["-S", "true"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tx_clone.send(BackendMsg::RootAuthDone { success: false, message: format!("Spawn failed: {}", e), reload: false }).ok();
+                            return;
+                        }
+                    };
+                    if let Some(mut stdin) = test_child.stdin.take() {
+                        let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
+                    }
+                    if let Ok(out) = test_child.wait_with_output() {
+                        if out.status.success() {
+                            if remember {
+                                crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                            }
+                            tx_clone.send(BackendMsg::RootAuthDone {
+                                success: true,
+                                message: "Root yetkileri oturum için aktif edildi".to_string(),
+                                reload: req_clone.reload,
+                            }).ok();
+                        } else {
+                            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                            if stderr.to_lowercase().contains("incorrect password")
+                                || stderr.to_lowercase().contains("try again")
+                                || stderr.to_lowercase().contains("yanlış")
+                            {
+                                tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
+                            } else {
+                                tx_clone.send(BackendMsg::RootAuthDone {
+                                    success: false,
+                                    message: format!("Yetkilendirme başarısız: {}", stderr.trim()),
+                                    reload: false,
+                                }).ok();
+                            }
+                        }
+                    }
+                    return;
+                } else if let Some(target_dir) = atype.strip_prefix("dir_access:") {
+                    match crate::backend::fs_ops::list_directory_with_sudo(target_dir.to_string(), show_hidden, &pw_clone) {
+                        Ok(listing) => {
+                            if remember {
+                                crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                            }
+                            tx_clone.send(BackendMsg::DirectoryLoaded(listing)).ok();
+                            tx_clone.send(BackendMsg::RootAuthDone {
+                                success: true,
+                                message: format!("Yetki sağlandı: {}", target_dir),
+                                reload: false,
+                            }).ok();
+                            return;
+                        }
+                        Err(err) if err == "WRONG_PASSWORD" => {
+                            tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
+                            return;
+                        }
+                        Err(e) => {
+                            tx_clone.send(BackendMsg::RootAuthDone {
+                                success: false,
+                                message: format!("Dizin okunamadı: {}", e),
+                                reload: false,
+                            }).ok();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Genel sudo komutu çalıştırma
+            let is_large_rm = req_clone.cmd == "rm" && req_clone.args.len() > 500;
+            let run_result = if is_large_rm {
+                let flag = if req_clone.args.first().map_or(false, |a| a.starts_with('-')) {
+                    Some(req_clone.args[0].clone())
+                } else {
+                    None
+                };
+                let files = if flag.is_some() { &req_clone.args[1..] } else { &req_clone.args[..] };
+                let mut all_err = String::new();
+                let mut success = true;
+
+                for chunk in files.chunks(500) {
+                    let mut sub_args = vec!["-S".to_string(), req_clone.cmd.clone()];
+                    if let Some(ref f) = flag {
+                        sub_args.push(f.clone());
+                    }
+                    sub_args.extend_from_slice(chunk);
+
+                    let mut child = match Command::new("sudo")
+                        .args(&sub_args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            all_err = format!("Spawn failed: {}", e);
+                            success = false;
+                            break;
+                        }
+                    };
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
+                    }
+                    match child.wait_with_output() {
+                        Ok(out) => {
+                            if !out.status.success() {
+                                all_err = String::from_utf8_lossy(&out.stderr).to_string();
+                                success = false;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            all_err = e.to_string();
+                            success = false;
+                            break;
+                        }
+                    }
+                }
+                if success { Ok(()) } else { Err(all_err) }
+            } else {
+                let mut child = match Command::new("sudo")
+                    .args(["-S", &req_clone.cmd])
+                    .args(&req_clone.args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tx_clone.send(BackendMsg::RootAuthDone { success: false, message: format!("Spawn failed: {}", e), reload: false }).ok();
+                        return;
+                    }
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(format!("{}\n", pw_clone).as_bytes());
+                }
+                match child.wait_with_output() {
+                    Ok(out) => {
+                        if out.status.success() {
+                            Ok(())
+                        } else {
+                            Err(String::from_utf8_lossy(&out.stderr).to_string())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+
+            match run_result {
+                Ok(()) => {
+                    if remember {
+                        crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                    }
+                    tx_clone.send(BackendMsg::RootAuthDone {
+                        success: true,
+                        message: format!("İşlem başarıyla tamamlandı: {}", req_clone.title),
+                        reload: req_clone.reload,
+                    }).ok();
+                }
+                Err(stderr) => {
+                    if stderr.to_lowercase().contains("incorrect password")
+                        || stderr.to_lowercase().contains("try again")
+                        || stderr.to_lowercase().contains("yanlış")
+                    {
+                        tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
+                    } else {
+                        tx_clone.send(BackendMsg::RootAuthDone {
+                            success: false,
+                            message: format!("Hata: {}", stderr.trim()),
+                            reload: false,
+                        }).ok();
+                    }
+                }
+            }
         });
     }
 }
@@ -4180,6 +4381,7 @@ fn render_delete_error_dialog(
             args,
             reload: true,
             auth_type: None,
+            step: 1,
         });
         state.pending_root_wrong = false;
     } else if action_skip {

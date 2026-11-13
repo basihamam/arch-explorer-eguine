@@ -786,6 +786,7 @@ fn apply_permissions(path: &str, mode: u32, recursive: bool, state: &mut AppStat
                 args: if recursive && is_dir { vec!["-R".into(), format!("{:o}", mode), path.to_string()] } else { vec![format!("{:o}", mode), path.to_string()] },
                 reload: true,
                 auth_type: None,
+                step: 1,
             });
         }
     }
@@ -811,6 +812,7 @@ fn apply_owner(path: &str, owner: &str, group: &str, recursive: bool, state: &mu
             args: if recursive && is_dir { vec!["-R".into(), target, path.to_string()] } else { vec![target, path.to_string()] },
             reload: true,
             auth_type: None,
+            step: 1,
         });
     }
 }

@@ -754,6 +754,7 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
                     args: vec![],
                     reload: true,
                     auth_type: Some("become_root".to_string()),
+                    step: 1,
                 });
                 state.pending_root_wrong = false;
             }

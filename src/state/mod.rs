@@ -361,6 +361,20 @@ pub struct RootAuthRequest {
     pub args: Vec<String>,
     pub reload: bool,
     pub auth_type: Option<String>,
+    pub step: u8,
+}
+
+impl RootAuthRequest {
+    pub fn new(title: impl Into<String>, cmd: impl Into<String>, args: Vec<String>, reload: bool, auth_type: Option<String>) -> Self {
+        Self {
+            title: title.into(),
+            cmd: cmd.into(),
+            args,
+            reload,
+            auth_type,
+            step: 1,
+        }
+    }
 }
 
 // ─── ContextMenuState ─────────────────────────────────────────────────────────
@@ -1479,6 +1493,9 @@ pub struct AppState {
     pub preview_loading: Option<String>,
     pub pending_root_auth: Option<RootAuthRequest>,
     pub pending_root_wrong: bool,
+    pub root_auth_password: String,
+    pub root_auth_remember_session: bool,
+    pub root_auth_loading: bool,
     pub terminal: TerminalState,
     pub selection_prev: Vec<String>,
     pub media_player: MediaPlayerState,
@@ -1624,6 +1641,9 @@ impl AppState {
             preview_loading:          None,
             pending_root_auth:         None,
             pending_root_wrong:        false,
+            root_auth_password:        String::new(),
+            root_auth_remember_session: true,
+            root_auth_loading:         false,
             terminal:                 TerminalState::new(),
             selection_prev:           Vec::new(),
             media_player:             MediaPlayerState::new(),
