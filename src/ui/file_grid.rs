@@ -17,44 +17,46 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
 }
 
 pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: &str) {
-    let c  = &t.colors;
-    let sp = &t.spacing;
+    ui.push_id(pane_tag, |ui| {
+        let c  = &t.colors;
+        let sp = &t.spacing;
 
-    // Loading göstergesi
-    if state.dir.is_loading {
-        loading_view(ui, t);
-        return;
-    }
+        // Loading göstergesi
+        if state.dir.is_loading {
+            loading_view(ui, t);
+            return;
+        }
 
-    // Hata göstergesi
-    if let Some(ref err) = state.dir.load_error.clone() {
-        error_view(ui, t, err);
-        return;
-    }
+        // Hata göstergesi
+        if let Some(ref err) = state.dir.load_error.clone() {
+            error_view(ui, t, err);
+            return;
+        }
 
-    // Boş klasör
-    let entries = state.dir.visible_entries(&state.search.query);
-    if entries.is_empty() {
-        empty_view(ui, t, state.search.active);
-        return;
-    }
+        // Boş klasör
+        let entries = state.dir.visible_entries(&state.search.query);
+        if entries.is_empty() {
+            empty_view(ui, t, state.search.active);
+            return;
+        }
 
-    if state.drag.dragging {
-        state.drag.target_dir = None;
-    }
+        if state.drag.dragging {
+            state.drag.target_dir = None;
+        }
 
-    // Render — mode'a göre
-    match state.view_mode {
-        ViewMode::Grid    => grid_view(ui, t, state, &entries, pane_tag),
-        ViewMode::List    => list_view(ui, t, state, &entries, pane_tag),
-        ViewMode::Compact => compact_view(ui, t, state, &entries, pane_tag),
-        ViewMode::Columns => list_view(ui, t, state, &entries, pane_tag), // TODO
-    }
+        // Render — mode'a göre
+        match state.view_mode {
+            ViewMode::Grid    => grid_view(ui, t, state, &entries, pane_tag),
+            ViewMode::List    => list_view(ui, t, state, &entries, pane_tag),
+            ViewMode::Compact => compact_view(ui, t, state, &entries, pane_tag),
+            ViewMode::Columns => list_view(ui, t, state, &entries, pane_tag), // TODO
+        }
 
-    // Cancel drag if mouse was released outside any target
-    if state.drag.dragging && ui.input(|i| i.pointer.any_released()) {
-        state.drag.cancel();
-    }
+        // Cancel drag if mouse was released outside any target
+        if state.drag.dragging && ui.input(|i| i.pointer.any_released()) {
+            state.drag.cancel();
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -215,9 +217,9 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let prev_rects: Vec<GridHitArea> = ui.ctx().data_mut(|d| d.get_temp(rects_cache_id)).unwrap_or_default();
             let pressed_on_item = press_origin.map(|origin| prev_rects.iter().any(|hit| hit.contains(origin))).unwrap_or(false);
 
-            let is_resizing_preview: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_preview")).unwrap_or(false));
-            let is_resizing_sidebar: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_sidebar")).unwrap_or(false));
-            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_column")).unwrap_or(false));
+            let is_resizing_preview: bool = state.is_resizing_preview;
+            let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
@@ -309,7 +311,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                         let rb_stroke = theme_accent;
 
-                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("rubber_band_layer")));
+                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new(format!("rubber_band_layer_{}", pane_tag))));
                         fg_painter.rect_filled(visible_box, egui::Rounding::ZERO, rb_fill);
                         fg_painter.rect_stroke(visible_box, egui::Rounding::ZERO, egui::Stroke::new(1.0_f32, rb_stroke));
                     }
@@ -354,7 +356,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         for &idx in &col_assignments[c] {
                             let entry = &entries[idx];
                             let can_expand = col_assignments[c].last() == Some(&idx);
-                            let item_hit = masonry_grid_item(col_ui, t, state, entry, entries, col_w, thumb_q, idx, can_expand);
+                            let item_hit = masonry_grid_item(col_ui, t, state, entry, entries, col_w, thumb_q, idx, can_expand, pane_tag);
                             current_frame_rects.push(item_hit);
                             rendered_entries.push(entry.clone());
                         }
@@ -395,7 +397,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             let has_item_below = (idx + cols) < total_count;
                             // İsim uzaması SADECE son satırdaki öğelerde yapılabilir!
                             let can_expand = is_last_row && !has_item_below;
-                            let item_hit = grid_item(ui, t, state, entry, entries, item_w, item_h, thumb_q, idx, can_expand);
+                            let item_hit = grid_item(ui, t, state, entry, entries, item_w, item_h, thumb_q, idx, can_expand, pane_tag);
                             current_frame_rects.push(item_hit);
                             rendered_entries.push(entry.clone());
                         }
@@ -423,7 +425,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 };
 
                 for entry in entries {
-                    let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+                    let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
                     if let Some(r) = ui.ctx().data_mut(|d| d.get_temp::<Rect>(item_rect_id)) {
                         if rb_rect.intersects(r) {
                             next_sel.insert(entry.path.clone());
@@ -515,6 +517,7 @@ fn masonry_grid_item(
     thumb_q: crate::backend::thumbnails::ThumbQuality,
     idx: usize,
     can_expand: bool,
+    pane_tag: &str,
 ) -> GridHitArea {
     let c = &t.colors;
     let s = &t.shape;
@@ -564,7 +567,7 @@ fn masonry_grid_item(
         Sense::click_and_drag(),
     );
 
-    let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+    let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
     ui.ctx().data_mut(|d| d.insert_temp(item_rect_id, rect));
 
     let thumb_rect = Rect::from_min_size(
@@ -635,9 +638,9 @@ fn masonry_grid_item(
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
     let is_hovered_on_item = resp.hovered() && pointer_pos.map_or(false, |p| hit_area.contains(p));
 
-    let hover_anim_id = Id::new(format!("masonry_hover_{}", entry.path));
+    let hover_anim_id = Id::new(format!("masonry_hov_{}_{}", pane_tag, entry.path));
     let hover_factor = ui.ctx().animate_bool(hover_anim_id, is_hovered_on_item);
-    let sel_anim_id = Id::new(format!("masonry_sel_{}", entry.path));
+    let sel_anim_id = Id::new(format!("masonry_sel_{}_{}", pane_tag, entry.path));
     let sel_factor = ui.ctx().animate_bool(sel_anim_id, is_sel);
 
     if ui.is_rect_visible(rect) {
@@ -864,6 +867,7 @@ fn grid_item(
     thumb_q: crate::backend::thumbnails::ThumbQuality,
     idx: usize,
     can_expand: bool,
+    pane_tag: &str,
 ) -> GridHitArea {
     let c      = &t.colors;
     let s      = &t.shape;
@@ -988,16 +992,16 @@ fn grid_item(
     };
 
     // Store item rect for rubber-band and click deselect
-    let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+    let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
     ui.ctx().data_mut(|d| d.insert_temp(item_rect_id, rect));
 
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
     let is_hovered_on_item = resp.hovered() && pointer_pos.map_or(false, |p| hit_area.contains(p));
 
     // ── Smooth UI Animations (Tauri / Modern Desktop Style) ──
-    let hover_anim_id = Id::new(format!("hover_anim_{}", entry.path));
+    let hover_anim_id = Id::new(format!("hov_{}_{}", pane_tag, entry.path));
     let hover_factor = ui.ctx().animate_bool(hover_anim_id, is_hovered_on_item);
-    let sel_anim_id = Id::new(format!("sel_anim_{}", entry.path));
+    let sel_anim_id = Id::new(format!("sel_{}_{}", pane_tag, entry.path));
     let sel_factor = ui.ctx().animate_bool(sel_anim_id, is_sel);
 
     if ui.is_rect_visible(rect) {
@@ -1085,7 +1089,7 @@ fn grid_item(
                 Pos2::new(rect.center().x, y_name),
                 Vec2::new(max_text_w, 20.0),
             );
-            let te_id = Id::new(format!("grid_rename_{}", entry.path));
+            let te_id = Id::new(format!("grid_rename_{}_{}", pane_tag, entry.path));
             let te_resp = ui.put(
                 te_rect,
                 egui::TextEdit::singleline(&mut state.rename_buf)
@@ -1351,7 +1355,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             ui.set_min_width(avail_w);
 
             // Column headers sticky inside scroll area
-            list_headers_with_width(ui, t, state, avail_w);
+            list_headers_with_width(ui, t, state, avail_w, pane_tag);
 
             let bg_rect = ui.clip_rect();
             let ptr_clicked  = ui.ctx().input(|i| i.pointer.primary_clicked());
@@ -1370,9 +1374,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 origin.x >= bg_rect.min.x + 22.0 && prev_hits.iter().any(|h| h.item_hit.contains(origin))
             }).unwrap_or(false);
 
-            let is_resizing_preview: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_preview")).unwrap_or(false));
-            let is_resizing_sidebar: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_sidebar")).unwrap_or(false));
-            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_column")).unwrap_or(false));
+            let is_resizing_preview: bool = state.is_resizing_preview;
+            let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
@@ -1455,7 +1459,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                         let rb_stroke = theme_accent;
 
-                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("rubber_band_layer_list")));
+                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new(format!("rubber_band_layer_list_{}", pane_tag))));
                         fg_painter.rect_filled(visible_box, egui::Rounding::ZERO, rb_fill);
                         fg_painter.rect_stroke(visible_box, egui::Rounding::ZERO, egui::Stroke::new(1.0_f32, rb_stroke));
                     }
@@ -1500,13 +1504,13 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let actual_name_x = (icon_cx + (th_sz.max(icon_display_sz) / 2.0) + 8.0).max(rect.min.x + sp.md + 26.0);
 
                 // Rubber-band hit testing
-                let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+                let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
                 ui.ctx().data_mut(|d| d.insert_temp(item_rect_id, rect));
 
                 // Smooth animations for list row hover & selection
-                let list_hover_id = Id::new(format!("lst_hov_{}", entry.path));
+                let list_hover_id = Id::new(format!("lst_hov_{}_{}", pane_tag, entry.path));
                 let list_hov_factor = ui.ctx().animate_bool(list_hover_id, resp.hovered());
-                let list_sel_id = Id::new(format!("lst_sel_{}", entry.path));
+                let list_sel_id = Id::new(format!("lst_sel_{}_{}", pane_tag, entry.path));
                 let list_sel_factor = ui.ctx().animate_bool(list_sel_id, is_sel);
 
                 if ui.is_rect_visible(rect) {
@@ -1639,7 +1643,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             Pos2::new(actual_name_x, rect.min.y + 4.0),
                             Vec2::new(te_w, row_h - 8.0),
                         );
-                        let te_id = Id::new(format!("list_rename_{}", entry.path));
+                        let te_id = Id::new(format!("list_rename_{}_{}", pane_tag, entry.path));
                         let te_resp = ui.put(
                             te_rect,
                             egui::TextEdit::singleline(&mut state.rename_buf)
@@ -1969,10 +1973,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
 fn list_headers(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let w = ui.available_width().max(200.0);
-    list_headers_with_width(ui, t, state, w);
+    list_headers_with_width(ui, t, state, w, "single");
 }
 
-fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f32) {
+fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f32, pane_tag: &str) {
     let c = &t.colors;
 
     let prefix_w = t.spacing.md + 26.0;
@@ -2004,7 +2008,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
         for col in &order {
             match col.as_str() {
                 "type" if state.list_columns.show_type => {
-                    let sep = column_resizer(ui, t, "resizer_type");
+                    let sep = column_resizer(ui, t, "resizer_type", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.type_w = (state.list_columns.type_w - delta).clamp(50.0, 250.0);
                         changed = true;
@@ -2014,7 +2018,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                     }
                 }
                 "size" if state.list_columns.show_size => {
-                    let sep = column_resizer(ui, t, "resizer_size");
+                    let sep = column_resizer(ui, t, "resizer_size", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.size_w = (state.list_columns.size_w - delta).clamp(60.0, 300.0);
                         changed = true;
@@ -2024,7 +2028,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                     }
                 }
                 "perm" if state.list_columns.show_perm => {
-                    let sep = column_resizer(ui, t, "resizer_perm");
+                    let sep = column_resizer(ui, t, "resizer_perm", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.perm_w = (state.list_columns.perm_w - delta).clamp(60.0, 300.0);
                         changed = true;
@@ -2034,7 +2038,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                     }
                 }
                 "accessed" if state.list_columns.show_accessed => {
-                    let sep = column_resizer(ui, t, "resizer_acc");
+                    let sep = column_resizer(ui, t, "resizer_acc", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.accessed_w = (state.list_columns.accessed_w - delta).clamp(80.0, 400.0);
                         changed = true;
@@ -2044,7 +2048,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                     }
                 }
                 "modified" if state.list_columns.show_modified => {
-                    let sep = column_resizer(ui, t, "resizer_mod");
+                    let sep = column_resizer(ui, t, "resizer_mod", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.modified_w = (state.list_columns.modified_w - delta).clamp(80.0, 400.0);
                         changed = true;
@@ -2058,7 +2062,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
         }
 
         // Right-edge resizer for the last column (e.g. Modified) so user can drag left/right freely
-        let sep_end = column_resizer(ui, t, "resizer_end");
+        let sep_end = column_resizer(ui, t, "resizer_end", pane_tag);
         if let Some(delta) = sep_end {
             if let Some(last_col) = order.last() {
                 match last_col.as_str() {
@@ -2085,7 +2089,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
     );
 }
 
-fn column_resizer(ui: &mut Ui, t: &AexTheme, id_str: &str) -> Option<f32> {
+fn column_resizer(ui: &mut Ui, t: &AexTheme, id_str: &str, pane_tag: &str) -> Option<f32> {
     let c = &t.colors;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(8.0, 24.0), Sense::click_and_drag());
     let is_active = resp.hovered() || resp.dragged();
@@ -2102,9 +2106,9 @@ fn column_resizer(ui: &mut Ui, t: &AexTheme, id_str: &str) -> Option<f32> {
 
     if is_active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        ui.ctx().data_mut(|d| d.insert_temp(Id::new("is_resizing_column"), true));
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new(format!("is_resizing_column_{}", pane_tag)), true));
     } else if ui.input(|i| !i.pointer.any_down()) {
-        ui.ctx().data_mut(|d| d.remove::<bool>(Id::new("is_resizing_column")));
+        ui.ctx().data_mut(|d| d.remove::<bool>(Id::new(format!("is_resizing_column_{}", pane_tag))));
     }
     if resp.dragged() {
         Some(resp.drag_delta().x)
@@ -2229,9 +2233,9 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
             let prev_rects: Vec<GridHitArea> = ui.ctx().data_mut(|d| d.get_temp(rects_cache_id)).unwrap_or_default();
             let pressed_on_item = press_origin.map(|origin| prev_rects.iter().any(|hit| hit.contains(origin))).unwrap_or(false);
 
-            let is_resizing_preview: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_preview")).unwrap_or(false));
-            let is_resizing_sidebar: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_sidebar")).unwrap_or(false));
-            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("is_resizing_column")).unwrap_or(false));
+            let is_resizing_preview: bool = state.is_resizing_preview;
+            let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
 
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
@@ -2310,7 +2314,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         );
                         let rb_stroke = theme_accent;
 
-                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("rubber_band_layer_compact")));
+                        let fg_painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new(format!("rubber_band_layer_compact_{}", pane_tag))));
                         fg_painter.rect_filled(visible_box, Rounding::ZERO, rb_fill);
                         fg_painter.rect_stroke(visible_box, Rounding::ZERO, Stroke::new(1.0_f32, rb_stroke));
                     }
@@ -2340,7 +2344,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             Sense::click_and_drag(),
                         );
 
-                        let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+                        let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
                         ui.ctx().data_mut(|d| d.insert_temp(item_rect_id, rect));
 
                         current_frame_rects.push(GridHitArea {
@@ -2495,7 +2499,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                     Pos2::new(name_left, rect.min.y + 2.0),
                                     Pos2::new(name_right, rect.max.y - 2.0),
                                 );
-                                let te_id = Id::new(format!("compact_rename_{}", entry.path));
+                                let te_id = Id::new(format!("compact_rename_{}_{}", pane_tag, entry.path));
                                 let te_resp = ui.put(
                                     te_rect,
                                     egui::TextEdit::singleline(&mut state.rename_buf)
@@ -2617,7 +2621,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                 };
 
                 for entry in entries {
-                    let item_rect_id = Id::new(format!("item_rect_{}", entry.path));
+                    let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
                     if let Some(r) = ui.ctx().data_mut(|d| d.get_temp::<Rect>(item_rect_id)) {
                         if rb_rect.intersects(r) {
                             next_sel.insert(entry.path.clone());
@@ -3470,53 +3474,54 @@ pub fn render_snapshot_tagged(
     snap: &crate::state::PaneSnapshot,
     pane_tag: &str,
 ) {
-    let c  = &t.colors;
-    let s  = &t.shape;
-    let sp = &t.spacing;
+    ui.push_id(pane_tag, |ui| {
+        let c  = &t.colors;
+        let s  = &t.shape;
+        let sp = &t.spacing;
 
-    let entries: Vec<&FileEntry> = snap.dir.entries.iter()
-        .filter(|e| snap.dir.show_hidden || !e.hidden)
-        .collect();
+        let entries: Vec<&FileEntry> = snap.dir.entries.iter()
+            .filter(|e| snap.dir.show_hidden || !e.hidden)
+            .collect();
 
-    if entries.is_empty() {
-        empty_view(ui, t, false);
-        return;
-    }
+        if entries.is_empty() {
+            empty_view(ui, t, false);
+            return;
+        }
 
-    match snap.view_mode {
-        ViewMode::Grid => {
-            let item_size = (t.layout.grid_item_size * snap.view_scale).clamp(40.0, 240.0);
-            let gap = t.layout.grid_gap;
-            let available_w = ui.available_width();
-            let cols = ((available_w + gap) / (item_size + gap)).max(1.0) as usize;
+        match snap.view_mode {
+            ViewMode::Grid => {
+                let item_size = (t.layout.grid_item_size * snap.view_scale).clamp(40.0, 240.0);
+                let gap = t.layout.grid_gap;
+                let available_w = ui.available_width();
+                let cols = ((available_w + gap) / (item_size + gap)).max(1.0) as usize;
 
-            let icon_font  = (item_size * 0.36).clamp(16.0, 64.0);
-            let name_font  = (item_size * 0.115).clamp(9.0, 14.0);
-            let badge_font = (item_size * 0.085).clamp(8.0, 11.0);
+                let icon_font  = (item_size * 0.36).clamp(16.0, 64.0);
+                let name_font  = (item_size * 0.115).clamp(9.0, 14.0);
+                let badge_font = (item_size * 0.085).clamp(8.0, 11.0);
 
-            let thumb_q = if item_size < 100.0 {
-                crate::backend::thumbnails::ThumbQuality::Low
-            } else if item_size < 170.0 {
-                crate::backend::thumbnails::ThumbQuality::Mid
-            } else {
-                crate::backend::thumbnails::ThumbQuality::High
-            };
+                let thumb_q = if item_size < 100.0 {
+                    crate::backend::thumbnails::ThumbQuality::Low
+                } else if item_size < 170.0 {
+                    crate::backend::thumbnails::ThumbQuality::Mid
+                } else {
+                    crate::backend::thumbnails::ThumbQuality::High
+                };
 
-            // Pane-tagged ID: Sol/Sağ panel geçişinde scroll asla sıfırlanmaz
-            egui::ScrollArea::vertical()
-                .id_salt(Id::new(format!("file_grid_{}", pane_tag)).with(&snap.nav.current_path))
-                .auto_shrink([false; 2])
-                .drag_to_scroll(false)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                    let item_w = item_size;
-                    let item_h = (item_size * 1.18).round();
-                    egui::Frame::none().inner_margin(Margin::same(gap)).show(ui, |ui| {
-                        egui::Grid::new("inactive_file_grid")
-                            .min_col_width(item_w)
-                            .max_col_width(item_w)
-                            .spacing(Vec2::splat(gap))
-                            .show(ui, |ui| {
+                // Pane-tagged ID: Sol/Sağ panel geçişinde scroll asla sıfırlanmaz
+                egui::ScrollArea::vertical()
+                    .id_salt(Id::new(format!("file_grid_{}", pane_tag)).with(&snap.nav.current_path))
+                    .auto_shrink([false; 2])
+                    .drag_to_scroll(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        let item_w = item_size;
+                        let item_h = (item_size * 1.18).round();
+                        egui::Frame::none().inner_margin(Margin::same(gap)).show(ui, |ui| {
+                            egui::Grid::new(format!("inactive_file_grid_{}", pane_tag))
+                                .min_col_width(item_w)
+                                .max_col_width(item_w)
+                                .spacing(Vec2::splat(gap))
+                                .show(ui, |ui| {
                                 for (idx, entry) in entries.iter().enumerate() {
                                     if idx > 0 && idx % cols == 0 {
                                         ui.end_row();
@@ -3719,6 +3724,7 @@ pub fn render_snapshot_tagged(
                 });
         }
     }
+    });
 }
 
 fn git_badge_for<'a>(state: &'a AppState, entry: &FileEntry) -> Option<(&'a str, Color32)> {

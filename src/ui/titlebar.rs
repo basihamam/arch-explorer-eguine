@@ -7,6 +7,10 @@ use crate::theme::types::AexTheme;
 use crate::state::AppState;
 
 pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
+    render_tagged(ctx, t, state, "win_root");
+}
+
+pub fn render_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState, window_tag: &str) {
     let c = &t.colors;
     let h = 34.0;  // titlebar height matching screenshot
 
@@ -19,7 +23,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         c.bg_mantle()
     };
 
-    egui::TopBottomPanel::top("titlebar")
+    egui::TopBottomPanel::top(format!("titlebar_{}", window_tag))
         .exact_height(h)
         .show_separator_line(false)
         .frame(egui::Frame {

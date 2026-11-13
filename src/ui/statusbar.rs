@@ -6,6 +6,10 @@ use crate::state::AppState;
 use super::human_size;
 
 pub fn render_bottom_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
+    render_bottom_panel_tagged(ctx, t, state, "win_root");
+}
+
+pub fn render_bottom_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState, window_tag: &str) {
     let c = &t.colors;
     let sp = &t.spacing;
     let h = t.layout.statusbar_height.max(24.0);
@@ -21,7 +25,7 @@ pub fn render_bottom_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         c.bg_mantle()
     };
 
-    egui::TopBottomPanel::bottom("app_status_bar")
+    egui::TopBottomPanel::bottom(format!("app_status_bar_{}", window_tag))
         .exact_height(h)
         .resizable(false)
         .frame(egui::Frame {

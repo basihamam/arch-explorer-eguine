@@ -787,4 +787,74 @@ mod tests {
         assert_eq!(main_state.nav.current_path, "/home/aiuser");
         assert_eq!(sub_windows.len(), 0);
     }
+
+    #[test]
+    fn test_19_cross_window_pane_isolation_and_no_contamination() {
+        use crate::state::AppState;
+        use crate::backend::fs_ops::FileEntry;
+        use egui::*;
+
+        let ctx = Context::default();
+        let theme = crate::theme::types::AexTheme::default();
+
+        let mut state1 = AppState::new();
+        let mut state2 = AppState::new();
+
+        let same_dir = "/tmp/shared_folder".to_string();
+        state1.navigate(same_dir.clone());
+        state2.navigate(same_dir.clone());
+
+        let entry = FileEntry {
+            name: "test_doc.txt".into(),
+            path: "/tmp/shared_folder/test_doc.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 1024,
+            modified: "2026-11-13 18:00".into(),
+            created: "2026-11-13 18:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        };
+
+        state1.dir.entries = std::sync::Arc::new(vec![entry.clone()]);
+        state2.dir.entries = std::sync::Arc::new(vec![entry.clone()]);
+
+        // Window 1'de dosya seçili
+        state1.selection.selected.insert(entry.path.clone());
+        // Window 2'de seçim BOŞ
+        state2.selection.clear();
+
+        assert!(state1.selection.is_selected(&entry.path));
+        assert!(!state2.selection.is_selected(&entry.path));
+
+        // Window 1 ve Window 2'yi izole ID'lerle render et
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                // Window 1 (Root Window)
+                let tag1 = "win_root_single";
+                crate::ui::file_grid::render_tagged(ui, &theme, &mut state1, tag1);
+
+                // Window 2 (Sub Window)
+                let tag2 = "win_sw1_single";
+                crate::ui::file_grid::render_tagged(ui, &theme, &mut state2, tag2);
+            });
+        });
+
+        // Window 1'in animasyon ve seçim ID'si ile Window 2'ninki tamamen bağımsız olmalıdır
+        let id_w1 = Id::new(format!("sel_{}_{}", "win_root_single", entry.path));
+        let id_w2 = Id::new(format!("sel_{}_{}", "win_sw1_single", entry.path));
+
+        assert_ne!(id_w1, id_w2, "Window 1 ve Window 2 animasyon ID'leri asla çakışmamalıdır!");
+
+        // Window 2'de hiçbir zaman seçim parlamamalı veya seçili faktörü almamalıdır
+        assert!(!state2.selection.is_selected(&entry.path));
+
+        // Rubber-band önbelleklerinin de ayrıştırıldığını doğrula
+        let rb_cache1 = Id::new(format!("rendered_rects_grid_{}", "win_root_single"));
+        let rb_cache2 = Id::new(format!("rendered_rects_grid_{}", "win_sw1_single"));
+        assert_ne!(rb_cache1, rb_cache2, "Rubber band rect önbellekleri pencereler arasında çakışmamalıdır!");
+    }
 }

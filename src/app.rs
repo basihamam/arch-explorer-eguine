@@ -1719,12 +1719,15 @@ impl eframe::App for ArchExplorer {
                         }
                     }
 
+                    let win_tag = format!("win_{:?}", sw.id);
                     sub_ctx.data_mut(|d| {
                         d.insert_temp(egui::Id::new("is_file_dragging"), sw_state.drag.dragging);
                         d.insert_temp(egui::Id::new("drag_sources"), sw_state.drag.sources.clone());
+                        d.insert_temp(egui::Id::new(format!("is_file_dragging_{}", win_tag)), sw_state.drag.dragging);
+                        d.insert_temp(egui::Id::new(format!("drag_sources_{}", win_tag)), sw_state.drag.sources.clone());
                     });
 
-                    Self::render_single_window_ui(sub_ctx, theme_engine, sw_state, sw_tx, runtime);
+                    Self::render_single_window_ui(sub_ctx, theme_engine, sw_state, sw_tx, runtime, &win_tag);
 
                     let is_active = sw_state.dir.is_loading
                         || sw_state.needs_reload
@@ -2167,13 +2170,14 @@ impl ArchExplorer {
         state: &mut AppState,
         tx: &Sender<BackendMsg>,
         runtime: &tokio::runtime::Runtime,
+        window_tag: &str,
     ) {
         // theme_engine.active klonlanarak borçlanma (borrow) çakışması önlendi
         let theme = theme_engine.active.clone();
         let t = &theme;
 
         // ── Custom Titlebar ──────────────────────────────────────────────
-        crate::ui::titlebar::render(ctx, t, state);
+        crate::ui::titlebar::render_tagged(ctx, t, state, window_tag);
 
         // ── Top TabBar (under titlebar, full window width) ───────────────
         // Tek sekme ve tek bölme durumunda kullanıcı isteğiyle gizlenir (özel tasarım tercihi)
@@ -2183,11 +2187,11 @@ impl ArchExplorer {
             || state.drag.dragging
             || !ctx.input(|i| i.raw.hovered_files.is_empty());
         if show_tab_bar {
-            crate::ui::tab_bar::render_top_panel(ctx, t, state);
+            crate::ui::tab_bar::render_top_panel_tagged(ctx, t, state, window_tag);
         }
 
         // ── Ana layout: sidebar | content | preview ──────────────────────
-        let sidebar_resp = egui::SidePanel::left("sidebar")
+        let sidebar_resp = egui::SidePanel::left(format!("sidebar_{}", window_tag))
             .width_range(120.0..=380.0)
             .default_width(t.layout.sidebar_width)
             .resizable(true)
@@ -2201,7 +2205,7 @@ impl ArchExplorer {
         let is_primary_down = ctx.input(|i| i.pointer.primary_down());
         let press_origin = ctx.input(|i| i.pointer.press_origin());
 
-        let resizing_sb_id = egui::Id::new("sidebar_resizing_in_progress");
+        let resizing_sb_id = egui::Id::new(format!("sidebar_resizing_in_progress_{}", window_tag));
         let mut sidebar_is_resizing: bool = ctx.data_mut(|d| d.get_temp(resizing_sb_id).unwrap_or(false));
 
         if is_primary_down {
@@ -2219,8 +2223,9 @@ impl ArchExplorer {
 
         ctx.data_mut(|d| {
             d.insert_temp(resizing_sb_id, sidebar_is_resizing);
-            d.insert_temp(egui::Id::new("is_resizing_sidebar"), sidebar_is_resizing);
+            d.insert_temp(egui::Id::new(format!("is_resizing_sidebar_{}", window_tag)), sidebar_is_resizing);
         });
+        state.is_resizing_sidebar = sidebar_is_resizing;
 
         // ── Preview Auto Open / Close based on preview_mode ──────────────
         // Çoklu seçim veya rubber-band şeffaf seçim önizleme panelini KESİNLİKLE kapatmaz!
@@ -2318,7 +2323,7 @@ impl ArchExplorer {
                 t.colors.bg_mantle()
             };
 
-            let panel_resp = egui::SidePanel::right("preview_sidepanel")
+            let panel_resp = egui::SidePanel::right(format!("preview_sidepanel_{}", window_tag))
                 .width_range(min_pw..=max_pw)
                 .default_width(pw)
                 .resizable(true)
@@ -2335,7 +2340,7 @@ impl ArchExplorer {
             let is_primary_down = ctx.input(|i| i.pointer.primary_down());
             let press_origin = ctx.input(|i| i.pointer.press_origin());
 
-            let resizing_id = egui::Id::new("preview_resizing_in_progress");
+            let resizing_id = egui::Id::new(format!("preview_resizing_in_progress_{}", window_tag));
             let mut was_resizing: bool = ctx.data_mut(|d| d.get_temp(resizing_id).unwrap_or(false));
 
             if is_primary_down {
@@ -2351,6 +2356,7 @@ impl ArchExplorer {
             }
             ctx.data_mut(|d| d.insert_temp(resizing_id, was_resizing));
             preview_is_resizing = was_resizing;
+            state.is_resizing_preview = was_resizing;
 
             // Visual resize grip handle on the left divider
             let handle_hovered = ctx.input(|i| {
@@ -2372,7 +2378,7 @@ impl ArchExplorer {
                 egui::Pos2::new(panel_rect.left(), panel_rect.center().y),
                 egui::Vec2::new(pill_w, pill_h)
             );
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("preview_grip_layer")))
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(format!("preview_grip_layer_{}", window_tag))))
                 .rect_filled(pill_rect, egui::Rounding::same(2.0), handle_color);
 
             // Kullanıcı panel genişliğini değiştirdiğinde state'e yaz
@@ -2382,126 +2388,132 @@ impl ArchExplorer {
             }
         }
 
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("is_resizing_preview"), preview_is_resizing));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(format!("is_resizing_preview_{}", window_tag)), preview_is_resizing));
+        state.is_resizing_preview = preview_is_resizing;
 
         // ── Bottom Terminal Panel (VS Codium style) ──────────────────────
-        crate::ui::terminal_panel::render(ctx, t, state, tx);
+        crate::ui::terminal_panel::render_tagged(ctx, t, state, tx, window_tag);
 
         // ── Bottom Status Bar (Always docked and visible at bottom, Nemo style) ───
-        crate::ui::statusbar::render_bottom_panel(ctx, t, state);
+        crate::ui::statusbar::render_bottom_panel_tagged(ctx, t, state, window_tag);
 
         // ── Ana içerik ───────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
-            if state.dual_pane {
-                // ── Dual Pane layout ─────────────────────────────────────
-                let avail_w  = ui.available_width();
-                let splitter = 1.0_f32;
-                let pane_w   = ((avail_w - splitter) / 2.0).max(80.0);
+            ui.push_id(window_tag, |ui| {
+                if state.dual_pane {
+                    // ── Dual Pane layout ─────────────────────────────────────
+                    let avail_w  = ui.available_width();
+                    let splitter = 1.0_f32;
+                    let pane_w   = ((avail_w - splitter) / 2.0).max(80.0);
 
-                // Shared toolbar
-                crate::ui::toolbar::render(ui, t, state);
+                    // Shared toolbar
+                    crate::ui::toolbar::render(ui, t, state);
 
-                let body_h = ui.available_height().max(40.0);
+                    let body_h = ui.available_height().max(40.0);
 
-                // Check pointer interaction BEFORE rendering either pane so active pane switch happens immediately
-                let cursor_pos = ui.cursor().min;
-                let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(pane_w, body_h));
-                let right_rect = egui::Rect::from_min_size(egui::pos2(cursor_pos.x + pane_w + splitter, cursor_pos.y), egui::Vec2::new(pane_w, body_h));
+                    // Check pointer interaction BEFORE rendering either pane so active pane switch happens immediately
+                    let cursor_pos = ui.cursor().min;
+                    let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(pane_w, body_h));
+                    let right_rect = egui::Rect::from_min_size(egui::pos2(cursor_pos.x + pane_w + splitter, cursor_pos.y), egui::Vec2::new(pane_w, body_h));
 
-                let ptr_interact = ui.ctx().input(|i| {
-                    if i.pointer.primary_clicked() || i.pointer.secondary_clicked() || i.pointer.primary_down() || i.pointer.secondary_down() {
-                        i.pointer.interact_pos().or(i.pointer.latest_pos())
-                    } else {
-                        None
+                    let ptr_interact = ui.ctx().input(|i| {
+                        if i.pointer.primary_clicked() || i.pointer.secondary_clicked() || i.pointer.primary_down() || i.pointer.secondary_down() {
+                            i.pointer.interact_pos().or(i.pointer.latest_pos())
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(pos) = ptr_interact {
+                        if left_rect.contains(pos) && state.active_pane == crate::state::PaneId::Right {
+                            state.switch_active_pane();
+                        } else if right_rect.contains(pos) && state.active_pane == crate::state::PaneId::Left {
+                            state.switch_active_pane();
+                        }
                     }
-                });
 
-                if let Some(pos) = ptr_interact {
-                    if left_rect.contains(pos) && state.active_pane == crate::state::PaneId::Right {
-                        state.switch_active_pane();
-                    } else if right_rect.contains(pos) && state.active_pane == crate::state::PaneId::Left {
-                        state.switch_active_pane();
-                    }
-                }
+                    let left_active = state.active_pane == crate::state::PaneId::Left;
+                    let snap_clone  = state.right_pane.clone();
 
-                let left_active = state.active_pane == crate::state::PaneId::Left;
-                let snap_clone  = state.right_pane.clone();
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        // ── Sol pane body ──────────────────────────────────────
+                        let (left_body_rect, left_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
 
-                    // ── Sol pane body ──────────────────────────────────────
-                    let (left_body_rect, left_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
+                        let ptr_pos = ui.ctx().pointer_interact_pos()
+                            .or_else(|| ui.ctx().pointer_latest_pos())
+                            .or_else(|| ui.ctx().pointer_hover_pos())
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+                        let left_hovered = left_body_resp.hovered() || ptr_pos.map_or(false, |p| left_body_rect.contains(p));
 
-                    let ptr_pos = ui.ctx().pointer_interact_pos()
-                        .or_else(|| ui.ctx().pointer_latest_pos())
-                        .or_else(|| ui.ctx().pointer_hover_pos())
-                        .or_else(|| ui.input(|i| i.pointer.latest_pos()));
-                    let left_hovered = left_body_resp.hovered() || ptr_pos.map_or(false, |p| left_body_rect.contains(p));
-
-                    // Drag & Drop onto inactive left pane (evaluated before children run)
-                    if !left_active && state.drag.dragging && left_hovered {
-                        ui.painter().rect_stroke(left_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.accent()));
-                        if ui.input(|i| i.pointer.any_released()) {
-                            if let Some(ref snap) = snap_clone {
-                                let dest = snap.nav.current_path.clone();
-                                state.drop_files_into_dir(dest);
+                        // Drag & Drop onto inactive left pane (evaluated before children run)
+                        if !left_active && state.drag.dragging && left_hovered {
+                            ui.painter().rect_stroke(left_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.accent()));
+                            if ui.input(|i| i.pointer.any_released()) {
+                                if let Some(ref snap) = snap_clone {
+                                    let dest = snap.nav.current_path.clone();
+                                    state.drop_files_into_dir(dest);
+                                }
                             }
                         }
-                    }
 
-                    let mut left_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
-                    if left_active {
-                        render_active_pane(&mut left_body_ui, t, state, "left", tx);
-                    } else {
-                        if let Some(ref snap) = snap_clone {
-                            render_inactive_pane(&mut left_body_ui, t, snap, "left", state, tx);
-                        }
-                    }
-
-                    // Splitter — body
-                    let sp_r = ui.cursor();
-                    ui.painter().vline(
-                        sp_r.min.x, sp_r.min.y..=sp_r.min.y + body_h,
-                        egui::Stroke::new(1.0_f32, t.colors.border()),
-                    );
-                    ui.add_space(splitter);
-
-                    // ── Sağ pane body ──────────────────────────────────────
-                    let (right_body_rect, right_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
-                    let right_hovered = right_body_resp.hovered() || ptr_pos.map_or(false, |p| right_body_rect.contains(p));
-
-                    // Drag & Drop onto inactive right pane (evaluated before children run)
-                    if left_active && state.drag.dragging && right_hovered {
-                        ui.painter().rect_stroke(right_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.warning()));
-                        if ui.input(|i| i.pointer.any_released()) {
+                        let left_tag = format!("{}_left", window_tag);
+                        let mut left_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        if left_active {
+                            render_active_pane(&mut left_body_ui, t, state, &left_tag, tx);
+                        } else {
                             if let Some(ref snap) = snap_clone {
-                                let dest = snap.nav.current_path.clone();
-                                state.drop_files_into_dir(dest);
+                                render_inactive_pane(&mut left_body_ui, t, snap, &left_tag, state, tx);
                             }
                         }
-                    }
 
-                    let mut right_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
-                    if !left_active {
-                        render_active_pane(&mut right_body_ui, t, state, "right", tx);
-                    } else {
-                        if let Some(ref snap) = snap_clone {
-                            render_inactive_pane(&mut right_body_ui, t, snap, "right", state, tx);
+                        // Splitter — body
+                        let sp_r = ui.cursor();
+                        ui.painter().vline(
+                            sp_r.min.x, sp_r.min.y..=sp_r.min.y + body_h,
+                            egui::Stroke::new(1.0_f32, t.colors.border()),
+                        );
+                        ui.add_space(splitter);
+
+                        // ── Sağ pane body ──────────────────────────────────────
+                        let (right_body_rect, right_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
+                        let right_hovered = right_body_resp.hovered() || ptr_pos.map_or(false, |p| right_body_rect.contains(p));
+
+                        // Drag & Drop onto inactive right pane (evaluated before children run)
+                        if left_active && state.drag.dragging && right_hovered {
+                            ui.painter().rect_stroke(right_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.warning()));
+                            if ui.input(|i| i.pointer.any_released()) {
+                                if let Some(ref snap) = snap_clone {
+                                    let dest = snap.nav.current_path.clone();
+                                    state.drop_files_into_dir(dest);
+                                }
+                            }
                         }
-                    }
-                });
 
-            } else {
-                // ── Single Pane (normal) ─────────────────────────────────
-                crate::ui::toolbar::render(ui, t, state);
-                ui.add_space(t.spacing.sm);
-                if state.panels.active == crate::state::ActivePanel::DevicesView {
-                    crate::ui::devices_view::render(ui, t, state, tx);
+                        let right_tag = format!("{}_right", window_tag);
+                        let mut right_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        if !left_active {
+                            render_active_pane(&mut right_body_ui, t, state, &right_tag, tx);
+                        } else {
+                            if let Some(ref snap) = snap_clone {
+                                render_inactive_pane(&mut right_body_ui, t, snap, &right_tag, state, tx);
+                            }
+                        }
+                    });
+
                 } else {
-                    crate::ui::file_grid::render(ui, t, state);
+                    // ── Single Pane (normal) ─────────────────────────────────
+                    crate::ui::toolbar::render(ui, t, state);
+                    ui.add_space(t.spacing.sm);
+                    if state.panels.active == crate::state::ActivePanel::DevicesView {
+                        crate::ui::devices_view::render(ui, t, state, tx);
+                    } else {
+                        let single_tag = format!("{}_single", window_tag);
+                        crate::ui::file_grid::render_tagged(ui, t, state, &single_tag);
+                    }
                 }
-            }
+            });
         });
 
         // ── Modal Paneller (overlay olarak) ─────────────────────────────
@@ -2579,7 +2591,7 @@ impl ArchExplorer {
 
         if !hovered_files.is_empty() && !is_recent_internal_drag {
             let screen_rect = ctx.screen_rect();
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dnd_hover_overlay")));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(format!("dnd_hover_overlay_{}", window_tag))));
             p.rect_stroke(
                 screen_rect.shrink(4.0),
                 egui::Rounding::same(10.0),
@@ -2677,7 +2689,10 @@ impl ArchExplorer {
                 .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
 
             let is_over_tab_bar = if let Some(p) = pointer_pos {
-                let tab_bar_rect = ctx.data_mut(|d| d.get_temp::<egui::Rect>(egui::Id::new("tab_bar_rect")));
+                let tab_bar_rect = ctx.data_mut(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(format!("tab_bar_rect_{}", window_tag)))
+                        .or_else(|| d.get_temp::<egui::Rect>(egui::Id::new("tab_bar_rect")))
+                });
                 tab_bar_rect.map_or_else(|| p.y < 76.0, |r| r.contains(p) || p.y <= r.bottom())
             } else {
                 false
@@ -2907,7 +2922,7 @@ impl ArchExplorer {
     }
 
     pub fn render_ui(&mut self, ctx: &egui::Context) {
-        Self::render_single_window_ui(ctx, &mut self.theme, &mut self.state, &self.tx, &self.runtime);
+        Self::render_single_window_ui(ctx, &mut self.theme, &mut self.state, &self.tx, &self.runtime, "win_root");
     }
 }
 

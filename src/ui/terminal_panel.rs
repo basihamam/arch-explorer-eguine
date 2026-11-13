@@ -73,6 +73,16 @@ pub fn render(
     state: &mut AppState,
     tx: &Sender<BackendMsg>,
 ) {
+    render_tagged(ctx, t, state, tx, "win_root");
+}
+
+pub fn render_tagged(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    state: &mut AppState,
+    tx: &Sender<BackendMsg>,
+    window_tag: &str,
+) {
     if !state.terminal.open {
         return;
     }
@@ -91,7 +101,7 @@ pub fn render(
         c.bg_mantle()
     };
 
-    egui::TopBottomPanel::bottom("bottom_terminal_panel")
+    egui::TopBottomPanel::bottom(format!("bottom_terminal_panel_{}", window_tag))
         .height_range(100.0..=650.0)
         .default_height(state.terminal.height)
         .resizable(true)

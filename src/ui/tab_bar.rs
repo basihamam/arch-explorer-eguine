@@ -107,9 +107,15 @@ pub fn apply_tab_action(state: &mut AppState, action: TabBarAction) {
 
 /// Renders tab bar as a top panel right beneath titlebar across the full window width
 pub fn render_top_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
+    render_top_panel_tagged(ctx, t, state, "win_root");
+}
+
+pub fn render_top_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState, window_tag: &str) {
     ctx.data_mut(|d| {
         d.insert_temp(Id::new("is_file_dragging"), state.drag.dragging);
         d.insert_temp(Id::new("drag_sources"), state.drag.sources.clone());
+        d.insert_temp(Id::new(format!("is_file_dragging_{}", window_tag)), state.drag.dragging);
+        d.insert_temp(Id::new(format!("drag_sources_{}", window_tag)), state.drag.sources.clone());
     });
 
     let tab_h = 34.0_f32;
@@ -124,7 +130,7 @@ pub fn render_top_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         c.bg_crust()
     };
 
-    egui::TopBottomPanel::top("top_tab_bar")
+    egui::TopBottomPanel::top(format!("top_tab_bar_{}", window_tag))
         .exact_height(tab_h)
         .show_separator_line(false)
         .frame(egui::Frame {
@@ -136,7 +142,10 @@ pub fn render_top_panel(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         })
         .show(ctx, |ui| {
             ui.set_height(tab_h);
-            ui.ctx().data_mut(|d| d.insert_temp(Id::new("tab_bar_rect"), ui.max_rect()));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(Id::new("tab_bar_rect"), ui.max_rect());
+                d.insert_temp(Id::new(format!("tab_bar_rect_{}", window_tag)), ui.max_rect());
+            });
             render_tab_bar_ui(ui, t, state);
         });
 }
