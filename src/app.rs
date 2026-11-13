@@ -66,7 +66,10 @@ pub enum BackendMsg {
     // Git repo durumu
     GitStatusLoaded(crate::backend::git::GitStatus),
     // Single-instance IPC: Dışarıdan gelen yeni pencere / sekme yolu
-    IpcOpenPath(String),
+    IpcOpenPath {
+        path: String,
+        new_window: bool,
+    },
     // Async dosya aktarımı tamamlandı
     TransferDone {
         success: bool,
@@ -80,6 +83,17 @@ pub enum BackendMsg {
         message: String,
         progress: f32,
     },
+}
+
+/// Nemo tarzı tek süreç altında bağımsız çalışan ek pencere (multi-viewport)
+pub struct SubWindow {
+    pub id: egui::ViewportId,
+    pub state: AppState,
+    pub tx: Sender<BackendMsg>,
+    pub rx: Receiver<BackendMsg>,
+    pub last_paste_time: Option<std::time::Instant>,
+    pub last_ctrl_time: Option<std::time::Instant>,
+    pub is_closed: bool,
 }
 
 pub struct ArchExplorer {
@@ -101,6 +115,10 @@ pub struct ArchExplorer {
     last_paste_time: Option<std::time::Instant>,
     // Ctrl tuşu zamanı: Hızlı klavye vuruşlarında ve xdotool simülasyonunda Ctrl bırakılsa bile kısayolu yakalar
     last_ctrl_time: Option<std::time::Instant>,
+
+    // Nemo tarzı çoklu pencere desteği (Multi-Viewport)
+    pub sub_windows: Vec<SubWindow>,
+    pub next_window_counter: u64,
 }
 
 impl ArchExplorer {
@@ -142,6 +160,8 @@ impl ArchExplorer {
             last_sidebar_refresh: std::time::Instant::now(),
             last_paste_time: None,
             last_ctrl_time: None,
+            sub_windows: Vec::new(),
+            next_window_counter: 0,
         };
 
         // İlk yükleme
@@ -184,9 +204,18 @@ impl ArchExplorer {
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
                     if reader.read_line(&mut line).is_ok() {
-                        let path = line.trim().to_string();
-                        if !path.is_empty() {
-                            ipc_tx.send(BackendMsg::IpcOpenPath(path)).ok();
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let (new_window, path) = if trimmed.starts_with("TAB ") {
+                                (false, trimmed["TAB ".len()..].trim().to_string())
+                            } else if trimmed.starts_with("WINDOW ") {
+                                (true, trimmed["WINDOW ".len()..].trim().to_string())
+                            } else {
+                                (true, trimmed)
+                            };
+                            if !path.is_empty() {
+                                ipc_tx.send(BackendMsg::IpcOpenPath { path, new_window }).ok();
+                            }
                         }
                     }
                 }
@@ -208,16 +237,16 @@ impl ArchExplorer {
 
     // ── Backend Tasks ────────────────────────────────────────────────────────
 
-    pub fn load_current_directory(&mut self) {
-        let path = self.state.nav.current_path.clone();
-        let hidden = self.state.dir.show_hidden;
-        let tx = self.tx.clone();
+    pub fn load_directory_for(state: &mut AppState, tx: &Sender<BackendMsg>) {
+        let path = state.nav.current_path.clone();
+        let hidden = state.dir.show_hidden;
+        let tx = tx.clone();
 
-        self.state.dir.is_loading = true;
-        self.state.needs_reload = false;
+        state.dir.is_loading = true;
+        state.needs_reload = false;
 
         let git_path = path.clone();
-        let git_tx = self.tx.clone();
+        let git_tx = tx.clone();
         std::thread::spawn(move || {
             let status = crate::backend::git::get_git_status_sync(&git_path);
             git_tx.send(BackendMsg::GitStatusLoaded(status)).ok();
@@ -276,6 +305,10 @@ impl ArchExplorer {
         });
     }
 
+    pub fn load_current_directory(&mut self) {
+        Self::load_directory_for(&mut self.state, &self.tx);
+    }
+
     // ── inotify watcher ──────────────────────────────────────────────────────
     // Sekmelerdeki veya mevcut dizindeki değişiklikleri izler ve ilgili sekmeleri günceller
 
@@ -292,6 +325,18 @@ impl ArchExplorer {
         let cur = &self.state.nav.current_path;
         if !cur.starts_with("adb://") && !cur.starts_with("trash:") && std::path::Path::new(cur).exists() {
             target_paths.insert(cur.clone());
+        }
+
+        for sw in &self.sub_windows {
+            for tab in &sw.state.tabs.tabs {
+                if !tab.path.starts_with("adb://") && !tab.path.starts_with("trash:") && std::path::Path::new(&tab.path).exists() {
+                    target_paths.insert(tab.path.clone());
+                }
+            }
+            let cur = &sw.state.nav.current_path;
+            if !cur.starts_with("adb://") && !cur.starts_with("trash:") && std::path::Path::new(cur).exists() {
+                target_paths.insert(cur.clone());
+            }
         }
 
         if target_paths == self.watched_paths && self._watcher.is_some() {
@@ -361,8 +406,8 @@ impl ArchExplorer {
 
     // ── Du cache ─────────────────────────────────────────────────────────────
 
-    pub fn request_du_size(&self, path: String) {
-        let tx = self.tx.clone();
+    pub fn request_du_size_for(path: String, tx: &Sender<BackendMsg>) {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             // Önce cache'den dene
             if let Some(size) = crate::backend::du_cache::get_cached_size(&path) {
@@ -375,20 +420,28 @@ impl ArchExplorer {
         });
     }
 
+    pub fn request_du_size(&self, path: String) {
+        Self::request_du_size_for(path, &self.tx);
+    }
+
     // ── Checksum ─────────────────────────────────────────────────────────────
 
-    pub fn request_checksum(&self, path: String) {
-        let tx = self.tx.clone();
+    pub fn request_checksum_for(path: String, tx: &Sender<BackendMsg>) {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let (md5, sha256) = crate::backend::checksum::compute_checksums(&path);
             tx.send(BackendMsg::ChecksumDone { md5, sha256, path }).ok();
         });
     }
 
+    pub fn request_checksum(&self, path: String) {
+        Self::request_checksum_for(path, &self.tx);
+    }
+
     // ── Archive ops ──────────────────────────────────────────────────────────
 
-    pub fn extract_archive(&self, archive_path: String, dest_dir: String) {
-        let tx = self.tx.clone();
+    pub fn extract_archive_for(archive_path: String, dest_dir: String, tx: &Sender<BackendMsg>) {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let ext = std::path::Path::new(&archive_path)
                 .extension().map(|e| e.to_str().unwrap_or("").to_lowercase())
@@ -433,6 +486,10 @@ impl ArchExplorer {
         });
     }
 
+    pub fn extract_archive(&self, archive_path: String, dest_dir: String) {
+        Self::extract_archive_for(archive_path, dest_dir, &self.tx);
+    }
+
     pub fn compress_files(&self, paths: Vec<String>, dest: String, format: &str) {
         let tx = self.tx.clone();
         let format = format.to_string();
@@ -466,8 +523,8 @@ impl ArchExplorer {
         });
     }
 
-    pub fn execute_async_transfer(&self, req: crate::state::TransferRequest) {
-        let tx = self.tx.clone();
+    pub fn execute_async_transfer_for(req: crate::state::TransferRequest, tx: &Sender<BackendMsg>) {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let total_items = req.sources.len().max(1);
             let dest_is_adb = req.dest_dir.starts_with("adb://");
@@ -661,34 +718,87 @@ impl ArchExplorer {
         });
     }
 
+    pub fn execute_async_transfer(&self, req: crate::state::TransferRequest) {
+        Self::execute_async_transfer_for(req, &self.tx);
+    }
+
     // ── Search debounce ──────────────────────────────────────────────────────
 
-    pub fn load_sidebar_data(&mut self) {
-        let tx = self.tx.clone();
-
+    pub fn load_sidebar_data_for(tx: &Sender<BackendMsg>, runtime: &tokio::runtime::Runtime) {
+        let tx1 = tx.clone();
         std::thread::spawn(move || {
             // Bookmarks
             let bms = get_bookmarks();
-            tx.send(BackendMsg::BookmarksLoaded(bms)).ok();
+            tx1.send(BackendMsg::BookmarksLoaded(bms)).ok();
 
             // Drives
             let drives = get_drives();
-            tx.send(BackendMsg::DrivesLoaded(drives)).ok();
+            tx1.send(BackendMsg::DrivesLoaded(drives)).ok();
         });
 
         // Block devices — async (zbus)
-        let tx2 = self.tx.clone();
-        self.runtime.spawn(async move {
+        let tx2 = tx.clone();
+        runtime.spawn(async move {
             let devs = list_block_devices();
             tx2.send(BackendMsg::BlockDevicesLoaded(devs)).ok();
         });
 
         // ADB devices
-        let tx3 = self.tx.clone();
+        let tx3 = tx.clone();
         std::thread::spawn(move || {
             let adb_devs = crate::backend::adb::list_adb_devices();
             tx3.send(BackendMsg::AdbDevicesLoaded(adb_devs)).ok();
         });
+    }
+
+    pub fn load_sidebar_data(&mut self) {
+        Self::load_sidebar_data_for(&self.tx, &self.runtime);
+        for sw in &self.sub_windows {
+            Self::load_sidebar_data_for(&sw.tx, &self.runtime);
+        }
+    }
+
+    pub fn open_new_window(&mut self, initial_path: Option<String>) {
+        self.next_window_counter += 1;
+        let counter = self.next_window_counter;
+        let v_id = egui::ViewportId::from_hash_of(format!("arch_subwin_{}", counter));
+
+        let (tx, rx) = channel::<BackendMsg>();
+        let mut state = AppState::new();
+
+        let path = initial_path.unwrap_or_else(|| {
+            self.state.nav.current_path.clone()
+        });
+        if std::path::Path::new(&path).exists() {
+            state.navigate(path.clone());
+        }
+
+        // Dizin listesini hemen yükle
+        Self::load_directory_for(&mut state, &tx);
+
+        // Git repo durumunu yükle
+        let git_cur = state.nav.current_path.clone();
+        let git_tx = tx.clone();
+        std::thread::spawn(move || {
+            let status = crate::backend::git::get_git_status_sync(&git_cur);
+            git_tx.send(BackendMsg::GitStatusLoaded(status)).ok();
+        });
+
+        // Sidebar verilerini yükle
+        Self::load_sidebar_data_for(&tx, &self.runtime);
+
+        self.sub_windows.push(SubWindow {
+            id: v_id,
+            state,
+            tx,
+            rx,
+            last_paste_time: None,
+            last_ctrl_time: None,
+            is_closed: false,
+        });
+
+        self.sync_watchers();
+        self.egui_ctx.request_repaint();
     }
 
     // ── Process incoming backend messages ────────────────────────────────────
@@ -852,6 +962,19 @@ impl ArchExplorer {
                         }
                     }
 
+                    // Alt pencereleri de (sub_windows) kontrol et ve gerekirse yenile
+                    for sw in &mut self.sub_windows {
+                        let sw_norm = sw.state.nav.current_path.trim_end_matches('/');
+                        if sw_norm == chg_norm {
+                            sw.state.needs_reload = true;
+                        }
+                        for tab in &mut sw.state.tabs.tabs {
+                            if tab.path.trim_end_matches('/') == chg_norm {
+                                tab.entries = None;
+                            }
+                        }
+                    }
+
                     // Du cache'i invalidate et
                     crate::backend::du_cache::invalidate(&changed_dir);
                 }
@@ -932,9 +1055,13 @@ impl ArchExplorer {
                 BackendMsg::GitStatusLoaded(status) => {
                     self.state.git_status = status;
                 }
-                BackendMsg::IpcOpenPath(path) => {
-                    self.state.open_in_new_tab(path);
-                    self.state.notify.info("Mevcut oturumda yeni sekme açıldı".into());
+                BackendMsg::IpcOpenPath { path, new_window } => {
+                    if new_window {
+                        self.open_new_window(Some(path));
+                    } else {
+                        self.state.open_in_new_tab(path);
+                        self.state.notify.info("Mevcut oturumda yeni sekme açıldı".into());
+                    }
                 }
                 BackendMsg::TransferProgress { id, message, progress } => {
                     self.state.notify.update_progress(&id, message, progress);
@@ -980,10 +1107,285 @@ impl ArchExplorer {
             }
         }
     }
+
+    fn handle_subwindow_message(sw: &mut SubWindow, msg: BackendMsg) {
+        match msg {
+            BackendMsg::DirectoryLoaded(listing) => {
+                let cur_norm = sw.state.nav.current_path.trim_end_matches('/');
+                let list_norm = listing.path.trim_end_matches('/');
+                let matches_current = cur_norm == list_norm 
+                    || (sw.state.nav.current_path.starts_with("trash:") && (listing.path.contains("/.local/share/Trash") || listing.path.starts_with("trash:")))
+                    || match (std::fs::canonicalize(&sw.state.nav.current_path), std::fs::canonicalize(&listing.path)) {
+                        (Ok(c1), Ok(c2)) => c1 == c2,
+                        _ => false,
+                    };
+
+                if matches_current {
+                    sw.state.pending_listing = Some(listing);
+                }
+                sw.state.dir.is_loading = false;
+            }
+            BackendMsg::DirectoryError(e) => {
+                sw.state.dir.is_loading = false;
+                let cur = sw.state.nav.current_path.clone();
+                if cur.starts_with("adb://") {
+                    if let Some((serial, dev_path)) = crate::backend::adb::parse_adb_path(&cur) {
+                        if dev_path != "/sdcard" && dev_path != "/" {
+                            sw.state.notify.warning("Klasör bulunamadı veya silindi, telefon ana dizinine dönülüyor…".into());
+                            let fallback = crate::backend::adb::make_adb_path(&serial, "/sdcard");
+                            sw.state.navigate(fallback);
+                            return;
+                        }
+                    }
+                } else if !std::path::Path::new(&cur).exists() {
+                    if let Some(home) = dirs::home_dir() {
+                        sw.state.notify.warning("Klasör bulunamadı veya silindi, Ana dizine dönülüyor…".into());
+                        sw.state.navigate(home.to_string_lossy().to_string());
+                        return;
+                    }
+                }
+                sw.state.pending_error = Some(e);
+            }
+            BackendMsg::DirectoryPermissionDenied(path) => {
+                sw.state.dir.is_loading = false;
+                if let Some(cached_pw) = crate::backend::fs_ops::get_root_password() {
+                    let tx = sw.tx.clone();
+                    let show_hidden = sw.state.dir.show_hidden;
+                    let path_c = path.clone();
+                    std::thread::spawn(move || {
+                        match crate::backend::fs_ops::list_directory_with_sudo(path_c.clone(), show_hidden, &cached_pw) {
+                            Ok(listing) => {
+                                tx.send(BackendMsg::DirectoryLoaded(listing)).ok();
+                            }
+                            Err(err) => {
+                                if err == "WRONG_PASSWORD" {
+                                    crate::backend::fs_ops::clear_root_password();
+                                    tx.send(BackendMsg::RootAuthWrongPassword).ok();
+                                } else {
+                                    tx.send(BackendMsg::DirectoryError(err)).ok();
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    sw.state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                        title: format!("\"{}\" dizinine erişmek için Root (Sudo) yetkisi gerekiyor", path),
+                        cmd: "ls".to_string(),
+                        args: vec![path.clone()],
+                        reload: true,
+                        auth_type: Some(format!("dir_access:{}", path)),
+                    });
+                    sw.state.pending_root_wrong = false;
+                }
+            }
+            BackendMsg::BookmarksLoaded(bms) => {
+                sw.state.sidebar.bookmarks = bms;
+            }
+            BackendMsg::DrivesLoaded(drives) => {
+                sw.state.sidebar.drives = drives;
+            }
+            BackendMsg::BlockDevicesLoaded(devs) => {
+                sw.state.sidebar.block_devices = devs;
+            }
+            BackendMsg::AdbDevicesLoaded(adb_devs) => {
+                sw.state.sidebar.adb_devices = adb_devs;
+            }
+            BackendMsg::MountDone { success, message, mount_point } => {
+                if success {
+                    if message.contains("Zaten mounted") {
+                        sw.state.notify.info(format!("Already mounted: {}", mount_point));
+                    } else {
+                        sw.state.notify.success(format!("Mounted: {}", mount_point));
+                    }
+                    sw.state.mount_flow_reset = true;
+                } else if message == "HIBERNATION: Windows hızlı başlatma açık — Windows'ta kapatın" {
+                    sw.state.notify.warning(message);
+                    sw.state.mount_flow_reset = true;
+                } else {
+                    sw.state.notify.error(message);
+                }
+            }
+            BackendMsg::UnmountDone { success, message, target } => {
+                if success {
+                    sw.state.notify.success(format!("Unmounted: {}", target));
+                    sw.state.mount_flow_reset = true;
+                    if sw.state.nav.current_path.starts_with(&target) {
+                        if let Some(home) = dirs::home_dir() {
+                            sw.state.navigate(home.to_string_lossy().to_string());
+                        }
+                    }
+                } else {
+                    sw.state.notify.error(format!("Unmount failed: {}", message));
+                }
+            }
+            BackendMsg::TerminalOutput { lines, sync_nav } => {
+                sw.state.terminal.is_running = false;
+                for line in lines {
+                    sw.state.terminal.history.push(line);
+                }
+                sw.state.terminal.scroll_to_bottom = true;
+                if let Some(path) = sync_nav {
+                    sw.state.navigate(path);
+                }
+            }
+            BackendMsg::MountNeedsPassword { device, label, error } => {
+                sw.state.pending_mount_password = Some((device, label, error));
+            }
+            BackendMsg::MountWrongPassword { device, label } => {
+                sw.state.pending_mount_wrong = Some((device, label));
+            }
+            BackendMsg::DirectoryChanged(changed_dir) => {
+                let cur_norm = sw.state.nav.current_path.trim_end_matches('/');
+                let chg_norm = changed_dir.trim_end_matches('/');
+                let matches_current = cur_norm == chg_norm
+                    || std::fs::canonicalize(cur_norm).map(|c| c.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default()
+                       == std::fs::canonicalize(chg_norm).map(|c| c.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default();
+                if matches_current {
+                    sw.state.needs_reload = true;
+                }
+                for tab in &mut sw.state.tabs.tabs {
+                    let tab_norm = tab.path.trim_end_matches('/');
+                    if tab_norm == chg_norm {
+                        tab.entries = None;
+                    }
+                }
+                crate::backend::du_cache::invalidate(&changed_dir);
+            }
+            BackendMsg::ChecksumDone { md5, sha256, path } => {
+                sw.state.pending_checksum = Some((path, md5, sha256));
+            }
+            BackendMsg::DuSizeDone { path, size } => {
+                sw.state.du_sizes.insert(path, size);
+            }
+            BackendMsg::SearchDone(results) => {
+                sw.state.dir.entries = std::sync::Arc::new(results);
+                sw.state.dir.is_loading = false;
+            }
+            BackendMsg::UndoDone { message, success, restored_paths } => {
+                if success {
+                    sw.state.notify.success(message);
+                    sw.state.needs_reload = true;
+                    if !restored_paths.is_empty() {
+                        let cur = sw.state.nav.current_path.trim_end_matches('/');
+                        let matching_in_cur: Vec<String> = restored_paths.iter()
+                            .filter(|p| {
+                                std::path::Path::new(p)
+                                    .parent()
+                                    .map(|parent| parent.to_string_lossy().trim_end_matches('/') == cur)
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect();
+                        if !matching_in_cur.is_empty() {
+                            sw.state.select_paths_and_queue(matching_in_cur);
+                        } else if let Some(first) = restored_paths.first() {
+                            if let Some(parent) = std::path::Path::new(first).parent() {
+                                let parent_str = parent.to_string_lossy().to_string();
+                                sw.state.navigate(parent_str);
+                                sw.state.select_paths_and_queue(restored_paths);
+                            }
+                        }
+                    }
+                } else {
+                    sw.state.notify.warning(message);
+                }
+            }
+            BackendMsg::ArchiveDone { success, message } => {
+                if success {
+                    sw.state.notify.success(message);
+                    sw.state.needs_reload = true;
+                } else {
+                    sw.state.notify.error(message);
+                }
+            }
+            BackendMsg::RootAuthDone { success, message, reload } => {
+                if success {
+                    sw.state.notify.success(message);
+                    if reload {
+                        sw.state.refresh();
+                    }
+                } else {
+                    sw.state.notify.error(message);
+                }
+                sw.state.pending_root_auth = None;
+                sw.state.pending_root_wrong = false;
+            }
+            BackendMsg::RootAuthWrongPassword => {
+                sw.state.pending_root_wrong = true;
+            }
+            BackendMsg::PreviewLoaded { path, result } => {
+                if sw.state.preview_loading.as_deref() == Some(&path) {
+                    sw.state.preview_loading = None;
+                }
+                if sw.state.preview_cache.len() >= 50 {
+                    if let Some(k) = sw.state.preview_cache.keys().next().cloned() {
+                        sw.state.preview_cache.remove(&k);
+                    }
+                }
+                sw.state.preview_cache.insert(path, result);
+            }
+            BackendMsg::GitStatusLoaded(status) => {
+                sw.state.git_status = status;
+            }
+            BackendMsg::IpcOpenPath { path, .. } => {
+                sw.state.open_in_new_tab(path);
+            }
+            BackendMsg::TransferProgress { id, message, progress } => {
+                sw.state.notify.update_progress(&id, message, progress);
+            }
+            BackendMsg::TransferDone { success, message, target_dir, selected_paths } => {
+                sw.state.notify.finish_progress("file_transfer", message, success);
+                if success {
+                    let cur_existing: std::collections::HashSet<String> = sw.state.dir.entries.iter().map(|e| e.path.clone()).collect();
+                    sw.state.selection.selected.retain(|p| cur_existing.contains(p));
+                    for p in &selected_paths {
+                        sw.state.preview_cache.remove(p);
+                    }
+                    if let Some(ref loading) = sw.state.preview_loading {
+                        if selected_paths.contains(loading) {
+                            sw.state.preview_loading = None;
+                        }
+                    }
+                    for tab in &mut sw.state.tabs.tabs {
+                        tab.entries = None;
+                    }
+                    if let Some(ref mut right_pane) = sw.state.right_pane {
+                        for tab in &mut right_pane.tabs.tabs {
+                            tab.entries = None;
+                        }
+                    }
+                    let cur = sw.state.nav.current_path.trim_end_matches('/');
+                    let tgt = target_dir.trim_end_matches('/');
+                    if cur == tgt && !selected_paths.is_empty() {
+                        sw.state.select_paths_and_queue(selected_paths);
+                    }
+                }
+                sw.state.dir.is_loading = false;
+                sw.state.refresh();
+                Self::load_directory_for(&mut sw.state, &sw.tx);
+            }
+        }
+    }
 }
 
 impl eframe::App for ArchExplorer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 0. Root pencere kapatılmak istendiğinde alt pencereler varsa birincisini ana pencereye terfi ettir
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.sub_windows.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let promoted = self.sub_windows.remove(0);
+                self.state = promoted.state;
+                self.tx = promoted.tx;
+                self.rx = promoted.rx;
+                self.last_paste_time = promoted.last_paste_time;
+                self.last_ctrl_time = promoted.last_ctrl_time;
+                self.sync_watchers();
+                ctx.request_repaint();
+                return;
+            }
+        }
+
         ctx.style_mut(|s| {
             s.interaction.resize_grab_radius_side = 12.0_f32;
         });
@@ -1001,6 +1403,11 @@ impl eframe::App for ArchExplorer {
 
         // 2. Pending state'leri uygula
         self.state.apply_pending();
+
+        // State'ten yeni pencere açma isteği geldi mi?
+        if let Some(target) = self.state.pending_new_window.take() {
+            self.open_new_window(target);
+        }
 
         if self.state.terminal.is_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1149,8 +1556,210 @@ impl eframe::App for ArchExplorer {
             d.insert_temp(egui::Id::new("drag_sources"), self.state.drag.sources.clone());
         });
 
-        // 7. UI render
+        // 7. UI render (Root Window)
         self.render_ui(ctx);
+
+        // ── Sub Windows (Multi-Viewport — Nemo benzeri tek süreç çoklu pencere) ──
+        for sw in &mut self.sub_windows {
+            // A. Mesajları işle
+            while let Ok(msg) = sw.rx.try_recv() {
+                Self::handle_subwindow_message(sw, msg);
+            }
+
+            // B. Pending state
+            sw.state.apply_pending();
+
+            // C. Reload gereksinimi
+            if sw.state.needs_reload && !sw.state.dir.is_loading {
+                Self::load_directory_for(&mut sw.state, &sw.tx);
+            }
+
+            // D. Search debounce
+            if let Some(t) = sw.state.pending_search_changed {
+                if t.elapsed() > std::time::Duration::from_millis(280) {
+                    sw.state.pending_search_changed = None;
+                    let q = sw.state.pending_search_query.take().unwrap_or_default();
+                    if !q.is_empty() {
+                        let tx = sw.tx.clone();
+                        let dir = sw.state.nav.current_path.clone();
+                        let query = q.clone();
+                        sw.state.dir.is_loading = true;
+                        std::thread::spawn(move || {
+                            let results = crate::backend::fs_ops::search_files(dir, query, Some(300));
+                            tx.send(BackendMsg::SearchDone(results)).ok();
+                        });
+                        sw.state.search.query = q;
+                    } else {
+                        sw.state.search.query.clear();
+                        sw.state.needs_reload = true;
+                    }
+                }
+            }
+
+            // E. Checksum request
+            if let Some(path) = sw.state.pending_checksum_request.take() {
+                Self::request_checksum_for(path, &sw.tx);
+            }
+
+            // F. Extract archive
+            if let Some((archive, dest)) = sw.state.pending_extract.take() {
+                let name = std::path::Path::new(&archive)
+                    .file_stem().map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "extracted".into());
+                let name = if name.ends_with(".tar") { name[..name.len()-4].to_string() } else { name };
+                let target_out = format!("{}/{}", dest.trim_end_matches('/'), name);
+
+                if std::path::Path::new(&target_out).exists() {
+                    let (dst_sz, dst_mod, _) = crate::state::get_file_summary(&target_out);
+                    let (src_sz, src_mod, _) = crate::state::get_file_summary(&archive);
+                    sw.state.conflict_dialog = Some(crate::state::ConflictDialogState {
+                        queue: vec![crate::state::ConflictItem {
+                            src_path: archive.clone(),
+                            dest_path: target_out.clone(),
+                            is_copy: true,
+                            is_dir: true,
+                            src_size: src_sz,
+                            dest_size: dst_sz,
+                            src_modified: src_mod,
+                            dest_modified: dst_mod,
+                        }],
+                        current_idx: 0,
+                        apply_to_all: false,
+                        policy_file: None,
+                        policy_dir: None,
+                        completed_undo_actions: Vec::new(),
+                        dest_dir: dest.clone(),
+                    });
+                } else {
+                    Self::extract_archive_for(archive, dest, &sw.tx);
+                }
+            }
+
+            // G. Du request
+            if let Some(path) = sw.state.pending_du_request.take() {
+                Self::request_du_size_for(path, &sw.tx);
+            }
+
+            // H. Transfer request
+            if let Some(req) = sw.state.pending_transfer.take() {
+                Self::execute_async_transfer_for(req, &sw.tx);
+            }
+
+            // I. Checksum result
+            if !matches!(sw.state.panels.active, crate::state::ActivePanel::Properties(_)) {
+                if let Some((path, md5, sha256)) = sw.state.pending_checksum.take() {
+                    sw.state.panels.open_checksum(path, md5, sha256);
+                }
+            }
+
+            // J. Notify tick
+            sw.state.notify.tick();
+
+            let win_id = sw.id;
+            let title = format!("Arch Explorer - {}", sw.state.nav.current_path);
+
+            let sw_state = &mut sw.state;
+            let sw_tx = &sw.tx;
+            let sw_paste = &mut sw.last_paste_time;
+            let sw_ctrl = &mut sw.last_ctrl_time;
+            let sw_is_closed = &mut sw.is_closed;
+            let runtime = &self.runtime;
+            let theme_engine = &mut self.theme;
+
+            ctx.show_viewport_immediate(
+                win_id,
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_inner_size([1120.0, 720.0])
+                    .with_min_inner_size([640.0, 420.0]),
+                |sub_ctx, _class| {
+                    if sub_ctx.input(|i| i.viewport().close_requested()) {
+                        *sw_is_closed = true;
+                        return;
+                    }
+
+                    sub_ctx.style_mut(|s| {
+                        s.interaction.resize_grab_radius_side = 12.0_f32;
+                    });
+                    sub_ctx.input_mut(|i| {
+                        if !i.modifiers.ctrl {
+                            i.smooth_scroll_delta *= 2.5;
+                        }
+                    });
+
+                    // Zoom
+                    let old_scale = sw_state.view_scale;
+                    sub_ctx.input(|i| {
+                        if i.modifiers.ctrl {
+                            let delta = i.raw_scroll_delta.y;
+                            if delta.abs() > 0.1 {
+                                let step = (delta / 53.0).clamp(-0.5, 0.5) * 0.15;
+                                sw_state.view_scale = (sw_state.view_scale + step).clamp(0.5, 2.5);
+                            } else {
+                                let zd = i.zoom_delta();
+                                if (zd - 1.0).abs() > 0.001 {
+                                    sw_state.view_scale = (sw_state.view_scale * zd).clamp(0.5, 2.5);
+                                }
+                            }
+                        }
+                    });
+                    if (sw_state.view_scale - old_scale).abs() > 0.001 {
+                        sw_state.set_view_scale_for_current_dir(sw_state.view_scale);
+                    }
+
+                    Self::handle_shortcuts_for_window(sw_state, sw_tx, sw_paste, sw_ctrl, sub_ctx);
+
+                    if sw_state.drag.dragging {
+                        let is_mouse_down = sub_ctx.input(|i| i.pointer.primary_down() || i.pointer.button_down(egui::PointerButton::Primary) || i.pointer.any_down());
+                        let any_released = sub_ctx.input(|i| i.pointer.any_released());
+                        if !is_mouse_down && !any_released {
+                            sw_state.drag.cancel();
+                        }
+                    }
+
+                    sub_ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("is_file_dragging"), sw_state.drag.dragging);
+                        d.insert_temp(egui::Id::new("drag_sources"), sw_state.drag.sources.clone());
+                    });
+
+                    Self::render_single_window_ui(sub_ctx, theme_engine, sw_state, sw_tx, runtime);
+
+                    let is_active = sw_state.dir.is_loading
+                        || sw_state.needs_reload
+                        || sw_state.terminal.is_running
+                        || sw_state.preview_loading.is_some()
+                        || !sw_state.notify.items.is_empty()
+                        || sw_state.drag.dragging
+                        || sw_state.media_player.is_playing
+                        || sw_state.pending_search_changed.is_some()
+                        || sw_state.conflict_dialog.is_some()
+                        || sw_state.pending_transfer.is_some()
+                        || sw_state.pending_root_auth.is_some()
+                        || sw_state.delete_error_dialog.is_some();
+
+                    if is_active {
+                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                    }
+                },
+            );
+        }
+
+        // Sub-window'lardan gelen yeni pencere istekleri
+        let spawned_paths: Vec<Option<String>> = self.sub_windows.iter_mut()
+            .filter_map(|w| w.state.pending_new_window.take())
+            .collect();
+        for p in spawned_paths {
+            self.open_new_window(p);
+        }
+
+        // Kapatılan alt pencereleri temizle
+        let had_closed = self.sub_windows.iter().any(|w| w.is_closed);
+        if had_closed {
+            self.sub_windows.retain(|w| !w.is_closed);
+            self.sync_watchers();
+        }
 
         // 8. Akıllı yenileme (Smart repaint) — animasyon/işlem varken akıcı (~30 FPS), boştayken GPU/CPU tasarrufu
         let is_active = self.state.dir.is_loading
@@ -1178,119 +1787,130 @@ impl eframe::App for ArchExplorer {
 }
 
 impl ArchExplorer {
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    pub fn handle_shortcuts_for_window(
+        state: &mut AppState,
+        tx: &Sender<BackendMsg>,
+        last_paste_time: &mut Option<std::time::Instant>,
+        last_ctrl_time: &mut Option<std::time::Instant>,
+        ctx: &egui::Context,
+    ) {
         use egui::Key;
 
         ctx.input(|i| {
             // Escape: Sürüklemeyi iptal et
-            if i.key_pressed(Key::Escape) && self.state.drag.dragging {
-                self.state.drag.cancel();
-                self.state.drag.last_drag_sources.clear();
-                self.state.drag.last_drag_time = None;
+            if i.key_pressed(Key::Escape) && state.drag.dragging {
+                state.drag.cancel();
+                state.drag.last_drag_sources.clear();
+                state.drag.last_drag_time = None;
+            }
+
+            // Yeni Pencere Kısayolu: Ctrl+Alt+N veya Ctrl+Shift+W
+            if (i.key_pressed(Key::N) && i.modifiers.alt && i.modifiers.ctrl)
+                || (i.key_pressed(Key::W) && i.modifiers.ctrl && i.modifiers.shift)
+            {
+                state.pending_new_window = Some(Some(state.nav.current_path.clone()));
             }
 
             // Back/Forward
             if i.key_pressed(Key::ArrowLeft) && i.modifiers.alt {
-                self.state.go_back();
+                state.go_back();
             }
             if i.key_pressed(Key::ArrowRight) && i.modifiers.alt {
-                self.state.go_forward();
+                state.go_forward();
             }
             if i.key_pressed(Key::ArrowUp) && i.modifiers.alt {
-                self.state.go_up();
+                state.go_up();
             }
 
             // Ctrl+P — Dual Pane toggle
             if i.key_pressed(Key::P) && i.modifiers.ctrl {
-                if self.state.dual_pane {
-                    self.state.close_dual_pane();
+                if state.dual_pane {
+                    state.close_dual_pane();
                 } else {
-                    self.state.open_dual_pane();
+                    state.open_dual_pane();
                 }
             }
 
             // F5 — Refresh / dual pane'de karşı panele kopyala
             if i.key_pressed(Key::F5) {
-                if self.state.dual_pane {
+                if state.dual_pane {
                     // F5: aktif pane'den karşı pane'e kopyala
-                    if let Some(dest) = self.state.other_pane_path() {
-                        for src in self.state.selected_paths() {
+                    if let Some(dest) = state.other_pane_path() {
+                        for src in state.selected_paths() {
                             let fname = std::path::Path::new(&src)
                                 .file_name().map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_default();
                             crate::backend::fs_ops::copy_item(src, format!("{}/{}", dest, fname)).ok();
                         }
-                        self.state.refresh();
+                        state.refresh();
                     }
                 } else {
-                    self.state.refresh();
+                    state.refresh();
                 }
             }
 
             // Toggle hidden
             if i.key_pressed(Key::H) && i.modifiers.ctrl {
-                self.state.dir.show_hidden = !self.state.dir.show_hidden;
-                self.state.refresh();
+                state.dir.show_hidden = !state.dir.show_hidden;
+                state.refresh();
             }
 
             // Ctrl+Shift+N — New Folder
             if i.key_pressed(Key::N) && i.modifiers.ctrl && i.modifiers.shift {
-                let path = crate::ui::context_menu::unique_new_folder_path(&self.state.nav.current_path);
-                crate::ui::context_menu::try_create_dir_or_elevate(&mut self.state, path);
+                let path = crate::ui::context_menu::unique_new_folder_path(&state.nav.current_path);
+                crate::ui::context_menu::try_create_dir_or_elevate(state, path);
             }
 
             // Ctrl+N — New File
             if i.key_pressed(Key::N) && i.modifiers.ctrl && !i.modifiers.shift {
-                let path = crate::ui::context_menu::unique_new_file_path(&self.state.nav.current_path);
-                crate::ui::context_menu::try_create_file_or_elevate(&mut self.state, path);
+                let path = crate::ui::context_menu::unique_new_file_path(&state.nav.current_path);
+                crate::ui::context_menu::try_create_file_or_elevate(state, path);
             }
 
             // Ctrl+T — yeni sekme
             if i.key_pressed(Key::T) && i.modifiers.ctrl {
-                let path = self.state.nav.current_path.clone();
-                self.state.tabs.new_tab(path);
-                let new_idx = self.state.tabs.active_idx;
-                self.state.switch_tab(new_idx);
+                let path = state.nav.current_path.clone();
+                state.tabs.new_tab(path);
+                let new_idx = state.tabs.active_idx;
+                state.switch_tab(new_idx);
             }
             // Ctrl+W — sekmeyi kapat
-            if i.key_pressed(Key::W) && i.modifiers.ctrl {
-                self.state.close_current_tab();
+            if i.key_pressed(Key::W) && i.modifiers.ctrl && !i.modifiers.shift {
+                state.close_current_tab();
             }
             // Ctrl+Tab — sonraki
             if i.key_pressed(Key::Tab) && i.modifiers.ctrl && !i.modifiers.shift {
-                let next = (self.state.tabs.active_idx + 1) % self.state.tabs.len();
-                self.state.switch_tab(next);
+                let next = (state.tabs.active_idx + 1) % state.tabs.len();
+                state.switch_tab(next);
             }
             // Ctrl+Shift+Tab — önceki
             if i.key_pressed(Key::Tab) && i.modifiers.ctrl && i.modifiers.shift {
-                let n = self.state.tabs.len();
-                let prev = if self.state.tabs.active_idx == 0 { n - 1 } else { self.state.tabs.active_idx - 1 };
-                self.state.switch_tab(prev);
+                let n = state.tabs.len();
+                let prev = if state.tabs.active_idx == 0 { n - 1 } else { state.tabs.active_idx - 1 };
+                state.switch_tab(prev);
             }
 
-            let term_typing = self.state.terminal.open && self.state.terminal.is_focused;
-            let search_focused = self.state.search.active && self.state.search.is_focused;
+            let term_typing = state.terminal.open && state.terminal.is_focused;
+            let search_focused = state.search.active && state.search.is_focused;
 
             // Ctrl tuşunu takip et — Hızlı tuş basımlarında veya xdotool'da Ctrl erkenden bırakılsa bile kısayol yakalanır
             let ctrl_held = i.modifiers.ctrl || i.modifiers.command;
             if ctrl_held {
-                self.last_ctrl_time = Some(std::time::Instant::now());
+                *last_ctrl_time = Some(std::time::Instant::now());
             }
-            let ctrl_active = ctrl_held || self.last_ctrl_time.map_or(false, |t| t.elapsed().as_millis() < 400);
+            let ctrl_active = ctrl_held || last_ctrl_time.map_or(false, |t| t.elapsed().as_millis() < 400);
 
             // Ctrl+C / Event::Copy — Copy
             let c_pressed = i.key_pressed(Key::C)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::C || *physical_key == Some(egui::Key::C)));
             let is_copy = (ctrl_active && c_pressed) || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            if is_copy && self.state.rename_target.is_none() && !search_focused && !term_typing {
-                let paths = self.state.selected_paths();
-                eprintln!("[Shortcuts] Ctrl+C algılandı! Seçili dosya sayısı: {}, yollar: {:?}", paths.len(), paths);
-                log::info!("Klavye kısayolu Ctrl+C algılandı. Seçili dosya sayısı: {}", paths.len());
+            if is_copy && state.rename_target.is_none() && !search_focused && !term_typing {
+                let paths = state.selected_paths();
                 if !paths.is_empty() {
                     let count = paths.len();
                     crate::backend::clipboard::clipboard_copy(paths.clone()).ok();
-                    self.state.set_action_paths("Kopyalandı", &paths);
-                    self.state.notify.info(format!("{} öğe kopyalandı", count));
+                    state.set_action_paths("Kopyalandı", &paths);
+                    state.notify.info(format!("{} öğe kopyalandı", count));
                 }
             }
 
@@ -1298,15 +1918,13 @@ impl ArchExplorer {
             let x_pressed = i.key_pressed(Key::X)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::X || *physical_key == Some(egui::Key::X)));
             let is_cut = (ctrl_active && x_pressed) || i.events.iter().any(|e| matches!(e, egui::Event::Cut));
-            if is_cut && self.state.rename_target.is_none() && !search_focused && !term_typing {
-                let paths = self.state.selected_paths();
-                eprintln!("[Shortcuts] Ctrl+X algılandı! Seçili dosya sayısı: {}", paths.len());
-                log::info!("Klavye kısayolu Ctrl+X algılandı. Seçili dosya sayısı: {}", paths.len());
+            if is_cut && state.rename_target.is_none() && !search_focused && !term_typing {
+                let paths = state.selected_paths();
                 if !paths.is_empty() {
                     let count = paths.len();
                     crate::backend::clipboard::clipboard_cut(paths.clone()).ok();
-                    self.state.set_action_paths("Kesildi", &paths);
-                    self.state.notify.info(format!("{} öğe kesildi", count));
+                    state.set_action_paths("Kesildi", &paths);
+                    state.notify.info(format!("{} öğe kesildi", count));
                 }
             }
 
@@ -1326,15 +1944,13 @@ impl ArchExplorer {
                 || (ctrl_active && (v_pressed || v_released))
                 || paste_event_text.is_some();
 
-            if is_paste && self.state.rename_target.is_none() && !search_focused && !term_typing {
+            if is_paste && state.rename_target.is_none() && !search_focused && !term_typing {
                 let now = std::time::Instant::now();
-                let recently_pasted = self.last_paste_time.map_or(false, |t| now.duration_since(t).as_millis() < 300);
+                let recently_pasted = last_paste_time.map_or(false, |t| now.duration_since(t).as_millis() < 300);
                 if !recently_pasted {
-                    self.last_paste_time = Some(now);
-                    self.last_ctrl_time = None; // Tetiklendikten sonra tüket
-                    let target_dir = self.state.active_context_path();
-                    eprintln!("[Shortcuts] Ctrl+V algılandı! Hedef dizin: {}", target_dir);
-                    log::info!("Klavye kısayolu Ctrl+V algılandı! Hedef dizin: {}", target_dir);
+                    *last_paste_time = Some(now);
+                    *last_ctrl_time = None; // Tetiklendikten sonra tüket
+                    let target_dir = state.active_context_path();
 
                     let cb_opt = crate::backend::clipboard::clipboard_get_fresh().or_else(|| {
                         paste_event_text.as_deref().and_then(|text| {
@@ -1350,21 +1966,16 @@ impl ArchExplorer {
                         })
                     });
 
-                    eprintln!("[Shortcuts] Pano durumu: {:?}", cb_opt.as_ref().map(|c| (&c.op, c.paths.len())));
-                    log::info!("Pano durumu: {:?}", cb_opt.as_ref().map(|c| (&c.op, c.paths.len())));
-
                     if let Some(cb) = cb_opt {
                         let is_copy = cb.op == crate::backend::clipboard::ClipboardOp::Copy;
                         if !is_copy {
                             let _ = crate::backend::clipboard::clipboard_clear();
                         }
-                        eprintln!("[Shortcuts] Yapıştırma işlemi başlatılıyor: {} öğe, hedef: {}, is_copy: {}", cb.paths.len(), target_dir, is_copy);
-                        self.state.set_action_paths("Yapıştırıldı", &cb.paths);
-                        self.state.notify.info(format!("{} öğe yapıştırılıyor…", cb.paths.len()));
-                        self.state.start_transfer(cb.paths, target_dir, is_copy);
+                        state.set_action_paths("Yapıştırıldı", &cb.paths);
+                        state.notify.info(format!("{} öğe yapıştırılıyor…", cb.paths.len()));
+                        state.start_transfer(cb.paths, target_dir, is_copy);
                     } else {
-                        eprintln!("[Shortcuts] Panoda yapıştırılacak dosya yok!");
-                        self.state.notify.warning("Panoda yapıştırılacak dosya yok".into());
+                        state.notify.warning("Panoda yapıştırılacak dosya yok".into());
                     }
                 }
             }
@@ -1372,28 +1983,27 @@ impl ArchExplorer {
             // Select all (Ctrl+A)
             let a_pressed = i.key_pressed(Key::A)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::A || *physical_key == Some(egui::Key::A)));
-            if ((ctrl_held && a_pressed) || (ctrl_active && a_pressed)) && !term_typing && !search_focused && self.state.rename_target.is_none() {
-                let entries = self.state.dir.entries.clone();
-                eprintln!("[Shortcuts] Ctrl+A algılandı! Toplam öğe: {}", entries.len());
-                self.state.selection.select_all(&entries);
+            if ((ctrl_held && a_pressed) || (ctrl_active && a_pressed)) && !term_typing && !search_focused && state.rename_target.is_none() {
+                let entries = state.dir.entries.clone();
+                state.selection.select_all(&entries);
             }
 
             // View modes: Ctrl+1 (Grid), Ctrl+2 (List), Ctrl+3 (Compact)
-            if !term_typing && !search_focused && self.state.rename_target.is_none() {
+            if !term_typing && !search_focused && state.rename_target.is_none() {
                 if i.key_pressed(Key::Num1) && i.modifiers.ctrl {
-                    self.state.set_view_mode_for_current_dir(crate::state::ViewMode::Grid);
+                    state.set_view_mode_for_current_dir(crate::state::ViewMode::Grid);
                 }
                 if i.key_pressed(Key::Num2) && i.modifiers.ctrl {
-                    self.state.set_view_mode_for_current_dir(crate::state::ViewMode::List);
+                    state.set_view_mode_for_current_dir(crate::state::ViewMode::List);
                 }
                 if i.key_pressed(Key::Num3) && i.modifiers.ctrl {
-                    self.state.set_view_mode_for_current_dir(crate::state::ViewMode::Compact);
+                    state.set_view_mode_for_current_dir(crate::state::ViewMode::Compact);
                 }
             }
 
             // Arrow keys for file selection and Shift+Arrow for range selection
-            if !term_typing && !search_focused && self.state.rename_target.is_none() {
-                let entries_len = self.state.dir.entries.len();
+            if !term_typing && !search_focused && state.rename_target.is_none() {
+                let entries_len = state.dir.entries.len();
                 if entries_len > 0 {
                     let mut move_dir: Option<isize> = None;
                     if i.key_pressed(Key::ArrowDown) && !i.modifiers.alt {
@@ -1403,11 +2013,11 @@ impl ArchExplorer {
                     }
 
                     if let Some(delta) = move_dir {
-                        let visible_entries = self.state.dir.visible_entries(&self.state.search.query);
+                        let visible_entries = state.dir.visible_entries(&state.search.query);
                         let v_len = visible_entries.len();
                         if v_len > 0 {
-                            let cur_path = self.state.selection.last_clicked.clone()
-                                .or_else(|| self.state.selected_paths().first().cloned());
+                            let cur_path = state.selection.last_clicked.clone()
+                                .or_else(|| state.selected_paths().first().cloned());
                             let cur_idx = cur_path.and_then(|p| visible_entries.iter().position(|e| e.path == p));
 
                             let next_idx = match cur_idx {
@@ -1417,13 +2027,13 @@ impl ArchExplorer {
                             let target_path = visible_entries[next_idx].path.clone();
 
                             if i.modifiers.shift {
-                                let anchor = self.state.selection.anchor.clone()
-                                    .or_else(|| self.state.selection.last_clicked.clone())
+                                let anchor = state.selection.anchor.clone()
+                                    .or_else(|| state.selection.last_clicked.clone())
                                     .unwrap_or_else(|| visible_entries[0].path.clone());
-                                self.state.selection.select_range(&visible_entries, &anchor, &target_path, i.modifiers.ctrl);
+                                state.selection.select_range(&visible_entries, &anchor, &target_path, i.modifiers.ctrl);
                             } else {
-                                self.state.set_action_paths("Seçildi", &[target_path.clone()]);
-                                self.state.selection.select_only(target_path);
+                                state.set_action_paths("Seçildi", &[target_path.clone()]);
+                                state.selection.select_only(target_path);
                             }
                         }
                     }
@@ -1431,41 +2041,41 @@ impl ArchExplorer {
             }
 
             // Delete & Shift+Delete — Dosyaları Sil / Çöp Kutusuna Taşı / Çöp Kutusundaysa Kalıcı Sil
-            if i.key_pressed(Key::Delete) && self.state.rename_target.is_none() && !search_focused && !term_typing {
-                let paths = self.state.selected_paths();
+            if i.key_pressed(Key::Delete) && state.rename_target.is_none() && !search_focused && !term_typing {
+                let paths = state.selected_paths();
                 if !paths.is_empty() {
-                    let is_in_trash = self.state.nav.current_path.starts_with("trash:")
-                        || self.state.nav.current_path.contains("/.local/share/Trash");
+                    let is_in_trash = state.nav.current_path.starts_with("trash:")
+                        || state.nav.current_path.contains("/.local/share/Trash");
                     let permanent = i.modifiers.shift || is_in_trash;
-                    crate::ui::context_menu::try_delete_or_elevate(&mut self.state, paths, permanent);
+                    crate::ui::context_menu::try_delete_or_elevate(state, paths, permanent);
                 }
             }
 
             // Left / Right Arrow Video Seek & Space Play/Pause (Medya oynatılıyorsa)
-            if (self.state.media_player.is_playing || self.state.media_player.is_paused) 
-                && self.state.rename_target.is_none() && !search_focused && !term_typing 
+            if (state.media_player.is_playing || state.media_player.is_paused) 
+                && state.rename_target.is_none() && !search_focused && !term_typing 
             {
                 if i.key_pressed(Key::ArrowLeft) && !i.modifiers.alt {
-                    self.state.media_player.seek_relative(-5.0);
+                    state.media_player.seek_relative(-5.0);
                 }
                 if i.key_pressed(Key::ArrowRight) && !i.modifiers.alt {
-                    self.state.media_player.seek_relative(5.0);
+                    state.media_player.seek_relative(5.0);
                 }
                 if i.key_pressed(Key::Space) {
-                    self.state.media_player.toggle_pause();
+                    state.media_player.toggle_pause();
                 }
             }
 
             // Search focus
             if i.key_pressed(Key::F) && i.modifiers.ctrl && !term_typing {
-                self.state.search.active = true;
-                self.state.search.request_focus = true;
+                state.search.active = true;
+                state.search.request_focus = true;
             }
 
             // Escape — panelleri kapat, seçimi temizle
             // Ctrl+Z — Undo
             if i.key_pressed(Key::Z) && i.modifiers.ctrl && !term_typing {
-                let tx = self.tx.clone();
+                let tx = tx.clone();
                 std::thread::spawn(move || {
                     match crate::backend::clipboard::undo_last() {
                         Ok(res) => tx.send(BackendMsg::UndoDone {
@@ -1483,63 +2093,63 @@ impl ArchExplorer {
             }
 
             // Ctrl+D — Duplicate
-            if i.key_pressed(Key::D) && i.modifiers.ctrl && self.state.rename_target.is_none() && !search_focused && !term_typing {
-                self.state.duplicate_selected();
+            if i.key_pressed(Key::D) && i.modifiers.ctrl && state.rename_target.is_none() && !search_focused && !term_typing {
+                state.duplicate_selected();
             }
 
             // F2 — inline rename
             if i.key_pressed(Key::F2) && !term_typing {
-                let sel = self.state.selected_paths();
+                let sel = state.selected_paths();
                 if sel.len() == 1 {
-                    self.state.start_rename(&sel[0]);
+                    state.start_rename(&sel[0]);
                 }
             }
 
             // Escape — rename iptal
             if i.key_pressed(Key::Escape) {
-                if self.state.rename_target.is_some() {
-                    self.state.cancel_rename();
+                if state.rename_target.is_some() {
+                    state.cancel_rename();
                 }
-                if self.state.panels.active != crate::state::ActivePanel::None {
-                    self.state.panels.close();
-                } else if self.state.search.active {
-                    self.state.search.clear();
+                if state.panels.active != crate::state::ActivePanel::None {
+                    state.panels.close();
+                } else if state.search.active {
+                    state.search.clear();
                 } else {
-                    self.state.selection.clear();
+                    state.selection.clear();
                 }
             }
 
             // Settings
             if i.key_pressed(Key::Comma) && i.modifiers.ctrl {
-                self.state.panels.open_settings();
+                state.panels.open_settings();
             }
 
             // Preview toggle — F3
             if i.key_pressed(Key::F3) {
-                if self.state.panels.active == crate::state::ActivePanel::Preview {
-                    self.state.media_player.stop();
-                    self.state.panels.close();
+                if state.panels.active == crate::state::ActivePanel::Preview {
+                    state.media_player.stop();
+                    state.panels.close();
                 } else {
-                    self.state.panels.open_preview();
+                    state.panels.open_preview();
                 }
             }
 
             // Terminal toggle — Ctrl + ` or F4
             if (i.key_pressed(Key::Backtick) && i.modifiers.ctrl) || i.key_pressed(Key::F4) {
-                let cur = self.state.active_context_path();
-                self.state.terminal.toggle(Some(cur));
+                let cur = state.active_context_path();
+                state.terminal.toggle(Some(cur));
             }
 
             // Enter — rename varsa onayla, yoksa seçili öğeyi aç
-            if i.key_pressed(Key::Enter) && !self.state.search.active {
-                if self.state.rename_target.is_some() {
-                    self.state.commit_rename();
+            if i.key_pressed(Key::Enter) && !state.search.active {
+                if state.rename_target.is_some() {
+                    state.commit_rename();
                 } else {
-                    let sel = self.state.selected_paths();
+                    let sel = state.selected_paths();
                     if sel.len() == 1 {
                         let p = &sel[0];
-                        if let Some(entry) = self.state.dir.entries.iter().find(|e| e.path == *p).cloned() {
-                            crate::ui::file_grid::open_entry(&mut self.state, &entry);
+                        if let Some(entry) = state.dir.entries.iter().find(|e| e.path == *p).cloned() {
+                            crate::ui::file_grid::open_entry(state, &entry);
                         }
                     }
                 }
@@ -1547,23 +2157,33 @@ impl ArchExplorer {
         });
     }
 
-    fn render_ui(&mut self, ctx: &egui::Context) {
-        // self.theme.active klonlanarak borçlanma (borrow) çakışması önlendi
-        let theme = self.theme.active.clone();
+    pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        Self::handle_shortcuts_for_window(&mut self.state, &self.tx, &mut self.last_paste_time, &mut self.last_ctrl_time, ctx);
+    }
+
+    pub fn render_single_window_ui(
+        ctx: &egui::Context,
+        theme_engine: &mut ThemeEngine,
+        state: &mut AppState,
+        tx: &Sender<BackendMsg>,
+        runtime: &tokio::runtime::Runtime,
+    ) {
+        // theme_engine.active klonlanarak borçlanma (borrow) çakışması önlendi
+        let theme = theme_engine.active.clone();
         let t = &theme;
 
         // ── Custom Titlebar ──────────────────────────────────────────────
-        crate::ui::titlebar::render(ctx, t, &mut self.state);
+        crate::ui::titlebar::render(ctx, t, state);
 
         // ── Top TabBar (under titlebar, full window width) ───────────────
         // Tek sekme ve tek bölme durumunda kullanıcı isteğiyle gizlenir (özel tasarım tercihi)
         // Ancak bir dosya/klasör sürüklenirken sekmelere veya yeni sekmeye bırakılabilmesi için gösterilir!
-        let show_tab_bar = self.state.dual_pane
-            || self.state.tabs.tabs.len() > 1
-            || self.state.drag.dragging
+        let show_tab_bar = state.dual_pane
+            || state.tabs.tabs.len() > 1
+            || state.drag.dragging
             || !ctx.input(|i| i.raw.hovered_files.is_empty());
         if show_tab_bar {
-            crate::ui::tab_bar::render_top_panel(ctx, t, &mut self.state);
+            crate::ui::tab_bar::render_top_panel(ctx, t, state);
         }
 
         // ── Ana layout: sidebar | content | preview ──────────────────────
@@ -1573,7 +2193,7 @@ impl ArchExplorer {
             .resizable(true)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                crate::ui::sidebar::render(ui, t, &mut self.state, &self.tx, &self.runtime);
+                crate::ui::sidebar::render(ui, t, state, tx, runtime);
             });
 
         // Sidebar resizer kontrolü (şeffaf çoklu seçimi engellemek için mandallama/latching)
@@ -1604,24 +2224,24 @@ impl ArchExplorer {
 
         // ── Preview Auto Open / Close based on preview_mode ──────────────
         // Çoklu seçim veya rubber-band şeffaf seçim önizleme panelini KESİNLİKLE kapatmaz!
-        let sel_paths = self.state.selected_paths();
-        let sel_changed = sel_paths != self.state.selection_prev;
+        let sel_paths = state.selected_paths();
+        let sel_changed = sel_paths != state.selection_prev;
 
-        if !self.state.is_rubber_banding {
-            match self.state.preview_mode {
+        if !state.is_rubber_banding {
+            match state.preview_mode {
                 crate::state::PreviewBehaviorMode::AlwaysOpen => {
-                    if self.state.panels.active == crate::state::ActivePanel::None {
-                        self.state.panels.open_preview();
+                    if state.panels.active == crate::state::ActivePanel::None {
+                        state.panels.open_preview();
                     }
                 }
                 crate::state::PreviewBehaviorMode::AutoOnSelect => {
                     if sel_changed {
                         if !sel_paths.is_empty() {
-                            if self.state.panels.active == crate::state::ActivePanel::None {
-                                self.state.panels.open_preview();
+                            if state.panels.active == crate::state::ActivePanel::None {
+                                state.panels.open_preview();
                             }
-                        } else if self.state.panels.active == crate::state::ActivePanel::Preview {
-                            self.state.panels.close();
+                        } else if state.panels.active == crate::state::ActivePanel::Preview {
+                            state.panels.close();
                         }
                     }
                 }
@@ -1629,17 +2249,17 @@ impl ArchExplorer {
                     if sel_changed {
                         if !sel_paths.is_empty() {
                             let p = &sel_paths[0];
-                            let should_open = if let Some(e) = self.state.dir.entries.iter().find(|e| e.path == *p) {
+                            let should_open = if let Some(e) = state.dir.entries.iter().find(|e| e.path == *p) {
                                 if e.is_dir {
-                                    self.state.preview_custom_dir
+                                    state.preview_custom_dir
                                 } else {
                                     let ext = e.extension.to_lowercase();
                                     match ext.as_str() {
-                                        "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg" => self.state.preview_custom_image,
-                                        "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv" => self.state.preview_custom_video,
-                                        "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a" => self.state.preview_custom_audio,
-                                        "rs"|"py"|"js"|"ts"|"go"|"c"|"cpp"|"h"|"lua"|"rb"|"sh"|"toml"|"json"|"yaml"|"yml"|"txt"|"log"|"md"|"css"|"html" => self.state.preview_custom_text,
-                                        "pdf"|"doc"|"docx"|"odt"|"epub" => self.state.preview_custom_doc,
+                                        "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg" => state.preview_custom_image,
+                                        "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv" => state.preview_custom_video,
+                                        "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a" => state.preview_custom_audio,
+                                        "rs"|"py"|"js"|"ts"|"go"|"c"|"cpp"|"h"|"lua"|"rb"|"sh"|"toml"|"json"|"yaml"|"yml"|"txt"|"log"|"md"|"css"|"html" => state.preview_custom_text,
+                                        "pdf"|"doc"|"docx"|"odt"|"epub" => state.preview_custom_doc,
                                         _ => false,
                                     }
                                 }
@@ -1647,45 +2267,45 @@ impl ArchExplorer {
                                 false
                             };
                             if should_open {
-                                if self.state.panels.active == crate::state::ActivePanel::None {
-                                    self.state.panels.open_preview();
+                                if state.panels.active == crate::state::ActivePanel::None {
+                                    state.panels.open_preview();
                                 }
-                            } else if self.state.panels.active == crate::state::ActivePanel::Preview {
-                                self.state.panels.close();
+                            } else if state.panels.active == crate::state::ActivePanel::Preview {
+                                state.panels.close();
                             }
-                        } else if self.state.panels.active == crate::state::ActivePanel::Preview {
-                            self.state.panels.close();
+                        } else if state.panels.active == crate::state::ActivePanel::Preview {
+                            state.panels.close();
                         }
                     }
                 }
             }
         }
-        self.state.selection_prev = sel_paths;
+        state.selection_prev = sel_paths;
 
         // Medya oynatıcı kontrolü: Eğer önizleme paneli açık değilse veya seçili dosya çalınan medyadan farklıysa durdur!
-        let preview_is_open = t.layout.preview_visible && self.state.panels.active == crate::state::ActivePanel::Preview;
+        let preview_is_open = t.layout.preview_visible && state.panels.active == crate::state::ActivePanel::Preview;
         if !preview_is_open {
-            if self.state.media_player.is_playing || self.state.media_player.is_paused {
-                self.state.media_player.stop();
+            if state.media_player.is_playing || state.media_player.is_paused {
+                state.media_player.stop();
             }
-        } else if let Some(ref current_media) = self.state.media_player.current_path.clone() {
-            let cur_selected = self.state.selected_paths();
+        } else if let Some(ref current_media) = state.media_player.current_path.clone() {
+            let cur_selected = state.selected_paths();
             if cur_selected.len() != 1 || cur_selected[0] != *current_media {
-                self.state.media_player.stop();
+                state.media_player.stop();
             }
         }
 
         let mut preview_is_resizing = false;
 
         if t.layout.preview_visible
-            && self.state.panels.active == crate::state::ActivePanel::Preview
+            && state.panels.active == crate::state::ActivePanel::Preview
         {
             let screen_w = ctx.screen_rect().width();
             let min_pw = 160.0_f32;
             let max_pw = (screen_w - 180.0).max(min_pw);
             let def_pw = 280.0_f32.min(max_pw);
 
-            let pw = self.state.preview_width.unwrap_or(def_pw).clamp(min_pw, max_pw);
+            let pw = state.preview_width.unwrap_or(def_pw).clamp(min_pw, max_pw);
 
             let prev_fill = if t.effects.glass_panels {
                 Color32::from_rgba_unmultiplied(
@@ -1708,7 +2328,7 @@ impl ArchExplorer {
                     ..Default::default()
                 })
                 .show(ctx, |ui| {
-                    crate::ui::preview_panel::render(ui, t, &mut self.state, &self.tx);
+                    crate::ui::preview_panel::render(ui, t, state, tx);
                 });
 
             let panel_rect = panel_resp.response.rect;
@@ -1757,29 +2377,29 @@ impl ArchExplorer {
 
             // Kullanıcı panel genişliğini değiştirdiğinde state'e yaz
             let actual_w = panel_resp.response.rect.width();
-            if actual_w > 0.0 && (was_resizing || ctx.input(|i| i.pointer.is_decidedly_dragging()) || self.state.preview_width.is_some()) {
-                self.state.preview_width = Some(actual_w.clamp(min_pw, max_pw));
+            if actual_w > 0.0 && (was_resizing || ctx.input(|i| i.pointer.is_decidedly_dragging()) || state.preview_width.is_some()) {
+                state.preview_width = Some(actual_w.clamp(min_pw, max_pw));
             }
         }
 
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("is_resizing_preview"), preview_is_resizing));
 
         // ── Bottom Terminal Panel (VS Codium style) ──────────────────────
-        crate::ui::terminal_panel::render(ctx, t, &mut self.state, &self.tx);
+        crate::ui::terminal_panel::render(ctx, t, state, tx);
 
         // ── Bottom Status Bar (Always docked and visible at bottom, Nemo style) ───
-        crate::ui::statusbar::render_bottom_panel(ctx, t, &mut self.state);
+        crate::ui::statusbar::render_bottom_panel(ctx, t, state);
 
         // ── Ana içerik ───────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.state.dual_pane {
+            if state.dual_pane {
                 // ── Dual Pane layout ─────────────────────────────────────
                 let avail_w  = ui.available_width();
                 let splitter = 1.0_f32;
                 let pane_w   = ((avail_w - splitter) / 2.0).max(80.0);
 
                 // Shared toolbar
-                crate::ui::toolbar::render(ui, t, &mut self.state);
+                crate::ui::toolbar::render(ui, t, state);
 
                 let body_h = ui.available_height().max(40.0);
 
@@ -1797,15 +2417,15 @@ impl ArchExplorer {
                 });
 
                 if let Some(pos) = ptr_interact {
-                    if left_rect.contains(pos) && self.state.active_pane == crate::state::PaneId::Right {
-                        self.state.switch_active_pane();
-                    } else if right_rect.contains(pos) && self.state.active_pane == crate::state::PaneId::Left {
-                        self.state.switch_active_pane();
+                    if left_rect.contains(pos) && state.active_pane == crate::state::PaneId::Right {
+                        state.switch_active_pane();
+                    } else if right_rect.contains(pos) && state.active_pane == crate::state::PaneId::Left {
+                        state.switch_active_pane();
                     }
                 }
 
-                let left_active = self.state.active_pane == crate::state::PaneId::Left;
-                let snap_clone  = self.state.right_pane.clone();
+                let left_active = state.active_pane == crate::state::PaneId::Left;
+                let snap_clone  = state.right_pane.clone();
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -1820,22 +2440,22 @@ impl ArchExplorer {
                     let left_hovered = left_body_resp.hovered() || ptr_pos.map_or(false, |p| left_body_rect.contains(p));
 
                     // Drag & Drop onto inactive left pane (evaluated before children run)
-                    if !left_active && self.state.drag.dragging && left_hovered {
+                    if !left_active && state.drag.dragging && left_hovered {
                         ui.painter().rect_stroke(left_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.accent()));
                         if ui.input(|i| i.pointer.any_released()) {
                             if let Some(ref snap) = snap_clone {
                                 let dest = snap.nav.current_path.clone();
-                                self.state.drop_files_into_dir(dest);
+                                state.drop_files_into_dir(dest);
                             }
                         }
                     }
 
                     let mut left_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     if left_active {
-                        render_active_pane(&mut left_body_ui, t, &mut self.state, "left", &self.tx);
+                        render_active_pane(&mut left_body_ui, t, state, "left", tx);
                     } else {
                         if let Some(ref snap) = snap_clone {
-                            render_inactive_pane(&mut left_body_ui, t, snap, "left", &mut self.state, &self.tx);
+                            render_inactive_pane(&mut left_body_ui, t, snap, "left", state, tx);
                         }
                     }
 
@@ -1852,110 +2472,110 @@ impl ArchExplorer {
                     let right_hovered = right_body_resp.hovered() || ptr_pos.map_or(false, |p| right_body_rect.contains(p));
 
                     // Drag & Drop onto inactive right pane (evaluated before children run)
-                    if left_active && self.state.drag.dragging && right_hovered {
+                    if left_active && state.drag.dragging && right_hovered {
                         ui.painter().rect_stroke(right_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.warning()));
                         if ui.input(|i| i.pointer.any_released()) {
                             if let Some(ref snap) = snap_clone {
                                 let dest = snap.nav.current_path.clone();
-                                self.state.drop_files_into_dir(dest);
+                                state.drop_files_into_dir(dest);
                             }
                         }
                     }
 
                     let mut right_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     if !left_active {
-                        render_active_pane(&mut right_body_ui, t, &mut self.state, "right", &self.tx);
+                        render_active_pane(&mut right_body_ui, t, state, "right", tx);
                     } else {
                         if let Some(ref snap) = snap_clone {
-                            render_inactive_pane(&mut right_body_ui, t, snap, "right", &mut self.state, &self.tx);
+                            render_inactive_pane(&mut right_body_ui, t, snap, "right", state, tx);
                         }
                     }
                 });
 
             } else {
                 // ── Single Pane (normal) ─────────────────────────────────
-                crate::ui::toolbar::render(ui, t, &mut self.state);
+                crate::ui::toolbar::render(ui, t, state);
                 ui.add_space(t.spacing.sm);
-                if self.state.panels.active == crate::state::ActivePanel::DevicesView {
-                    crate::ui::devices_view::render(ui, t, &mut self.state, &self.tx);
+                if state.panels.active == crate::state::ActivePanel::DevicesView {
+                    crate::ui::devices_view::render(ui, t, state, tx);
                 } else {
-                    crate::ui::file_grid::render(ui, t, &mut self.state);
+                    crate::ui::file_grid::render(ui, t, state);
                 }
             }
         });
 
         // ── Modal Paneller (overlay olarak) ─────────────────────────────
-        match &self.state.panels.active.clone() {
+        match state.panels.active.clone() {
             crate::state::ActivePanel::Mount => {
-                crate::ui::mount_panel::render(ctx, t, &mut self.state, &self.tx, &self.runtime);
+                crate::ui::mount_panel::render(ctx, t, state, tx, runtime);
             }
             crate::state::ActivePanel::Settings => {
-                crate::ui::settings::render(ctx, t, &mut self.state, &mut self.theme);
+                crate::ui::settings::render(ctx, t, state, theme_engine);
             }
             crate::state::ActivePanel::OpenWith(path) => {
                 let path = path.clone();
-                crate::ui::open_with::render(ctx, t, &mut self.state, &path);
+                crate::ui::open_with::render(ctx, t, state, &path);
             }
             crate::state::ActivePanel::Properties(path) => {
                 let path = path.clone();
-                crate::ui::properties::render(ctx, t, &mut self.state, &path);
+                crate::ui::properties::render(ctx, t, state, &path);
             }
             crate::state::ActivePanel::Checksum(path, md5, sha256) => {
                 let (path, md5, sha256) = (path.clone(), md5.clone(), sha256.clone());
-                render_checksum_dialog(ctx, t, &mut self.state, &path, &md5, &sha256);
+                render_checksum_dialog(ctx, t, state, &path, &md5, &sha256);
             }
             crate::state::ActivePanel::Compress => {
-                let sel = self.state.selected_paths();
-                let cur = self.state.nav.current_path.clone();
-                render_compress_dialog(ctx, t, &mut self.state, sel, cur, &self.tx);
+                let sel = state.selected_paths();
+                let cur = state.nav.current_path.clone();
+                render_compress_dialog(ctx, t, state, sel, cur, tx);
             }
             crate::state::ActivePanel::BulkRename => {
-                crate::ui::bulk_rename::render(ctx, t, &mut self.state);
+                crate::ui::bulk_rename::render(ctx, t, state);
             }
             crate::state::ActivePanel::DevicesView => {
                 // DevicesView CentralPanel içinde render edilir
             }
             crate::state::ActivePanel::Network => {
-                crate::ui::network::render(ctx, t, &mut self.state);
+                crate::ui::network::render(ctx, t, state);
             }
             crate::state::ActivePanel::Commands => {
-                crate::ui::commands_panel::render(ctx, t, &mut self.state);
+                crate::ui::commands_panel::render(ctx, t, state);
             }
             _ => {}
         }
 
         // ── Context Menu ─────────────────────────────────────────────────
-        if self.state.panels.context_menu.is_some() {
-            crate::ui::context_menu::render(ctx, t, &mut self.state, &self.tx, &self.runtime);
+        if state.panels.context_menu.is_some() {
+            crate::ui::context_menu::render(ctx, t, state, tx, runtime);
         }
 
         // ── Bildirimler ──────────────────────────────────────────────────
-        crate::ui::notifications::render(ctx, t, &mut self.state);
+        crate::ui::notifications::render(ctx, t, state);
 
         // ── Root Authentication Dialog ───────────────────────────────────
-        if self.state.pending_root_auth.is_some() {
-            render_root_auth_dialog(ctx, t, &mut self.state, &self.tx);
+        if state.pending_root_auth.is_some() {
+            render_root_auth_dialog(ctx, t, state, tx);
         }
 
         // ── File Conflict Dialog ─────────────────────────────────────────
-        if self.state.conflict_dialog.is_some() {
-            render_conflict_dialog(ctx, t, &mut self.state);
+        if state.conflict_dialog.is_some() {
+            render_conflict_dialog(ctx, t, state);
         }
 
         // ── Delete Error Dialog ──────────────────────────────────────────
-        if self.state.delete_error_dialog.is_some() {
-            render_delete_error_dialog(ctx, t, &mut self.state);
+        if state.delete_error_dialog.is_some() {
+            render_delete_error_dialog(ctx, t, state);
         }
 
         // ── Fullscreen Video Overlay (arch-explorer-sorcerer style) ──────
-        if self.state.is_video_fullscreen {
-            render_fullscreen_video(ctx, t, &mut self.state);
+        if state.is_video_fullscreen {
+            render_fullscreen_video(ctx, t, state);
         }
 
         // ── OS-level Drag & Drop (External files dropped from Nemo, Firefox, Chrome, Desktop) ──
         let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
-        let is_recent_internal_drag = self.state.drag.dragging
-            || self.state.drag.last_drag_time.map_or(false, |t| t.elapsed() < std::time::Duration::from_millis(2000));
+        let is_recent_internal_drag = state.drag.dragging
+            || state.drag.last_drag_time.map_or(false, |t| t.elapsed() < std::time::Duration::from_millis(2000));
 
         if !hovered_files.is_empty() && !is_recent_internal_drag {
             let screen_rect = ctx.screen_rect();
@@ -1996,11 +2616,11 @@ impl ArchExplorer {
 
             // Eğer bırakılan dosyalar bu uygulamanın kendi başlattığı dahili sürüklemeden geldiyse,
             // bunu harici (external) bir transfer gibi ele alma!
-            let is_from_self = if let Some(last_time) = self.state.drag.last_drag_time {
+            let is_from_self = if let Some(last_time) = state.drag.last_drag_time {
                 if last_time.elapsed() < std::time::Duration::from_millis(10000) {
                     paths.iter().any(|p| {
                         let p_path = std::path::Path::new(p);
-                        self.state.drag.last_drag_sources.iter().any(|src| {
+                        state.drag.last_drag_sources.iter().any(|src| {
                             p == src || std::path::Path::new(src) == p_path
                         })
                     })
@@ -2011,12 +2631,12 @@ impl ArchExplorer {
                 false
             };
 
-            let is_internal_drag = self.state.drag.dragging || is_from_self;
+            let is_internal_drag = state.drag.dragging || is_from_self;
 
             // Target directory calculation
-            let target_dir = if let Some(target) = self.state.drag.target_dir.take() {
+            let target_dir = if let Some(target) = state.drag.target_dir.take() {
                 target
-            } else if self.state.dual_pane {
+            } else if state.dual_pane {
                 let screen_w = ctx.screen_rect().width();
                 let ptr_x = ctx.pointer_interact_pos()
                     .or_else(|| ctx.pointer_latest_pos())
@@ -2033,22 +2653,22 @@ impl ArchExplorer {
                 let content_w = (screen_w - sidebar_w).max(100.0);
                 let mid_x = sidebar_w + content_w / 2.0;
 
-                let left_active = self.state.active_pane == crate::state::PaneId::Left;
+                let left_active = state.active_pane == crate::state::PaneId::Left;
                 if ptr_x > mid_x {
                     if left_active {
-                        self.state.other_pane_path().unwrap_or_else(|| self.state.active_context_path())
+                        state.other_pane_path().unwrap_or_else(|| state.active_context_path())
                     } else {
-                        self.state.active_context_path()
+                        state.active_context_path()
                     }
                 } else {
                     if left_active {
-                        self.state.active_context_path()
+                        state.active_context_path()
                     } else {
-                        self.state.other_pane_path().unwrap_or_else(|| self.state.active_context_path())
+                        state.other_pane_path().unwrap_or_else(|| state.active_context_path())
                     }
                 }
             } else {
-                self.state.active_context_path()
+                state.active_context_path()
             };
 
             let pointer_pos = ctx.pointer_interact_pos()
@@ -2063,16 +2683,16 @@ impl ArchExplorer {
                 false
             };
 
-            let copy_mode = self.state.drag.copy_mode;
+            let copy_mode = state.drag.copy_mode;
             let sources = if !paths.is_empty() {
                 paths.clone()
             } else {
-                self.state.drag.sources.clone()
+                state.drag.sources.clone()
             };
 
-            self.state.drag.cancel();
-            self.state.drag.last_drag_sources.clear();
-            self.state.drag.last_drag_time = None;
+            state.drag.cancel();
+            state.drag.last_drag_sources.clear();
+            state.drag.last_drag_time = None;
 
             if is_over_tab_bar {
                 // Eğer bu sürükleme kendi uygulamamızdan geldiyse (is_internal_drag veya is_from_self),
@@ -2095,8 +2715,8 @@ impl ArchExplorer {
                         let name = std::path::Path::new(&target).file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| target.clone());
-                        self.state.open_in_new_tab_at_end(target);
-                        self.state.notify.info(format!("Yeni sekme açıldı: {}", name));
+                        state.open_in_new_tab_at_end(target);
+                        state.notify.info(format!("Yeni sekme açıldı: {}", name));
                     }
                 }
                 ctx.request_repaint();
@@ -2120,15 +2740,15 @@ impl ArchExplorer {
                 } else {
                     let is_copy = if is_internal_drag { copy_mode } else { true };
                     log::info!("Files dropped into {} (copy={}): {:?}", target_dir, is_copy, effective_sources);
-                    self.state.notify.info(format!("{} öğe aktarılıyor -> {}", effective_sources.len(), target_dir));
-                    self.state.start_transfer_drag(effective_sources, target_dir, is_copy);
+                    state.notify.info(format!("{} öğe aktarılıyor -> {}", effective_sources.len(), target_dir));
+                    state.start_transfer_drag(effective_sources, target_dir, is_copy);
                     ctx.request_repaint();
                 }
             }
         }
 
         // ── Floating Drag Ghost / Badge ──────────────────────────────────
-        if self.state.drag.dragging && !self.state.drag.sources.is_empty() && !ctx.input(|i| i.pointer.any_released()) {
+        if state.drag.dragging && !state.drag.sources.is_empty() && !ctx.input(|i| i.pointer.any_released()) {
             let pointer_pos = ctx.pointer_interact_pos()
                 .or_else(|| ctx.pointer_latest_pos())
                 .or_else(|| ctx.pointer_hover_pos())
@@ -2136,15 +2756,15 @@ impl ArchExplorer {
 
             if let Some(pos) = pointer_pos {
                 let badge_pos = pos + egui::vec2(14.0, 14.0);
-                let first = &self.state.drag.sources[0];
-                let count = self.state.drag.sources.len();
+                let first = &state.drag.sources[0];
+                let count = state.drag.sources.len();
 
                 let p = std::path::Path::new(first);
                 let is_dir = p.is_dir()
                     || (first.starts_with("adb://") && (first.ends_with('/') || !first.split('/').last().unwrap_or("").contains('.')))
-                    || self.state.dir.entries.iter().find(|e| &e.path == first).map_or(false, |e| e.is_dir);
+                    || state.dir.entries.iter().find(|e| &e.path == first).map_or(false, |e| e.is_dir);
 
-                let name = if let Some(e) = self.state.dir.entries.iter().find(|e| &e.path == first) {
+                let name = if let Some(e) = state.dir.entries.iter().find(|e| &e.path == first) {
                     e.name.clone()
                 } else {
                     let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -2275,15 +2895,19 @@ impl ArchExplorer {
 
         // ── End of frame drag cleanup ────────────────────────────────────
         // If mouse button was released anywhere and no drop handled it, cancel drag
-        if self.state.drag.dragging && ctx.input(|i| i.pointer.any_released() || !i.pointer.any_down() || !i.pointer.button_down(egui::PointerButton::Primary)) {
-            self.state.drag.cancel();
-            self.state.drag.last_drag_sources.clear();
-            self.state.drag.last_drag_time = None;
+        if state.drag.dragging && ctx.input(|i| i.pointer.any_released() || !i.pointer.any_down() || !i.pointer.button_down(egui::PointerButton::Primary)) {
+            state.drag.cancel();
+            state.drag.last_drag_sources.clear();
+            state.drag.last_drag_time = None;
         }
 
         // ── Session Auto-Save (Tabs & Split View Persistence) ────────────
         // Periodically or upon changes, save tabs and split view to ~/.config/arch-explorer/session.json
-        self.state.save_session_state();
+        state.save_session_state();
+    }
+
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
+        Self::render_single_window_ui(ctx, &mut self.theme, &mut self.state, &self.tx, &self.runtime);
     }
 }
 

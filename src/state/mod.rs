@@ -1495,6 +1495,7 @@ pub struct AppState {
     pub perf_settings: PerfSettings,
     pub pending_transfer: Option<TransferRequest>,
     pub last_action: Option<String>,
+    pub pending_new_window: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1637,6 +1638,7 @@ impl AppState {
             perf_settings:            load_perf_settings(),
             pending_transfer:         None,
             last_action:              None,
+            pending_new_window:       None,
         };
 
         let init_path = app_state.nav.current_path.clone();

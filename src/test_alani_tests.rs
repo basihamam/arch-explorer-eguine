@@ -733,4 +733,58 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn test_18_multi_viewport_single_process_windows_and_promotion() {
+        use crate::app::SubWindow;
+        use crate::state::AppState;
+        use std::sync::mpsc::channel;
+
+        let mut sub_windows: Vec<SubWindow> = Vec::new();
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+
+        let mut state1 = AppState::new();
+        state1.navigate("/home/aiuser".to_string());
+
+        sub_windows.push(SubWindow {
+            id: egui::ViewportId::from_hash_of("subwin_1"),
+            state: state1,
+            tx: tx1,
+            rx: rx1,
+            last_paste_time: None,
+            last_ctrl_time: None,
+            is_closed: false,
+        });
+
+        assert_eq!(sub_windows.len(), 1);
+        assert_eq!(sub_windows[0].state.nav.current_path, "/home/aiuser");
+
+        // 2. İkinci pencere aç
+        let mut state2 = AppState::new();
+        state2.navigate("/tmp".to_string());
+        sub_windows.push(SubWindow {
+            id: egui::ViewportId::from_hash_of("subwin_2"),
+            state: state2,
+            tx: tx2,
+            rx: rx2,
+            last_paste_time: None,
+            last_ctrl_time: None,
+            is_closed: false,
+        });
+        assert_eq!(sub_windows.len(), 2);
+
+        // 3. Alt pencere kapatma simülasyonu
+        sub_windows[1].is_closed = true;
+        sub_windows.retain(|w| !w.is_closed);
+        assert_eq!(sub_windows.len(), 1);
+
+        // 4. Ana pencere kapatıldığında alt pencerenin ana pencereye terfi etmesi simülasyonu
+        let promoted = sub_windows.remove(0);
+        assert_eq!(promoted.state.nav.current_path, "/home/aiuser");
+        let mut main_state = AppState::new();
+        main_state = promoted.state;
+        assert_eq!(main_state.nav.current_path, "/home/aiuser");
+        assert_eq!(sub_windows.len(), 0);
+    }
 }

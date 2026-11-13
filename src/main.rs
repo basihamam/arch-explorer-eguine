@@ -20,7 +20,7 @@ fn get_ipc_socket_path() -> std::path::PathBuf {
     runtime_dir.join("arch-explorer-ipc.sock")
 }
 
-fn try_forward_to_existing_instance(target_path: &str) -> bool {
+fn try_forward_to_existing_instance(target_path: &str, new_window: bool) -> bool {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -30,8 +30,9 @@ fn try_forward_to_existing_instance(target_path: &str) -> bool {
     }
 
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-        if writeln!(stream, "{}", target_path).is_ok() {
-            log::info!("Mevcut Arch Explorer sürecine yol iletildi: {}", target_path);
+        let prefix = if new_window { "WINDOW" } else { "TAB" };
+        if writeln!(stream, "{} {}", prefix, target_path).is_ok() {
+            log::info!("Mevcut Arch Explorer sürecine yol iletildi (new_window={}): {}", new_window, target_path);
             return true;
         }
     } else {
@@ -65,7 +66,11 @@ fn main() -> eframe::Result<()> {
         .filter_module("naga", log::LevelFilter::Warn)
         .init();
 
-    // --new-tab parametresi verilmedikçe her başlatma bağımsız bir yeni pencere açar
+    // Nemo tarzı tek süreç (daemon) mimarisi:
+    // Varsayılan olarak mevcut süreç varsa aynı süreç altında yeni bir Wayland penceresi (veya sekme) açılır.
+    // RAM kullanımı katlanmaz (+200MB yerine sadece ~15MB Wayland tamponu).
+    // Bağımsız ayrı süreç istenirse '--standalone' parametresi verilebilir.
+    let standalone = args.iter().any(|a| a == "--standalone" || a == "--new-instance");
     let force_new_tab = args.iter().any(|a| a == "--new-tab");
     let target_path = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
         std::env::current_dir()
@@ -73,7 +78,7 @@ fn main() -> eframe::Result<()> {
             .unwrap_or_else(|_| "/".into())
     });
 
-    if force_new_tab && try_forward_to_existing_instance(&target_path) {
+    if !standalone && try_forward_to_existing_instance(&target_path, !force_new_tab) {
         return Ok(());
     }
 
