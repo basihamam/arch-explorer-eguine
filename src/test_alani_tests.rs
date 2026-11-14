@@ -859,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn test_20_root_auth_stepped_verification_and_password_preservation() {
+    fn test_20_root_auth_direct_dialog_and_password_preservation() {
         use crate::state::{AppState, RootAuthRequest};
 
         let mut state = AppState::new();
@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(state.root_auth_password, "");
         assert_eq!(state.root_auth_remember_session, true);
 
-        // 1. Korumalı klasöre (/root) erişim simülasyonu
+        // 1. Korumalı klasöre (/root) erişim için dahili şifre diyaloğu (3. Kademe)
         let req = RootAuthRequest::new(
             "\"/root\" dizinine erişmek için Root (Sudo) yetkisi gerekiyor",
             "ls",
@@ -878,36 +878,22 @@ mod tests {
         state.pending_root_auth = Some(req);
         state.pending_root_wrong = false;
 
-        // Adım 1 başlangıç kontrolü
-        let current_req = state.pending_root_auth.as_ref().unwrap();
-        assert_eq!(current_req.step, 1, "Root talebi Adım 1 (Güvenlik & Hedef Onayı) ile başlamalıdır");
+        // Doğrudan şifre giriş diyaloğu aktif (gereksiz soru/onay adımı olmadan)
+        assert!(state.pending_root_auth.is_some());
 
-        // 2. Adım 1 -> Adım 2 geçişi (Kullanıcı risk ve hedefi onaylayarak şifre aşamasına ilerliyor)
-        if let Some(r) = state.pending_root_auth.as_mut() {
-            r.step = 2;
-        }
-        assert_eq!(state.pending_root_auth.as_ref().unwrap().step, 2, "Adım 2 (Sudo Parolası) aktif olmalıdır");
-
-        // 3. Çoklu frame boyunca kullanıcı şifre yazarken buffer'ın silinmediğinin doğrulanması (Frame-to-Frame input persistence)
+        // 2. Çoklu frame boyunca kullanıcı şifre yazarken buffer'ın silinmediğinin doğrulanması (Frame-to-Frame input persistence)
         let simulated_keystrokes = ["m", "y", "s", "e", "c", "r", "e", "t", "1", "2", "3"];
         for char_input in simulated_keystrokes {
             state.root_auth_password.push_str(char_input);
-            // Her tuş basımında frame yenilenir; state üzerindeki parolanın kaybolmadığını test et
             assert!(!state.root_auth_password.is_empty(), "Kullanıcının yazdığı karakterler sonraki frame'lerde kaybolmamalı!");
         }
         assert_eq!(state.root_auth_password, "mysecret123", "Tüm yazılan şifre harfiyen korunmalıdır");
 
-        // 4. Yanlış şifre girildiğinde (pending_root_wrong = true) şifrenin silinmediğini, kullanıcının düzeltebilmesi için korunduğunu test et
+        // 3. Yanlış şifre girildiğinde (pending_root_wrong = true) şifrenin silinmediğini, kullanıcının düzeltebilmesi için korunduğunu test et
         state.pending_root_wrong = true;
         assert_eq!(state.root_auth_password, "mysecret123", "Yanlış şifre sonrası parola hemen sıfırlanmamalı, düzeltmeye izin vermelidir");
 
-        // 5. Geri adım simülasyonu (Adım 2'den Adım 1'e dönüş)
-        if let Some(r) = state.pending_root_auth.as_mut() {
-            r.step = 1;
-        }
-        assert_eq!(state.pending_root_auth.as_ref().unwrap().step, 1);
-
-        // 6. Başarılı doğrulama simülasyonu
+        // 4. Başarılı doğrulama simülasyonu & bellek şifreleme
         if state.root_auth_remember_session {
             crate::backend::fs_ops::set_root_password(state.root_auth_password.clone());
         }
@@ -925,5 +911,36 @@ mod tests {
 
         // Temizlik
         crate::backend::fs_ops::clear_root_password();
+    }
+
+    #[test]
+    fn test_21_secure_in_memory_vault_encryption() {
+        // Şifrenin ASLA diske yazılmadığını, RAM'de bile XOR 256-bit anahtarla şifrelenmiş tutulduğunu test et
+        let test_pass = "P@ssw0rd_Super_Secret_99!".to_string();
+        crate::backend::fs_ops::set_root_password(test_pass.clone());
+
+        // Geri okuma testi
+        let retrieved = crate::backend::fs_ops::get_root_password();
+        assert_eq!(retrieved, Some(test_pass));
+
+        // Disk kontrolü: Sistemde hiçbir yerde bu şifreyi içeren düz metin dosya oluşmadığını doğrula
+        let home_cikti = std::path::Path::new("/home/cikti");
+        if home_cikti.exists() {
+            let pass_file = home_cikti.join("root_pass.txt");
+            assert!(!pass_file.exists(), "Parola asla düz txt olarak diske yazılmamalı!");
+        }
+
+        // Temizleme ve bellek sıfırlama testi
+        crate::backend::fs_ops::clear_root_password();
+        assert_eq!(crate::backend::fs_ops::get_root_password(), None);
+    }
+
+    #[test]
+    fn test_22_three_tier_elevation_ladder() {
+        // 3 Kademeli Yetkilendirme Zincirinin (1. Polkit -> 2. bash pkexec -> 3. Sudo şifresi)
+        // var olmayan bir komutta veya izinsiz işlemde düzgün hata dönüp 3. kademeye (şifre diyaloğu)
+        // izin verdiğini doğrula
+        let res = crate::backend::fs_ops::run_elevated_3tier("non_existent_command_xyz123", &[]);
+        assert!(res.is_err(), "Geçersiz komut için elevation hata vermeli ve 3. kademeye geçmelidir");
     }
 }

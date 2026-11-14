@@ -839,24 +839,16 @@ pub fn try_create_dir_or_elevate(state: &mut AppState, dir_path: String) {
             || lower.contains("operation not permitted")
             || lower.contains("yetki")
         {
-            // 1. Try pkexec
-            let status = std::process::Command::new("pkexec")
-                .arg("mkdir")
-                .arg("-p")
-                .arg(&dir_path)
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    state.notify.success("Klasör root yetkisiyle oluşturuldu".into());
-                    state.refresh();
-                    state.selection.select_only(dir_path.clone());
-                    state.start_rename(&dir_path);
-                    return;
-                }
-                _ => {}
+            // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+            if crate::backend::fs_ops::run_elevated_3tier("mkdir", &["-p", &dir_path]).is_ok() {
+                state.notify.success("Klasör root yetkisiyle oluşturuldu".into());
+                state.refresh();
+                state.selection.select_only(dir_path.clone());
+                state.start_rename(&dir_path);
+                return;
             }
 
-            // 2. Fallback to sudo password dialog
+            // 3. Kademe: Fallback to sudo password dialog
             state.pending_root_auth = Some(crate::state::RootAuthRequest {
                 title: "Yeni Klasör Oluştur (Root)".to_string(),
                 cmd: "mkdir".to_string(),
@@ -898,23 +890,16 @@ pub fn try_create_file_or_elevate(state: &mut AppState, file_path: String) {
             || lower.contains("operation not permitted")
             || lower.contains("yetki")
         {
-            // 1. Try pkexec
-            let status = std::process::Command::new("pkexec")
-                .arg("touch")
-                .arg(&file_path)
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    state.notify.success("Dosya root yetkisiyle oluşturuldu".into());
-                    state.refresh();
-                    state.selection.select_only(file_path.clone());
-                    state.start_rename(&file_path);
-                    return;
-                }
-                _ => {}
+            // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+            if crate::backend::fs_ops::run_elevated_3tier("touch", &[&file_path]).is_ok() {
+                state.notify.success("Dosya root yetkisiyle oluşturuldu".into());
+                state.refresh();
+                state.selection.select_only(file_path.clone());
+                state.start_rename(&file_path);
+                return;
             }
 
-            // 2. Fallback to sudo password dialog
+            // 3. Kademe: Fallback to sudo password dialog
             state.pending_root_auth = Some(crate::state::RootAuthRequest {
                 title: "Yeni Dosya Oluştur (Root)".to_string(),
                 cmd: "touch".to_string(),
@@ -1036,14 +1021,8 @@ pub(crate) fn try_delete_or_elevate(state: &mut AppState, paths: Vec<String>, pe
 
             if !script_lines.is_empty() {
                 let full_cmd = script_lines.join(" && ");
-                let elevated_ok = if let Some(_pwd) = crate::backend::fs_ops::get_root_password() {
-                    crate::backend::fs_ops::sudo_run_elevated("bash", &["-c", &full_cmd]).is_ok()
-                } else {
-                    let status = std::process::Command::new("pkexec")
-                        .args(["bash", "-c", &full_cmd])
-                        .status();
-                    status.map(|s| s.success()).unwrap_or(false)
-                };
+                // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+                let elevated_ok = crate::backend::fs_ops::run_elevated_3tier("bash", &["-c", &full_cmd]).is_ok();
 
                 if elevated_ok {
                     if !root_mv_undos.is_empty() {
@@ -1072,32 +1051,15 @@ pub(crate) fn try_delete_or_elevate(state: &mut AppState, paths: Vec<String>, pe
         args.extend(need_root);
         let title = "Kalıcı Olarak Sil (Root)";
 
-        // 1. Try cached root password first
-        if crate::backend::fs_ops::get_root_password().is_some() {
-            let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            if crate::backend::fs_ops::sudo_run_elevated("rm", &str_args).is_ok() {
-                state.notify.success("Dosyalar root yetkisiyle silindi".into());
-                state.refresh();
-                return;
-            }
+        // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+        let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        if args.len() <= 500 && crate::backend::fs_ops::run_elevated_3tier("rm", &str_args).is_ok() {
+            state.notify.success("Dosyalar root yetkisiyle silindi".into());
+            state.refresh();
+            return;
         }
 
-        // 2. Try pkexec (sadece küçük argüman listelerinde, 500+ dosyada E2BIG önlemek için sudo batch'e gider)
-        if args.len() <= 500 {
-            let status = std::process::Command::new("pkexec")
-                .arg("rm")
-                .args(&args)
-                .status();
-            if let Ok(s) = status {
-                if s.success() {
-                    state.notify.success("Dosyalar root yetkisiyle silindi".into());
-                    state.refresh();
-                    return;
-                }
-            }
-        }
-
-        // 2. Fallback to sudo password dialog
+        // 3. Kademe: Fallback to sudo password dialog
         state.pending_root_auth = Some(crate::state::RootAuthRequest {
             title: title.to_string(),
             cmd: "rm".to_string(),

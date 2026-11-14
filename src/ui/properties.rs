@@ -779,7 +779,19 @@ fn apply_permissions(path: &str, mode: u32, recursive: bool, state: &mut AppStat
         if res {
             state.notify.success("İzinler başarıyla güncellendi".into());
         } else {
-            // Root gerekebilir
+            // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+            let mode_str = format!("{:o}", mode);
+            let chmod_args: Vec<&str> = if recursive && is_dir {
+                vec!["-R", &mode_str, path]
+            } else {
+                vec![&mode_str, path]
+            };
+            if crate::backend::fs_ops::run_elevated_3tier("chmod", &chmod_args).is_ok() {
+                state.notify.success("İzinler root yetkisiyle güncellendi".into());
+                return;
+            }
+
+            // 3. Kademe: Dahili root şifre diyaloğu
             state.pending_root_auth = Some(crate::state::RootAuthRequest {
                 title: "İzin Değişikliği İçin Root Yetkisi".into(),
                 cmd: "chmod".into(),
@@ -805,7 +817,18 @@ fn apply_owner(path: &str, owner: &str, group: &str, recursive: bool, state: &mu
     if res {
         state.notify.success("Sahiplik başarıyla güncellendi".into());
     } else {
-        // Root auth dialog trigger
+        // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+        let chown_args: Vec<&str> = if recursive && is_dir {
+            vec!["-R", &target, path]
+        } else {
+            vec![&target, path]
+        };
+        if crate::backend::fs_ops::run_elevated_3tier("chown", &chown_args).is_ok() {
+            state.notify.success("Sahiplik root yetkisiyle güncellendi".into());
+            return;
+        }
+
+        // 3. Kademe: Dahili root şifre diyaloğu
         state.pending_root_auth = Some(crate::state::RootAuthRequest {
             title: "Sahiplik Değişikliği İçin Root Yetkisi".into(),
             cmd: "chown".into(),

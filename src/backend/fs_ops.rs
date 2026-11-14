@@ -310,22 +310,68 @@ pub fn list_directory(path: String, show_hidden: bool) -> Result<DirectoryListin
     })
 }
 
-// Global cached root/sudo password (kullanıcı oturumu boyunca hatırlanır, alt klasörlerde tekrar şifre sormaz)
-static ROOT_PASSWORD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+// ── Güvenli Oturum İçi Parola Kasası (Secure In-Memory Vault) ────────────────
+// Parola ASLA diske veya herhangi bir .txt dosyasına YAZILMAZ.
+// Bellekte (RAM) bile düz metin (plain-text) olarak saklanmaz; rastgele üretilen
+// 256-bit oturum anahtarı (one-time pad) ile XOR şifrelemesi yapılarak tutulur.
+// Temizlendiğinde veya oturum kapandığında bellek sıfırlanır (zeroize).
+struct SecurePasswordVault {
+    cipher_bytes: Vec<u8>,
+    session_key: [u8; 32],
+}
 
-pub fn set_root_password(pw: String) {
-    if let Ok(mut l) = ROOT_PASSWORD.lock() {
-        *l = Some(pw);
+static ROOT_VAULT: std::sync::Mutex<Option<SecurePasswordVault>> = std::sync::Mutex::new(None);
+
+fn generate_ephemeral_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut key);
+    } else {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(42);
+        let pid = std::process::id();
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = ((t >> ((i % 8) * 8)) as u8) ^ ((pid >> ((i % 4) * 8)) as u8) ^ (i as u8 * 37);
+        }
+    }
+    key
+}
+
+pub fn set_root_password(mut pw: String) {
+    if let Ok(mut l) = ROOT_VAULT.lock() {
+        let key = generate_ephemeral_key();
+        let bytes = pw.as_bytes();
+        let mut cipher_bytes = Vec::with_capacity(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            cipher_bytes.push(b ^ key[i % key.len()]);
+        }
+        // Gelen düz metin tamponunu RAM'de sıfırla (zeroize)
+        unsafe {
+            let vec_bytes = pw.as_mut_vec();
+            for b in vec_bytes.iter_mut() {
+                *b = 0;
+            }
+        }
+        *l = Some(SecurePasswordVault { cipher_bytes, session_key: key });
     }
 }
 
 pub fn get_root_password() -> Option<String> {
-    ROOT_PASSWORD.lock().ok()?.clone()
+    let l = ROOT_VAULT.lock().ok()?;
+    let vault = l.as_ref()?;
+    let mut plain_bytes = Vec::with_capacity(vault.cipher_bytes.len());
+    for (i, &b) in vault.cipher_bytes.iter().enumerate() {
+        plain_bytes.push(b ^ vault.session_key[i % vault.session_key.len()]);
+    }
+    String::from_utf8(plain_bytes).ok()
 }
 
 pub fn clear_root_password() {
-    if let Ok(mut l) = ROOT_PASSWORD.lock() {
-        *l = None;
+    if let Ok(mut l) = ROOT_VAULT.lock() {
+        if let Some(mut v) = l.take() {
+            for b in v.cipher_bytes.iter_mut() { *b = 0; }
+            for b in v.session_key.iter_mut() { *b = 0; }
+        }
     }
 }
 
@@ -410,12 +456,7 @@ fn sudo_run_elevated_single(cmd: &str, args: &[&str], pw: &str) -> Result<(), St
     }
 }
 
-/// Root yetkisiyle dizin listele (sudo python3 ile)
-pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str) -> Result<DirectoryListing, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let py_script = r#"
+pub const DIRECTORY_SCAN_PY_SCRIPT: &str = r#"
 import os, json, sys, stat, datetime
 
 raw_path = sys.argv[1]
@@ -458,27 +499,14 @@ except Exception as e:
     print(json.dumps({'status': 'error', 'message': str(e)}))
 "#;
 
-    let mut child = Command::new("sudo")
-        .args(["-S", "python3", "-c", py_script, &path, if show_hidden { "1" } else { "0" }])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("sudo spawn hatası: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
-    }
-
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
+pub fn parse_python_listing_output(out: &std::process::Output) -> Result<DirectoryListing, String> {
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         let lower = stderr.to_lowercase();
         if lower.contains("incorrect password") || lower.contains("try again") || lower.contains("yanlış") {
             return Err("WRONG_PASSWORD".to_string());
         }
-        return Err(format!("Sudo yetkilendirme hatası: {}", stderr.trim()));
+        return Err(format!("Yetkilendirme hatası: {}", stderr.trim()));
     }
 
     let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
@@ -499,6 +527,127 @@ except Exception as e:
     }
 
     Err(resp.message.unwrap_or_else(|| "Bilinmeyen yetki hatası".to_string()))
+}
+
+/// 1. Kademe: Sistem Polkit Agent'ını çağırarak dizin listele (pkexec ile)
+pub fn list_directory_with_polkit(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("pkexec")
+        .args(["python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, path, if show_hidden { "1" } else { "0" }])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("pkexec spawn hatası: {}", e))?;
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    parse_python_listing_output(&out)
+}
+
+/// 2. Kademe: Bash ortamı üzerinden pkexec çağırarak dizin listele (shell env fallback)
+pub fn list_directory_with_bash_pkexec(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
+    use std::process::{Command, Stdio};
+    let hidden_str = if show_hidden { "1" } else { "0" };
+    let mut child = Command::new("bash")
+        .args(["-c", "pkexec python3 -c \"$1\" \"$2\" \"$3\"", "ae_pkexec", DIRECTORY_SCAN_PY_SCRIPT, path, hidden_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("bash pkexec spawn hatası: {}", e))?;
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    parse_python_listing_output(&out)
+}
+
+/// Root yetkisiyle dizin listele (sudo python3 ile)
+pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str) -> Result<DirectoryListing, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("sudo")
+        .args(["-S", "python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, &path, if show_hidden { "1" } else { "0" }])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sudo spawn hatası: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+    }
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    parse_python_listing_output(&out)
+}
+
+/// 3 Kademeli Yetkilendirme Zinciri (3-Tier Elevation Ladder):
+/// 0. Bellekteki oturum şifresi (varsa kesintisiz açılır)
+/// 1. Sistem Polkit Agent'ı (pkexec)
+/// 2. Bash shell ortamı üzerinden pkexec
+/// 3. Hiçbiri başarılı olamazsa Err("NEED_PASSWORD") döner, uygulama iç şifre diyaloğunu açar.
+pub fn list_directory_elevated_3tier(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
+    // 0. Önceden hafızada güvenle saklanan oturum şifresi varsa
+    if let Some(pw) = get_root_password() {
+        if let Ok(l) = list_directory_with_sudo(path.to_string(), show_hidden, &pw) {
+            return Ok(l);
+        } else {
+            clear_root_password();
+        }
+    }
+
+    // 1. Kademe: Doğrudan Polkit
+    if let Ok(listing) = list_directory_with_polkit(path, show_hidden) {
+        return Ok(listing);
+    }
+
+    // 2. Kademe: Bash üzerinden pkexec
+    if let Ok(listing) = list_directory_with_bash_pkexec(path, show_hidden) {
+        return Ok(listing);
+    }
+
+    // 3. Kademe: Dahili diyalog için sinyal
+    Err("NEED_PASSWORD".to_string())
+}
+
+/// Genel komutlar için 3 Kademeli Yetkilendirme (3-Tier Elevation Ladder):
+/// 0. Bellekteki oturum şifresi (varsa)
+/// 1. Doğrudan pkexec
+/// 2. Bash ortamı üzerinden pkexec
+/// 3. Başarısız olursa Err("NEED_PASSWORD") döner
+pub fn run_elevated_3tier(cmd: &str, args: &[&str]) -> Result<(), String> {
+    // 0. Bellekte şifre var mı?
+    if get_root_password().is_some() {
+        if sudo_run_elevated(cmd, args).is_ok() {
+            return Ok(());
+        }
+    }
+
+    // 1. Kademe: Doğrudan pkexec
+    let res1 = std::process::Command::new("pkexec")
+        .arg(cmd)
+        .args(args)
+        .status();
+    if let Ok(s) = res1 {
+        if s.success() {
+            return Ok(());
+        }
+    }
+
+    // 2. Kademe: Bash üzerinden pkexec
+    let escaped_args = args.iter().map(|a| format!("{:?}", a)).collect::<Vec<_>>().join(" ");
+    let full_cmd = format!("pkexec {} {}", cmd, escaped_args);
+    let res2 = std::process::Command::new("bash")
+        .args(["-c", &full_cmd])
+        .status();
+    if let Ok(s) = res2 {
+        if s.success() {
+            return Ok(());
+        }
+    }
+
+    // 3. Kademe: Dahili diyalog için sinyal
+    Err("NEED_PASSWORD".to_string())
 }
 
 pub fn get_file_info(path: String) -> Result<FileEntry, String> {

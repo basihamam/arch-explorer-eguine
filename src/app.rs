@@ -281,23 +281,20 @@ impl ArchExplorer {
                         || lower.contains("os { code: 13");
 
                     if is_perm {
-                        // Eğer önceden girilmiş ve geçerli bir root şifresi varsa doğrudan dene (alt klasörlere kesintisiz erişim)
-                        if let Some(pw) = crate::backend::fs_ops::get_root_password() {
-                            match crate::backend::fs_ops::list_directory_with_sudo(path.clone(), hidden, &pw) {
-                                Ok(listing) => {
-                                    tx.send(BackendMsg::DirectoryLoaded(listing)).ok();
-                                    return;
-                                }
-                                Err(err) if err == "WRONG_PASSWORD" => {
-                                    // Şifre geçersizleşmiş
-                                    crate::backend::fs_ops::clear_root_password();
-                                }
-                                Err(_) => {}
+                        // 3 Kademeli Yetkilendirme Zinciri:
+                        // 0. Önceden girilmiş ve geçerli root şifresi varsa
+                        // 1. Sistem Polkit Agent'ını çağır (pkexec)
+                        // 2. Bash shell üzerinden pkexec çağır
+                        // 3. İkisi de cevap vermez/başarısız olursa dahili şifre diyaloğunu aç!
+                        match crate::backend::fs_ops::list_directory_elevated_3tier(&path, hidden) {
+                            Ok(listing) => {
+                                tx.send(BackendMsg::DirectoryLoaded(listing)).ok();
+                                return;
+                            }
+                            Err(_) => {
+                                tx.send(BackendMsg::DirectoryPermissionDenied(path)).ok();
                             }
                         }
-
-                        // Henüz şifre girilmedi veya yanlış: Kullanıcıdan Root şifresi iste
-                        tx.send(BackendMsg::DirectoryPermissionDenied(path)).ok();
                     } else {
                         tx.send(BackendMsg::DirectoryError(e)).ok();
                     }
@@ -3244,12 +3241,12 @@ fn render_root_auth_dialog(
     let sp = &t.spacing;
 
     let screen = ctx.screen_rect();
-    let pw = 500.0_f32;
-    let ph = 310.0_f32;
+    let pw = 480.0_f32;
+    let ph = 260.0_f32;
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
     let show_id = Id::new("root_auth_show");
-    let foc_step2_id = Id::new("root_pw_foc_step2");
+    let foc_id = Id::new("root_pw_foc_direct");
 
     egui::Area::new(Id::new("root_auth_backdrop"))
         .fixed_pos(screen.min).order(Order::Background)
@@ -3263,7 +3260,7 @@ fn render_root_auth_dialog(
                 state.root_auth_password.clear();
                 state.root_auth_loading = false;
                 ctx.data_mut(|d| {
-                    d.remove::<bool>(foc_step2_id);
+                    d.remove::<bool>(foc_id);
                 });
             }
         });
@@ -3274,17 +3271,14 @@ fn render_root_auth_dialog(
         state.root_auth_password.clear();
         state.root_auth_loading = false;
         ctx.data_mut(|d| {
-            d.remove::<bool>(foc_step2_id);
+            d.remove::<bool>(foc_id);
         });
         return;
     }
 
-    let current_step = req.step;
     let wrong = state.pending_root_wrong;
     let is_loading = state.root_auth_loading;
     let mut show_pw: bool = ctx.data_mut(|d| d.get_temp(show_id).unwrap_or(false));
-    let mut advance_to_step_2 = false;
-    let mut go_back_to_step_1 = false;
     let mut cancel = false;
     let mut submit = false;
 
@@ -3304,7 +3298,7 @@ fn render_root_auth_dialog(
 
                 // ── Titlebar ───────────────────────────────────────────────
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("🛡️ Root & Yönetici Doğrulaması").color(c.accent()).size(t.typography.size_base).strong());
+                    ui.label(RichText::new("🔐 Root / Yönetici Doğrulaması").color(c.accent()).size(t.typography.size_base).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("✕").clicked() {
                             cancel = true;
@@ -3314,223 +3308,94 @@ fn render_root_auth_dialog(
 
                 ui.add_space(sp.xs);
 
-                // ── Stepped Breadcrumb / Indicator ─────────────────────────
-                ui.horizontal(|ui| {
-                    let s1_active = current_step == 1;
-                    let s2_active = current_step >= 2;
+                // ── Target Summary ─────────────────────────────────────────
+                let summary = if let Some(ref atype) = req.auth_type {
+                    if let Some(td) = atype.strip_prefix("dir_access:") {
+                        format!("📁 Korumalı Dizin: {}", td)
+                    } else if atype == "become_root" {
+                        "⚡ Oturum Düzeyinde Root Yetkilendirmesi".to_string()
+                    } else {
+                        req.title.clone()
+                    }
+                } else {
+                    req.title.clone()
+                };
+                ui.label(RichText::new(summary).color(c.text_secondary()).size(t.typography.size_xs));
 
-                    // Adım 1 rozeti
-                    let s1_bg = if s1_active { c.bg_surface1() } else { c.bg_surface0() };
-                    let s1_stroke = if s1_active { Stroke::new(1.0_f32, c.accent()) } else { Stroke::NONE };
+                if wrong {
+                    ui.add_space(sp.xs);
                     egui::Frame {
-                        fill: s1_bg,
+                        fill: c.danger().linear_multiply(0.15_f32),
                         rounding: Rounding::same(s.radius_sm),
-                        stroke: s1_stroke,
-                        inner_margin: Margin::symmetric(sp.sm, sp.xs),
-                        ..Default::default()
-                    }.show(ui, |ui| {
-                        if s2_active {
-                            ui.label(RichText::new("✓ 1. Hedef ve Risk Onayı").color(c.success()).size(t.typography.size_xs).strong());
-                        } else {
-                            ui.label(RichText::new("❶ 1. Güvenlik ve Hedef Onayı").color(if s1_active { c.accent() } else { c.text_secondary() }).size(t.typography.size_xs).strong());
-                        }
-                    });
-
-                    ui.label(RichText::new("➔").color(c.text_hint()).size(t.typography.size_xs));
-
-                    // Adım 2 rozeti
-                    let s2_bg = if s2_active { c.bg_surface1() } else { c.bg_surface0() };
-                    let s2_stroke = if s2_active { Stroke::new(1.0_f32, c.accent()) } else { Stroke::NONE };
-                    egui::Frame {
-                        fill: s2_bg,
-                        rounding: Rounding::same(s.radius_sm),
-                        stroke: s2_stroke,
-                        inner_margin: Margin::symmetric(sp.sm, sp.xs),
-                        ..Default::default()
-                    }.show(ui, |ui| {
-                        ui.label(RichText::new("❷ 2. Sudo Parolası").color(if s2_active { c.accent() } else { c.text_hint() }).size(t.typography.size_xs).strong());
-                    });
-                });
-
-                ui.add_space(sp.sm);
-                ui.separator();
-                ui.add_space(sp.xs);
-
-                if current_step == 1 {
-                    // ═════════════════════════════════════════════════════════
-                    // ADIM 1: GÜVENLİK VE HEDEF ANALİZİ / ONAYI
-                    // ═════════════════════════════════════════════════════════
-                    egui::Frame {
-                        fill: c.bg_surface0(),
-                        rounding: Rounding::same(s.radius_sm),
-                        stroke: Stroke::new(1.0_f32, c.border()),
-                        inner_margin: Margin::same(sp.md),
-                        ..Default::default()
-                    }.show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if let Some(ref atype) = req.auth_type {
-                            if let Some(target_dir) = atype.strip_prefix("dir_access:") {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("📁 Hedef Klasör:").color(c.text_secondary()).size(t.typography.size_sm).strong());
-                                    ui.label(RichText::new(target_dir).color(c.accent()).size(t.typography.size_sm).monospace());
-                                });
-                                ui.add_space(sp.xs);
-                                ui.label(RichText::new("Bu dizin sistem izinleriyle korunmaktadır. İçeriğini görüntülemek için geçici root yetkisi istenmektedir.")
-                                    .color(c.text_primary()).size(t.typography.size_xs));
-                            } else if atype == "become_root" {
-                                ui.label(RichText::new("⚡ Oturum Düzeyinde Root Yetkisi").color(c.accent()).size(t.typography.size_sm).strong());
-                                ui.add_space(sp.xs);
-                                ui.label(RichText::new("Tüm dosya işlemlerinin bu oturum süresince yönetici haklarıyla yapılması talep edildi.")
-                                    .color(c.text_primary()).size(t.typography.size_xs));
-                            } else {
-                                ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_sm));
-                            }
-                        } else if req.cmd == "rm" {
-                            ui.label(RichText::new("🗑️ Korumalı Dosyaları Silme / Çöp Kutusu").color(c.danger()).size(t.typography.size_sm).strong());
-                            ui.add_space(sp.xs);
-                            ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_xs));
-                            if req.args.len() > 1 {
-                                ui.label(RichText::new(format!("İşlem görecek dosya/klasör sayısı: {}", req.args.len().saturating_sub(1)))
-                                    .color(c.text_secondary()).size(t.typography.size_xs));
-                            }
-                        } else {
-                            ui.label(RichText::new(&req.title).color(c.text_primary()).size(t.typography.size_sm));
-                            ui.label(RichText::new(format!("Komut: {} {:?}", req.cmd, req.args)).color(c.text_hint()).size(t.typography.size_xs).monospace());
-                        }
-                    });
-
-                    ui.add_space(sp.sm);
-                    // Güvenlik uyarısı
-                    egui::Frame {
-                        fill: c.warning().linear_multiply(0.12_f32),
-                        rounding: Rounding::same(s.radius_sm),
-                        stroke: Stroke::new(1.0_f32, c.warning().linear_multiply(0.5_f32)),
+                        stroke: Stroke::new(1.0_f32, c.danger()),
                         inner_margin: Margin::symmetric(sp.md, sp.xs),
                         ..Default::default()
                     }.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("⚠️").size(t.typography.size_sm));
-                            ui.label(RichText::new("Sistem dosyalarında yetkilendirme işlemi geri alınamaz değişiklikler yapabilir. Devam etmek için şifre adımına geçiniz.")
-                                .color(c.text_primary()).size(t.typography.size_xs));
-                        });
-                    });
-
-                    ui.add_space(sp.lg);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Onayla ve Şifreye İlerle ➔").color(Color32::WHITE).size(t.typography.size_sm).strong())
-                                .fill(c.accent())
-                                .rounding(Rounding::same(s.radius_sm))).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter))
-                            {
-                                advance_to_step_2 = true;
-                            }
-                            ui.add_space(sp.sm);
-                            if ui.add(egui::Button::new(RichText::new("Vazgeç").color(c.text_secondary()).size(t.typography.size_sm))
-                                .fill(c.bg_surface0())
-                                .rounding(Rounding::same(s.radius_sm))).clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
-                    });
-                } else {
-                    // ═════════════════════════════════════════════════════════
-                    // ADIM 2: YÖNETİCİ (SUDO) ŞİFRE GİRİŞİ
-                    // ═════════════════════════════════════════════════════════
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Hedef:").color(c.text_secondary()).size(t.typography.size_xs));
-                        let summary = if let Some(ref atype) = req.auth_type {
-                            if let Some(td) = atype.strip_prefix("dir_access:") {
-                                td.to_string()
-                            } else {
-                                req.title.clone()
-                            }
-                        } else {
-                            req.title.clone()
-                        };
-                        ui.label(RichText::new(summary).color(c.accent()).size(t.typography.size_xs).monospace());
-                    });
-
-                    if wrong {
-                        ui.add_space(sp.xs);
-                        egui::Frame {
-                            fill: c.danger().linear_multiply(0.15_f32),
-                            rounding: Rounding::same(s.radius_sm),
-                            stroke: Stroke::new(1.0_f32, c.danger()),
-                            inner_margin: Margin::symmetric(sp.md, sp.xs),
-                            ..Default::default()
-                        }.show(ui, |ui| {
-                            ui.label(RichText::new("🚫 Hatalı şifre — lütfen tekrar deneyiniz!").color(c.danger()).size(t.typography.size_xs).strong());
-                        });
-                    }
-
-                    ui.add_space(sp.sm);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Sudo Parolası:").color(c.text_primary()).size(t.typography.size_sm));
-                        ui.add_space(sp.xs);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.root_auth_password)
-                                .password(!show_pw)
-                                .desired_width(280.0)
-                                .hint_text("Sudo parolanızı yazın…")
-                        );
-                        let foc: bool = ui.ctx().data_mut(|d| d.get_temp(foc_step2_id).unwrap_or(false));
-                        if !foc {
-                            resp.request_focus();
-                            ui.ctx().data_mut(|d| d.insert_temp(foc_step2_id, true));
-                        }
-                        if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                            || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                        {
-                            submit = true;
-                        }
-                    });
-
-                    ui.add_space(sp.xs);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut show_pw, RichText::new("Şifreyi göster").color(c.text_hint()).size(t.typography.size_xs));
-                        ui.add_space(sp.md);
-                        ui.checkbox(&mut state.root_auth_remember_session, RichText::new("Bu oturum boyunca yetkiyi hatırla").color(c.text_secondary()).size(t.typography.size_xs));
-                    });
-
-                    ui.add_space(sp.md);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let submit_btn_label = if is_loading {
-                                "⏳ Doğrulanıyor…"
-                            } else {
-                                "Yetkilendir ve Uygula"
-                            };
-                            let can_submit = !is_loading && !state.root_auth_password.is_empty();
-                            let submit_btn = ui.add_enabled(
-                                can_submit,
-                                egui::Button::new(RichText::new(submit_btn_label).color(Color32::WHITE).size(t.typography.size_sm).strong())
-                                    .fill(if can_submit { c.accent() } else { c.bg_surface0() })
-                                    .rounding(Rounding::same(s.radius_sm))
-                            );
-                            if submit_btn.clicked() {
-                                submit = true;
-                            }
-
-                            ui.add_space(sp.sm);
-                            if ui.add_enabled(!is_loading, egui::Button::new(RichText::new("◀ Geri").color(c.text_secondary()).size(t.typography.size_sm))
-                                .fill(c.bg_surface0())
-                                .rounding(Rounding::same(s.radius_sm))).clicked()
-                            {
-                                go_back_to_step_1 = true;
-                            }
-
-                            ui.add_space(sp.sm);
-                            if ui.add_enabled(!is_loading, egui::Button::new(RichText::new("Vazgeç").color(c.text_secondary()).size(t.typography.size_sm))
-                                .fill(c.bg_surface0())
-                                .rounding(Rounding::same(s.radius_sm))).clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
+                        ui.label(RichText::new("🚫 Hatalı parola — lütfen tekrar deneyiniz!").color(c.danger()).size(t.typography.size_xs).strong());
                     });
                 }
+
+                ui.add_space(sp.md);
+
+                // ── Password Input Row ─────────────────────────────────────
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sudo Parolası:").color(c.text_primary()).size(t.typography.size_sm));
+                    ui.add_space(sp.xs);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.root_auth_password)
+                            .password(!show_pw)
+                            .desired_width(260.0)
+                            .hint_text("Yönetici parolanızı yazın…")
+                    );
+                    let foc: bool = ui.ctx().data_mut(|d| d.get_temp(foc_id).unwrap_or(false));
+                    if !foc {
+                        resp.request_focus();
+                        ui.ctx().data_mut(|d| d.insert_temp(foc_id, true));
+                    }
+                    if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        submit = true;
+                    }
+                });
+
+                ui.add_space(sp.xs);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut show_pw, RichText::new("Şifreyi göster").color(c.text_hint()).size(t.typography.size_xs));
+                    ui.add_space(sp.md);
+                    ui.checkbox(&mut state.root_auth_remember_session, RichText::new("Bu oturum boyunca yetkiyi hatırla").color(c.text_secondary()).size(t.typography.size_xs));
+                });
+
+                ui.add_space(sp.lg);
+
+                // ── Action Buttons ─────────────────────────────────────────
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let submit_btn_label = if is_loading {
+                            "⏳ Doğrulanıyor…"
+                        } else {
+                            "Yetkilendir"
+                        };
+                        let can_submit = !is_loading && !state.root_auth_password.is_empty();
+                        let submit_btn = ui.add_enabled(
+                            can_submit,
+                            egui::Button::new(RichText::new(submit_btn_label).color(Color32::WHITE).size(t.typography.size_sm).strong())
+                                .fill(if can_submit { c.accent() } else { c.bg_surface0() })
+                                .rounding(Rounding::same(s.radius_sm))
+                        );
+                        if submit_btn.clicked() {
+                            submit = true;
+                        }
+
+                        ui.add_space(sp.sm);
+                        if ui.add_enabled(!is_loading, egui::Button::new(RichText::new("İptal").color(c.text_secondary()).size(t.typography.size_sm))
+                            .fill(c.bg_surface0())
+                            .rounding(Rounding::same(s.radius_sm))).clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
             });
         });
 
@@ -3538,32 +3403,13 @@ fn render_root_auth_dialog(
         d.insert_temp(show_id, show_pw);
     });
 
-    if advance_to_step_2 {
-        if let Some(ref mut r) = state.pending_root_auth {
-            r.step = 2;
-        }
-        ctx.data_mut(|d| {
-            d.remove::<bool>(foc_step2_id);
-        });
-    }
-
-    if go_back_to_step_1 {
-        if let Some(ref mut r) = state.pending_root_auth {
-            r.step = 1;
-        }
-        state.pending_root_wrong = false;
-        ctx.data_mut(|d| {
-            d.remove::<bool>(foc_step2_id);
-        });
-    }
-
     if cancel {
         state.pending_root_auth = None;
         state.pending_root_wrong = false;
         state.root_auth_password.clear();
         state.root_auth_loading = false;
         ctx.data_mut(|d| {
-            d.remove::<bool>(foc_step2_id);
+            d.remove::<bool>(foc_id);
         });
         return;
     }
@@ -4360,21 +4206,15 @@ fn render_delete_error_dialog(
         args.extend(paths_to_elevate);
         let title = if err_diag.permanent { "Kalıcı Olarak Sil (Root)" } else { "Dosyaları Sil (Root)" };
 
-        // 1. Try pkexec
-        let status = std::process::Command::new("pkexec")
-            .arg("rm")
-            .args(&args)
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                state.notify.success("Dosyalar root yetkisiyle silindi".into());
-                state.refresh();
-                return;
-            }
-            _ => {}
+        // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
+        let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        if crate::backend::fs_ops::run_elevated_3tier("rm", &str_args).is_ok() {
+            state.notify.success("Dosyalar root yetkisiyle silindi".into());
+            state.refresh();
+            return;
         }
 
-        // 2. Fallback to sudo password dialog
+        // 3. Kademe: Fallback to sudo password dialog
         state.pending_root_auth = Some(crate::state::RootAuthRequest {
             title: title.to_string(),
             cmd: "rm".to_string(),
