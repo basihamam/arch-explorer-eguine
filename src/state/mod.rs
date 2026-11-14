@@ -1575,8 +1575,30 @@ impl AppState {
         let mut initial_nav = NavigationState::new();
         let initial_tabs = if let Some(ref sess) = session {
             if !sess.left_tabs.is_empty() {
-                let mut tab_entries: Vec<TabEntry> = sess.left_tabs.iter().map(|p| TabEntry::new(p.clone())).collect();
-                let active = sess.left_active_idx.min(tab_entries.len().saturating_sub(1));
+                let mut tab_entries: Vec<TabEntry> = Vec::new();
+                for p in &sess.left_tabs {
+                    if std::path::Path::new(p).exists() {
+                        tab_entries.push(TabEntry::new(p.clone()));
+                    }
+                }
+                if tab_entries.is_empty() {
+                    tab_entries.push(TabEntry::new(default_home.clone()));
+                }
+
+                let mut active = sess.left_active_idx.min(tab_entries.len().saturating_sub(1));
+
+                // Başlangıçta yabancı veya izin gerektiren bir klasör seçiliyse,
+                // kullanıcıdan habersiz harici polkit/sudo fırlatıp korkutmamak için
+                // erişilebilir bir sekmeye geç veya default_home'a dön:
+                if std::fs::read_dir(&tab_entries[active].path).is_err() {
+                    if let Some(pos) = tab_entries.iter().position(|t| std::fs::read_dir(&t.path).is_ok()) {
+                        active = pos;
+                    } else {
+                        tab_entries = vec![TabEntry::new(default_home.clone())];
+                        active = 0;
+                    }
+                }
+
                 let active_path = tab_entries[active].path.clone();
                 initial_nav = NavigationState::with_path(active_path);
                 TabState {

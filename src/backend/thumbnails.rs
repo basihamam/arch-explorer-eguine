@@ -112,6 +112,9 @@ fn generate_and_save(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Ve
 }
 
 fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
+    if std::fs::File::open(src).is_err() {
+        return None;
+    }
     let px = quality.px();
     for ss in ["00:00:01", "00:00:00"] {
         let out = std::process::Command::new("ffmpeg")
@@ -143,6 +146,9 @@ fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
 }
 
 fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
+    if std::fs::File::open(src).is_err() {
+        return None;
+    }
     let px = quality.px();
     let out = std::process::Command::new("ffmpeg")
         .args([

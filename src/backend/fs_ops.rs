@@ -529,17 +529,52 @@ pub fn parse_python_listing_output(out: &std::process::Output) -> Result<Directo
     Err(resp.message.unwrap_or_else(|| "Bilinmeyen yetki hatası".to_string()))
 }
 
+/// Kendi kendine (self-invoked) root yetkisiyle dizin listeleme yardımcısı.
+/// pkexec/sudo doğrudan 'arch-explorer --internal-elevated-list <path> <hidden>' çalıştırır.
+/// Böylece kullanıcıya 'python3' uyarısı yerine 'Arch Explorer' yetkilendirmesi görünür.
+pub fn run_internal_elevated_list(path: &str, show_hidden: bool) {
+    match list_directory(path.to_string(), show_hidden) {
+        Ok(listing) => {
+            let json = serde_json::to_string(&serde_json::json!({
+                "status": "ok",
+                "listing": listing
+            })).unwrap_or_default();
+            println!("{}", json);
+        }
+        Err(e) => {
+            let json = serde_json::to_string(&serde_json::json!({
+                "status": "error",
+                "message": e
+            })).unwrap_or_default();
+            println!("{}", json);
+        }
+    }
+}
+
 /// 1. Kademe: Sistem Polkit Agent'ını çağırarak dizin listele (pkexec ile)
 pub fn list_directory_with_polkit(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new("pkexec")
-        .args(["python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, path, if show_hidden { "1" } else { "0" }])
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "arch-explorer".to_string());
+    let hidden_str = if show_hidden { "1" } else { "0" };
+
+    let child_res = Command::new("pkexec")
+        .args([&current_exe, "--internal-elevated-list", path, hidden_str])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("pkexec spawn hatası: {}", e))?;
+        .or_else(|_| {
+            Command::new("pkexec")
+                .args(["python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, path, hidden_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
 
+    let mut child = child_res.map_err(|e| format!("pkexec spawn hatası: {}", e))?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     parse_python_listing_output(&out)
 }
@@ -547,31 +582,56 @@ pub fn list_directory_with_polkit(path: &str, show_hidden: bool) -> Result<Direc
 /// 2. Kademe: Bash ortamı üzerinden pkexec çağırarak dizin listele (shell env fallback)
 pub fn list_directory_with_bash_pkexec(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
     use std::process::{Command, Stdio};
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "arch-explorer".to_string());
     let hidden_str = if show_hidden { "1" } else { "0" };
-    let mut child = Command::new("bash")
-        .args(["-c", "pkexec python3 -c \"$1\" \"$2\" \"$3\"", "ae_pkexec", DIRECTORY_SCAN_PY_SCRIPT, path, hidden_str])
+
+    let child_res = Command::new("bash")
+        .args(["-c", "pkexec \"$1\" --internal-elevated-list \"$2\" \"$3\"", "ae_pkexec", &current_exe, path, hidden_str])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("bash pkexec spawn hatası: {}", e))?;
+        .or_else(|_| {
+            Command::new("bash")
+                .args(["-c", "pkexec python3 -c \"$1\" \"$2\" \"$3\"", "ae_pkexec", DIRECTORY_SCAN_PY_SCRIPT, path, hidden_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
 
+    let mut child = child_res.map_err(|e| format!("bash pkexec spawn hatası: {}", e))?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     parse_python_listing_output(&out)
 }
 
-/// Root yetkisiyle dizin listele (sudo python3 ile)
+/// Root yetkisiyle dizin listele (sudo ile)
 pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str) -> Result<DirectoryListing, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "arch-explorer".to_string());
+    let hidden_str = if show_hidden { "1" } else { "0" };
 
-    let mut child = Command::new("sudo")
-        .args(["-S", "python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, &path, if show_hidden { "1" } else { "0" }])
+    let child_res = Command::new("sudo")
+        .args(["-S", &current_exe, "--internal-elevated-list", &path, hidden_str])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("sudo spawn hatası: {}", e))?;
+        .or_else(|_| {
+            Command::new("sudo")
+                .args(["-S", "python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, &path, hidden_str])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
+
+    let mut child = child_res.map_err(|e| format!("sudo spawn hatası: {}", e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(format!("{}\n", password).as_bytes());

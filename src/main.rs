@@ -52,6 +52,15 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // ── Tek İkili (Single Binary) Dahili Root Listeleme İşçisi ───────
+    // pkexec/sudo ile çağrıldığında python3 yerine doğrudan kendini çalıştırır.
+    if args.len() > 1 && args[1] == "--internal-elevated-list" {
+        let target_dir = args.get(2).cloned().unwrap_or_else(|| "/".into());
+        let show_hidden = args.get(3).map(|s| s == "1" || s == "true").unwrap_or(false);
+        crate::backend::fs_ops::run_internal_elevated_list(&target_dir, show_hidden);
+        return Ok(());
+    }
+
     // ── Native Wayland / Patched Winit DnD Desteği ───────────────────
     // winit 0.30'a smithay-client-toolkit (SCTK) wl_data_device entegrasyonu yamalandı.
     // Artık XWayland zorlamasına gerek kalmadan hem yerel Wayland compositöründe (Hyprland vb.)

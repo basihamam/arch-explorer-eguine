@@ -667,6 +667,11 @@ pub fn load_gif_frames(path: &str) -> Vec<DecodedGifFrame> {
         }
     }
 
+    // Dosya okunamıyorsa (izin hatası vs.) harici araçları boş yere çağırma
+    if bytes.is_none() {
+        return Vec::new();
+    }
+
     // Strateji 3: ffmpeg ile kareleri çıkarma (bozuk GIF header veya disposal hataları durumunda)
     let tmp_dir = std::env::temp_dir().join(format!("aex_gif_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -679,6 +684,8 @@ pub fn load_gif_frames(path: &str) -> Vec<DecodedGifFrame> {
             "-fps_mode", "passthrough",
             out_pattern.to_str().unwrap_or(""),
         ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
 
     if let Ok(s) = status {

@@ -179,6 +179,7 @@ impl ArchExplorer {
 
         // Single-instance IPC Listener: Başka süreçlerden gelen açma komutlarını karşıla
         let ipc_tx = app.tx.clone();
+        let egui_ctx = app.egui_ctx.clone();
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             use std::os::unix::net::UnixListener;
@@ -216,6 +217,7 @@ impl ArchExplorer {
                             };
                             if !path.is_empty() {
                                 ipc_tx.send(BackendMsg::IpcOpenPath { path, new_window }).ok();
+                                egui_ctx.request_repaint();
                             }
                         }
                     }
@@ -767,6 +769,7 @@ impl ArchExplorer {
         let path = initial_path.unwrap_or_else(|| {
             self.state.nav.current_path.clone()
         });
+        state.tabs = crate::state::TabState::new(path.clone());
         if std::path::Path::new(&path).exists() {
             state.navigate(path.clone());
         }
@@ -1681,7 +1684,9 @@ impl eframe::App for ArchExplorer {
                     .with_decorations(false)
                     .with_transparent(true)
                     .with_inner_size([1120.0, 720.0])
-                    .with_min_inner_size([640.0, 420.0]),
+                    .with_min_inner_size([640.0, 420.0])
+                    .with_app_id("arch-explorer")
+                    .with_active(true),
                 |sub_ctx, _class| {
                     if sub_ctx.input(|i| i.viewport().close_requested()) {
                         *sw_is_closed = true;

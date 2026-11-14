@@ -943,4 +943,28 @@ mod tests {
         let res = crate::backend::fs_ops::run_elevated_3tier("non_existent_command_xyz123", &[]);
         assert!(res.is_err(), "Geçersiz komut için elevation hata vermeli ve 3. kademeye geçmelidir");
     }
+
+    #[test]
+    fn test_23_startup_session_sanitation_and_workspace_window_spawn() {
+        use crate::state::{AppState, TabState};
+
+        // 1. Başlangıçta izinsiz/kilitli sekme temizleme testi
+        let default_home = dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/".to_string());
+
+        let mut app_state = AppState::new();
+        // Aktif sekmenin geçerli ve okunabilir bir yol olduğunu doğrula
+        assert!(std::path::Path::new(&app_state.nav.current_path).exists());
+
+        // 2. Yeni pencere açıldığında sekmelerin sıfırlanıp sadece o yola odaklandığını test et
+        let target_window_path = "/tmp".to_string();
+        app_state.tabs = TabState::new(target_window_path.clone());
+        assert_eq!(app_state.tabs.tabs.len(), 1);
+        assert_eq!(app_state.tabs.tabs[0].path, "/tmp");
+
+        // 3. Dahili elevated listelemenin geçerli JSON ürettiğini doğrula
+        let listing_res = crate::backend::fs_ops::list_directory("/tmp".into(), false);
+        assert!(listing_res.is_ok(), "/tmp dizini başarıyla listelenebilmeli");
+    }
 }

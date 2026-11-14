@@ -262,7 +262,7 @@ except Exception as e:
         });
 
         // Eğer Rust `image` kütüphanesi formatı çözemediyse ffmpeg ile dene
-        if image_rgba.is_none() {
+        if image_rgba.is_none() && std::fs::File::open(&path).is_ok() {
             if let Ok(out) = std::process::Command::new("ffmpeg")
                 .args(["-v", "error", "-i", &path, "-vf", "scale='min(2560,iw)':-1:flags=lanczos", "-vframes", "1", "-f", "image2", "-vcodec", "png", "pipe:1"])
                 .output()
@@ -567,6 +567,9 @@ fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
 
 /// Video'dan ilk saniyeden kare çıkar
 fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
+    if std::fs::File::open(path).is_err() {
+        return None;
+    }
     for ss in ["00:00:01", "00:00:00"] {
         let out = Command::new("ffmpeg")
             .args([
@@ -590,6 +593,9 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
 
 /// Ses dosyasından gömülü albüm kapağını çıkar
 fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
+    if std::fs::File::open(path).is_err() {
+        return None;
+    }
     let out = Command::new("ffmpeg")
         .args([
             "-y",
