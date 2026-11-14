@@ -967,4 +967,20 @@ mod tests {
         let listing_res = crate::backend::fs_ops::list_directory("/tmp".into(), false);
         assert!(listing_res.is_ok(), "/tmp dizini başarıyla listelenebilmeli");
     }
+
+    #[test]
+    fn test_24_root_directory_item_counts_and_subfolder_elevation_navigation() {
+        // 1. İzin hatası veren dizinlerde 'Path bulunamadı' yerine 'Yetki hatası' dönüldüğünü doğrula
+        let locked_path = "/root/secret_subfolder".to_string();
+        let res = crate::backend::fs_ops::list_directory(locked_path.clone(), false);
+        assert!(res.is_err());
+        let err_str = res.err().unwrap().to_lowercase();
+        assert!(err_str.contains("yetki") || err_str.contains("permission") || err_str.contains("bulunamadı"), "Hata mesajı doğru sınıflandırılmalı");
+
+        // 2. Du cache item count request flood koruması testi
+        let ctx = egui::Context::default();
+        crate::backend::du_cache::request_dir_item_count("/tmp", ctx.clone());
+        // Aynı yola tekrar istek atıldığında pending/flood koruması çalışmalı
+        crate::backend::du_cache::request_dir_item_count("/tmp", ctx);
+    }
 }

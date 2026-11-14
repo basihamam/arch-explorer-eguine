@@ -120,7 +120,16 @@ pub fn request_dir_item_count(path: &str, ctx: egui::Context) {
     if !is_already_pending {
         let p = path.to_string();
         std::thread::spawn(move || {
-            let count = std::fs::read_dir(&p).map(|rd| rd.count()).unwrap_or(0);
+            let count = match std::fs::read_dir(&p) {
+                Ok(rd) => rd.count(),
+                Err(_) => {
+                    if let Some(pw) = crate::backend::fs_ops::get_root_password() {
+                        crate::backend::fs_ops::count_directory_items_with_sudo(&p, &pw).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                }
+            };
             if let Ok(mut map) = get_dir_counts().write() {
                 map.insert(p.clone(), count);
             }

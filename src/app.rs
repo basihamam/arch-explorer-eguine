@@ -836,11 +836,17 @@ impl ArchExplorer {
                                 return;
                             }
                         }
-                    } else if !std::path::Path::new(&cur).exists() {
-                        if let Some(home) = dirs::home_dir() {
-                            self.state.notify.warning("Klasör bulunamadı veya silindi, Ana dizine dönülüyor…".into());
-                            self.state.navigate(home.to_string_lossy().to_string());
-                            return;
+                    } else {
+                        let is_really_not_found = match std::fs::symlink_metadata(&cur) {
+                            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                            Ok(_) => false,
+                        };
+                        if is_really_not_found {
+                            if let Some(home) = dirs::home_dir() {
+                                self.state.notify.warning("Klasör bulunamadı veya silindi, Ana dizine dönülüyor…".into());
+                                self.state.navigate(home.to_string_lossy().to_string());
+                                return;
+                            }
                         }
                     }
                     self.state.pending_error = Some(e);
@@ -1143,11 +1149,17 @@ impl ArchExplorer {
                             return;
                         }
                     }
-                } else if !std::path::Path::new(&cur).exists() {
-                    if let Some(home) = dirs::home_dir() {
-                        sw.state.notify.warning("Klasör bulunamadı veya silindi, Ana dizine dönülüyor…".into());
-                        sw.state.navigate(home.to_string_lossy().to_string());
-                        return;
+                } else {
+                    let is_really_not_found = match std::fs::symlink_metadata(&cur) {
+                        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                        Ok(_) => false,
+                    };
+                    if is_really_not_found {
+                        if let Some(home) = dirs::home_dir() {
+                            sw.state.notify.warning("Klasör bulunamadı veya silindi, Ana dizine dönülüyor…".into());
+                            sw.state.navigate(home.to_string_lossy().to_string());
+                            return;
+                        }
                     }
                 }
                 sw.state.pending_error = Some(e);

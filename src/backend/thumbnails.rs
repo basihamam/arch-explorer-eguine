@@ -112,58 +112,43 @@ fn generate_and_save(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Ve
 }
 
 fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
-    if std::fs::File::open(src).is_err() {
+    let px = quality.px();
+    let src_str = src.to_str()?;
+    let is_readable = std::fs::File::open(src).is_ok();
+
+    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
         return None;
     }
-    let px = quality.px();
+
     for ss in ["00:00:01", "00:00:00"] {
-        let out = std::process::Command::new("ffmpeg")
-            .args([
+        let out_bytes = if is_readable {
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-ss", ss,
+                    "-i", src_str,
+                    "-vframes", "1",
+                    "-f", "image2",
+                    "-vcodec", "mjpeg",
+                    "pipe:1",
+                ])
+                .output()
+                .ok()
+                .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+        } else {
+            crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
                 "-y",
                 "-ss", ss,
-                "-i", src.to_str()?,
+                "-i", src_str,
                 "-vframes", "1",
                 "-f", "image2",
                 "-vcodec", "mjpeg",
                 "pipe:1",
             ])
-            .output();
-        if let Ok(o) = out {
-            if o.status.success() && !o.stdout.is_empty() {
-                if let Ok(img) = image::load_from_memory(&o.stdout) {
-                    let resized = resize_preserving_aspect(img, px);
-                    std::fs::create_dir_all(dst.parent()?).ok()?;
-                    let mut buf = Vec::new();
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.jpeg_q())
-                        .encode_image(&resized).ok()?;
-                    std::fs::write(dst, &buf).ok();
-                    return Some(buf);
-                }
-            }
-        }
-    }
-    None
-}
+        };
 
-fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
-    if std::fs::File::open(src).is_err() {
-        return None;
-    }
-    let px = quality.px();
-    let out = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i", src.to_str()?,
-            "-an",
-            "-vframes", "1",
-            "-f", "image2",
-            "-vcodec", "mjpeg",
-            "pipe:1",
-        ])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() && !o.stdout.is_empty() {
-            if let Ok(img) = image::load_from_memory(&o.stdout) {
+        if let Some(bytes) = out_bytes {
+            if let Ok(img) = image::load_from_memory(&bytes) {
                 let resized = resize_preserving_aspect(img, px);
                 std::fs::create_dir_all(dst.parent()?).ok()?;
                 let mut buf = Vec::new();
@@ -172,6 +157,55 @@ fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
                 std::fs::write(dst, &buf).ok();
                 return Some(buf);
             }
+        }
+    }
+    None
+}
+
+fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
+    let px = quality.px();
+    let src_str = src.to_str()?;
+    let is_readable = std::fs::File::open(src).is_ok();
+
+    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+        return None;
+    }
+
+    let out_bytes = if is_readable {
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i", src_str,
+                "-an",
+                "-vframes", "1",
+                "-f", "image2",
+                "-vcodec", "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+    } else {
+        crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
+            "-y",
+            "-i", src_str,
+            "-an",
+            "-vframes", "1",
+            "-f", "image2",
+            "-vcodec", "mjpeg",
+            "pipe:1",
+        ])
+    };
+
+    if let Some(bytes) = out_bytes {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let resized = resize_preserving_aspect(img, px);
+            std::fs::create_dir_all(dst.parent()?).ok()?;
+            let mut buf = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.jpeg_q())
+                .encode_image(&resized).ok()?;
+            std::fs::write(dst, &buf).ok();
+            return Some(buf);
         }
     }
     None

@@ -260,11 +260,26 @@ pub fn list_directory(path: String, show_hidden: bool) -> Result<DirectoryListin
         PathBuf::from(&path)
     };
 
-    if !dir_path.exists() {
-        return Err(format!("Path bulunamadı: {}", path));
-    }
-    if !dir_path.is_dir() {
-        return Err(format!("Dizin değil: {}", path));
+    // fs::symlink_metadata kullanarak izinsiz dizinler için stat hatasını doğru yakala
+    match fs::symlink_metadata(&dir_path) {
+        Ok(m) => {
+            if !m.is_dir() && !m.is_symlink() {
+                return Err(format!("Dizin değil: {}", path));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(format!("Yetki hatası (Permission denied): {}", path));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("Path bulunamadı: {}", path));
+        }
+        Err(e) => {
+            let err_str = e.to_string().to_lowercase();
+            if err_str.contains("permission") || err_str.contains("yetki") || err_str.contains("denied") {
+                return Err(format!("Yetki hatası (Permission denied): {}", path));
+            }
+            return Err(format!("Dizin erişim hatası: {}", e));
+        }
     }
 
     // Eğer bu bir sembolik bağ (symlink) ise, gerçek orijinal konumuna çözümle (canonicalize)
@@ -277,8 +292,20 @@ pub fn list_directory(path: String, show_hidden: bool) -> Result<DirectoryListin
         Err(_) => (dir_path.clone(), path.clone()),
     };
 
-    let read_dir = fs::read_dir(&dir_path)
-        .map_err(|e| format!("Dizin okunamadı: {}", e))?;
+    let read_dir = match fs::read_dir(&dir_path) {
+        Ok(rd) => rd,
+        Err(e) => {
+            let err_str = e.to_string().to_lowercase();
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                || err_str.contains("permission")
+                || err_str.contains("yetki")
+                || err_str.contains("denied")
+            {
+                return Err(format!("Yetki hatası (Permission denied): {}", e));
+            }
+            return Err(format!("Dizin okunamadı: {}", e));
+        }
+    };
 
     let mut entries: Vec<FileEntry> = read_dir
         .filter_map(|e| e.ok())
@@ -641,11 +668,65 @@ pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str)
     parse_python_listing_output(&out)
 }
 
-/// 3 Kademeli Yetkilendirme Zinciri (3-Tier Elevation Ladder):
+/// Root yetkisiyle ffmpeg, ffprobe, stat vb. komutları stdin'e şifre vererek çalıştır ve stdout çıktısını al
+pub fn run_elevated_command_with_output(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let pw = get_root_password()?;
+
+    let mut child = Command::new("sudo")
+        .arg("-S")
+        .arg(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", pw).as_bytes());
+    }
+
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+/// Root yetkisiyle bir klasörün içindeki öğe sayısını hızlıca al
+pub fn count_directory_items_with_sudo(path: &str, password: &str) -> Option<usize> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("sudo")
+        .args(["-S", "sh", "-c", "ls -1A \"$1\" 2>/dev/null | wc -l", "ae_count", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+    }
+
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        s.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+/// Yetkilendirme Zinciri:
 /// 0. Bellekteki oturum şifresi (varsa kesintisiz açılır)
-/// 1. Sistem Polkit Agent'ı (pkexec)
-/// 2. Bash shell ortamı üzerinden pkexec
-/// 3. Hiçbiri başarılı olamazsa Err("NEED_PASSWORD") döner, uygulama iç şifre diyaloğunu açar.
+/// 1. Dahili modern şifre diyaloğumuz (NEED_PASSWORD) — oturum boyunca hafızada saklar
+///    böylece thumbnail'lar, video önizlemeleri ve klasör öğe sayıları eksiksiz çalışır!
 pub fn list_directory_elevated_3tier(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
     // 0. Önceden hafızada güvenle saklanan oturum şifresi varsa
     if let Some(pw) = get_root_password() {
@@ -656,25 +737,13 @@ pub fn list_directory_elevated_3tier(path: &str, show_hidden: bool) -> Result<Di
         }
     }
 
-    // 1. Kademe: Doğrudan Polkit
-    if let Ok(listing) = list_directory_with_polkit(path, show_hidden) {
-        return Ok(listing);
-    }
-
-    // 2. Kademe: Bash üzerinden pkexec
-    if let Ok(listing) = list_directory_with_bash_pkexec(path, show_hidden) {
-        return Ok(listing);
-    }
-
-    // 3. Kademe: Dahili diyalog için sinyal
+    // Dahili güvenli şifre diyaloğu için sinyal ver (oturum boyunca yetki saklamalı)
     Err("NEED_PASSWORD".to_string())
 }
 
-/// Genel komutlar için 3 Kademeli Yetkilendirme (3-Tier Elevation Ladder):
+/// Genel komutlar için Yetkilendirme:
 /// 0. Bellekteki oturum şifresi (varsa)
-/// 1. Doğrudan pkexec
-/// 2. Bash ortamı üzerinden pkexec
-/// 3. Başarısız olursa Err("NEED_PASSWORD") döner
+/// 1. Başarısız olursa dahili şifre diyaloğu için Err("NEED_PASSWORD") döner
 pub fn run_elevated_3tier(cmd: &str, args: &[&str]) -> Result<(), String> {
     // 0. Bellekte şifre var mı?
     if get_root_password().is_some() {
@@ -683,30 +752,7 @@ pub fn run_elevated_3tier(cmd: &str, args: &[&str]) -> Result<(), String> {
         }
     }
 
-    // 1. Kademe: Doğrudan pkexec
-    let res1 = std::process::Command::new("pkexec")
-        .arg(cmd)
-        .args(args)
-        .status();
-    if let Ok(s) = res1 {
-        if s.success() {
-            return Ok(());
-        }
-    }
-
-    // 2. Kademe: Bash üzerinden pkexec
-    let escaped_args = args.iter().map(|a| format!("{:?}", a)).collect::<Vec<_>>().join(" ");
-    let full_cmd = format!("pkexec {} {}", cmd, escaped_args);
-    let res2 = std::process::Command::new("bash")
-        .args(["-c", &full_cmd])
-        .status();
-    if let Ok(s) = res2 {
-        if s.success() {
-            return Ok(());
-        }
-    }
-
-    // 3. Kademe: Dahili diyalog için sinyal
+    // Dahili diyalog için sinyal
     Err("NEED_PASSWORD".to_string())
 }
 

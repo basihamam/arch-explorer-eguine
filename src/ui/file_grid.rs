@@ -1164,10 +1164,10 @@ fn grid_item(
             } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
                 format_nemo_size(sz)
             } else if let Some(cnt) = crate::backend::du_cache::get_dir_item_count(&entry.path) {
-                format!("{} items", cnt)
+                format!("{} öğe", cnt)
             } else {
                 crate::backend::du_cache::request_dir_item_count(&entry.path, ui.ctx().clone());
-                "Folder".to_string()
+                "Klasör".to_string()
             }
         } else {
             format_nemo_size(entry.size)

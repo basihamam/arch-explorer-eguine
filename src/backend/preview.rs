@@ -92,43 +92,14 @@ pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
         }
     } else {
         // Normal p.exists() false dönebilir (root klasörlerinin altındaki dosyalar için)
-        // Root şifresi varsa sudo python ile stat dene
-        if let Some(pw) = crate::backend::fs_ops::get_root_password() {
-            let py_stat = format!(r#"
-import os, stat, json
-try:
-    st = os.stat("{path}")
-    print(json.dumps({{"ok": True, "is_dir": stat.S_ISDIR(st.st_mode), "size": st.st_size}}))
-except Exception as e:
-    print(json.dumps({{"ok": False, "err": str(e)}}))
-"#);
-            let mut child = Command::new("sudo")
-                .args(["-S", "python3", "-c", &py_stat])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(format!("{}\n", pw).as_bytes());
-            }
-            let out = child.wait_with_output().map_err(|e| e.to_string())?;
-            if out.status.success() {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        let is_dir = val.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let sz = val.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        (is_dir, if is_dir { 0 } else { sz }, false)
-                    } else {
-                        return Err(format!("Bulunamadı: {}", path));
-                    }
-                } else {
-                    return Err(format!("Bulunamadı: {}", path));
-                }
-            } else {
-                return Err(format!("Bulunamadı: {}", path));
-            }
+        // Root şifresi varsa stat ile boyut ve tipini hızlıca al
+        if let Some(bytes) = crate::backend::fs_ops::run_elevated_command_with_output("stat", &["-c", "%s %F", &path]) {
+            let s = String::from_utf8_lossy(&bytes).trim().to_string();
+            let mut parts = s.split_whitespace();
+            let sz = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let kind_str = parts.collect::<Vec<_>>().join(" ").to_lowercase();
+            let is_dir = kind_str.contains("directory");
+            (is_dir, if is_dir { 0 } else { sz }, false)
         } else {
             return Err(format!("Bulunamadı: {}", path));
         }
@@ -456,28 +427,60 @@ fn detect_language(p: &PathBuf) -> Option<String> {
 
 /// ffprobe ile media metadata al — max 1.5 saniye zaman aşımı ile
 fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
-    let mut child = Command::new("ffprobe")
-        .args([
+    let is_readable = std::fs::File::open(path).is_ok();
+    let root_pw = crate::backend::fs_ops::get_root_password();
+
+    if !is_readable && root_pw.is_none() {
+        return None;
+    }
+
+    let text_opt = if is_readable {
+        let mut child = Command::new("ffprobe")
+            .args([
+                "-v", "quiet",
+                "-print_format", "json",
+                "-show_format",
+                "-show_streams",
+                path,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() { return None; }
+                    let mut stdout = child.stdout.take()?;
+                    let mut text = String::new();
+                    stdout.read_to_string(&mut text).ok()?;
+                    break Some(text);
+                }
+                Ok(None) => {
+                    if start.elapsed() > std::time::Duration::from_millis(1500) {
+                        let _ = child.kill();
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(_) => return None,
+            }
+        }
+    } else {
+        let bytes = crate::backend::fs_ops::run_elevated_command_with_output("ffprobe", &[
             "-v", "quiet",
             "-print_format", "json",
             "-show_format",
             "-show_streams",
             path,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        ])?;
+        String::from_utf8(bytes).ok()
+    };
 
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() { return None; }
-                let mut stdout = child.stdout.take()?;
-                let mut text = String::new();
-                stdout.read_to_string(&mut text).ok()?;
-                let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let text = text_opt?;
+    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
                 
                 // Ham JSON yerine temiz, anlaşılır ve düzenli alanlar çıkar (sorcerer PreviewPanel stili)
                 let mut map = serde_json::Map::new();
@@ -551,31 +554,63 @@ fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
                         }
                     }
                 }
-                return Some(serde_json::Value::Object(map));
-            }
-            Ok(None) => {
-                if start.elapsed().as_millis() > 1500 {
-                    child.kill().ok();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            Err(_) => return None,
-        }
-    }
+                Some(serde_json::Value::Object(map))
 }
 
 /// Video'dan ilk saniyeden kare çıkar
 fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
-    if std::fs::File::open(path).is_err() {
+    let is_readable = std::fs::File::open(path).is_ok();
+    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
         return None;
     }
+
     for ss in ["00:00:01", "00:00:00"] {
-        let out = Command::new("ffmpeg")
-            .args([
+        let out_bytes = if is_readable {
+            Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-ss", ss,
+                    "-i", path,
+                    "-vframes", "1",
+                    "-f", "image2",
+                    "-vcodec", "mjpeg",
+                    "pipe:1",
+                ])
+                .output()
+                .ok()
+                .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+        } else {
+            crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
                 "-y",
                 "-ss", ss,
                 "-i", path,
+                "-vframes", "1",
+                "-f", "image2",
+                "-vcodec", "mjpeg",
+                "pipe:1",
+            ])
+        };
+
+        if let Some(bytes) = out_bytes {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Ses dosyasından gömülü albüm kapağını çıkar
+fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
+    let is_readable = std::fs::File::open(path).is_ok();
+    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+        return None;
+    }
+
+    if is_readable {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i", path,
+                "-an",
                 "-vframes", "1",
                 "-f", "image2",
                 "-vcodec", "mjpeg",
@@ -587,17 +622,9 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
                 return Some(o.stdout);
             }
         }
-    }
-    None
-}
-
-/// Ses dosyasından gömülü albüm kapağını çıkar
-fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
-    if std::fs::File::open(path).is_err() {
-        return None;
-    }
-    let out = Command::new("ffmpeg")
-        .args([
+        None
+    } else {
+        crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
             "-y",
             "-i", path,
             "-an",
@@ -606,11 +633,5 @@ fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
             "-vcodec", "mjpeg",
             "pipe:1",
         ])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() && !o.stdout.is_empty() {
-            return Some(o.stdout);
-        }
     }
-    None
 }

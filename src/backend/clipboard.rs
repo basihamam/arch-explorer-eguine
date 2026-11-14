@@ -925,6 +925,7 @@ mod tests {
 
     #[test]
     fn test_tracked_operations() {
+        let _ = clear_undo_stack();
         let test_dir = format!("/tmp/ae_test_tracked_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
         fs::create_dir_all(&test_dir).unwrap();
 
