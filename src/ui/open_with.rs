@@ -436,21 +436,23 @@ pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHand
 
     let icon_path = crate::backend::open_with::find_app_icon(icon_name)?;
     let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    if ext == "svg" {
-        None
+    let bytes = std::fs::read(&icon_path).ok()?;
+
+    let color_img = if ext == "svg" {
+        egui_extras::image::load_svg_bytes(&bytes).ok()?
     } else {
-        let bytes = std::fs::read(&icon_path).ok()?;
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
-        let handle = ctx.load_texture(
-            format!("app_tex_{}", icon_name),
-            color_img,
-            TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
-        Some(handle)
-    }
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw())
+    };
+
+    let handle = ctx.load_texture(
+        format!("app_tex_{}", icon_name),
+        color_img,
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+    Some(handle)
 }
 
 fn render_app_row(

@@ -301,7 +301,7 @@ pub fn open_with_exec(file_path: String, exec: String) -> Result<(), String> {
     Ok(())
 }
 
-/// İkon adından gerçek PNG dosyasını bul
+/// İkon adından gerçek PNG veya SVG dosyasını bul
 pub fn find_app_icon(icon_name: &str) -> Option<std::path::PathBuf> {
     if icon_name.is_empty() { return None; }
     // Cache kontrolü
@@ -323,9 +323,22 @@ pub fn find_app_icon(icon_name: &str) -> Option<std::path::PathBuf> {
         return res;
     }
 
+    let clean_name = icon_name
+        .strip_suffix(".png")
+        .or_else(|| icon_name.strip_suffix(".svg"))
+        .or_else(|| icon_name.strip_suffix(".xpm"))
+        .unwrap_or(icon_name);
+
+    let clean_lower = clean_name.to_lowercase();
+    let candidates = if clean_name == clean_lower {
+        vec![clean_name]
+    } else {
+        vec![clean_name, clean_lower.as_str()]
+    };
+
     let home = dirs::home_dir().unwrap_or_default();
-    let sizes = ["48x48", "32x32", "64x64", "128x128", "256x256", "scalable"];
-    let themes = ["hicolor", "Papirus", "breeze", "Adwaita"];
+    let sizes = ["48x48", "scalable", "64x64", "128x128", "256x256", "32x32", "16x16"];
+    let themes = ["hicolor", "Tela", "Papirus", "breeze", "Adwaita", "Tela-dark", "Papirus-Dark", "breeze-dark"];
     let exts   = ["png", "svg", "xpm"];
 
     // Sistem icon dizinleri
@@ -338,23 +351,42 @@ pub fn find_app_icon(icon_name: &str) -> Option<std::path::PathBuf> {
 
     let mut found = None;
     'search: for base in &search_dirs {
-        // pixmaps — doğrudan
-        for ext in &exts {
-            let p = base.join(format!("{}.{}", icon_name, ext));
-            if p.exists() {
-                found = Some(p);
-                break 'search;
+        // Doğrudan dosya adı olarak var mı?
+        let direct = base.join(icon_name);
+        if direct.exists() && direct.is_file() {
+            found = Some(direct);
+            break 'search;
+        }
+
+        // pixmaps / kök dizinde doğrudan
+        for c_name in &candidates {
+            for ext in &exts {
+                let p = base.join(format!("{}.{}", c_name, ext));
+                if p.exists() && p.is_file() {
+                    found = Some(p);
+                    break 'search;
+                }
             }
         }
-        // theme/size/apps
+
+        // theme/size/apps veya theme/scalable/apps
         for theme in &themes {
+            let t_dir = base.join(theme);
+            if !t_dir.exists() { continue; }
+
             for size in &sizes {
-                for ext in &exts {
-                    let p = base.join(theme).join(size).join("apps")
-                                .join(format!("{}.{}", icon_name, ext));
-                    if p.exists() {
-                        found = Some(p);
-                        break 'search;
+                for c_name in &candidates {
+                    for ext in &exts {
+                        let p1 = t_dir.join(size).join("apps").join(format!("{}.{}", c_name, ext));
+                        if p1.exists() && p1.is_file() {
+                            found = Some(p1);
+                            break 'search;
+                        }
+                        let p2 = t_dir.join("apps").join(size).join(format!("{}.{}", c_name, ext));
+                        if p2.exists() && p2.is_file() {
+                            found = Some(p2);
+                            break 'search;
+                        }
                     }
                 }
             }

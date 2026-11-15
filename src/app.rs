@@ -119,6 +119,7 @@ pub struct ArchExplorer {
     // Nemo tarzı çoklu pencere desteği (Multi-Viewport)
     pub sub_windows: Vec<SubWindow>,
     pub next_window_counter: u64,
+    pub smart_memory_consumed: usize,
 }
 
 impl ArchExplorer {
@@ -162,6 +163,7 @@ impl ArchExplorer {
             last_ctrl_time: None,
             sub_windows: Vec::new(),
             next_window_counter: 0,
+            smart_memory_consumed: 1,
         };
 
         // İlk yükleme
@@ -215,10 +217,9 @@ impl ArchExplorer {
                             } else {
                                 (true, trimmed)
                             };
-                            if !path.is_empty() {
-                                ipc_tx.send(BackendMsg::IpcOpenPath { path, new_window }).ok();
-                                egui_ctx.request_repaint();
-                            }
+                            let clean_path = if path == "__NO_PATH__" { String::new() } else { path };
+                            ipc_tx.send(BackendMsg::IpcOpenPath { path: clean_path, new_window }).ok();
+                            egui_ctx.request_repaint();
                         }
                     }
                 }
@@ -766,12 +767,27 @@ impl ArchExplorer {
         let (tx, rx) = channel::<BackendMsg>();
         let mut state = AppState::new();
 
-        let path = initial_path.unwrap_or_else(|| {
-            self.state.nav.current_path.clone()
-        });
-        state.tabs = crate::state::TabState::new(path.clone());
-        if std::path::Path::new(&path).exists() {
-            state.navigate(path.clone());
+        let smart_cfg = crate::state::load_smart_memory_config();
+        let mut restored_from_history = false;
+
+        // Belirli bir yol belirtilmemişse ve Akıllı Hatırlama açıksa sıradaki geçmiş penceresini yükle
+        if initial_path.is_none() && smart_cfg.enabled {
+            if self.smart_memory_consumed < smart_cfg.history.len() {
+                let snap = &smart_cfg.history[self.smart_memory_consumed];
+                state.restore_from_session_snapshot(snap);
+                self.smart_memory_consumed += 1;
+                restored_from_history = true;
+            }
+        }
+
+        if !restored_from_history {
+            let path = initial_path.unwrap_or_else(|| {
+                self.state.nav.current_path.clone()
+            });
+            state.tabs = crate::state::TabState::new(path.clone());
+            if std::path::Path::new(&path).exists() {
+                state.navigate(path.clone());
+            }
         }
 
         // Dizin listesini hemen yükle
@@ -1068,10 +1084,11 @@ impl ArchExplorer {
                     self.state.git_status = status;
                 }
                 BackendMsg::IpcOpenPath { path, new_window } => {
+                    let opt_path = if path.is_empty() || path == "__NO_PATH__" { None } else { Some(path) };
                     if new_window {
-                        self.open_new_window(Some(path));
-                    } else {
-                        self.state.open_in_new_tab(path);
+                        self.open_new_window(opt_path);
+                    } else if let Some(p) = opt_path {
+                        self.state.open_in_new_tab(p);
                         self.state.notify.info("Mevcut oturumda yeni sekme açıldı".into());
                     }
                 }
@@ -1393,8 +1410,9 @@ impl ArchExplorer {
 
 impl eframe::App for ArchExplorer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 0. Root pencere kapatılmak istendiğinde alt pencereler varsa birincisini ana pencereye terfi ettir
+        // 0. Root pencere kapatılmak istendiğinde
         if ctx.input(|i| i.viewport().close_requested()) {
+            crate::state::record_window_closed(&self.state);
             if !self.sub_windows.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let promoted = self.sub_windows.remove(0);
@@ -1701,6 +1719,7 @@ impl eframe::App for ArchExplorer {
                     .with_active(true),
                 |sub_ctx, _class| {
                     if sub_ctx.input(|i| i.viewport().close_requested()) {
+                        crate::state::record_window_closed(sw_state);
                         *sw_is_closed = true;
                         return;
                     }
@@ -2940,10 +2959,6 @@ impl ArchExplorer {
             state.drag.last_drag_sources.clear();
             state.drag.last_drag_time = None;
         }
-
-        // ── Session Auto-Save (Tabs & Split View Persistence) ────────────
-        // Periodically or upon changes, save tabs and split view to ~/.config/arch-explorer/session.json
-        state.save_session_state();
     }
 
     pub fn render_ui(&mut self, ctx: &egui::Context) {

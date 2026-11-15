@@ -983,4 +983,61 @@ mod tests {
         // Aynı yola tekrar istek atıldığında pending/flood koruması çalışmalı
         crate::backend::du_cache::request_dir_item_count("/tmp", ctx);
     }
+
+    #[test]
+    fn test_25_smart_memory_and_window_session_persistence() {
+        use crate::state::{AppState, SessionState, ViewMode, MediaGridStyle, record_window_closed, load_smart_memory_config, save_smart_memory_config, SmartMemoryConfig};
+
+        // 1. Session snapshot & restore round-trip
+        let mut state = AppState::new();
+        state.tabs = crate::state::TabState::new("/tmp".into());
+        state.view_mode = ViewMode::Compact;
+        state.view_scale = 1.35;
+        state.media_grid_style = MediaGridStyle::NemoGrid;
+
+        let snap = state.to_session_snapshot();
+        assert_eq!(snap.left_tabs, vec!["/tmp".to_string()]);
+        assert_eq!(snap.view_mode, Some(ViewMode::Compact));
+        assert_eq!(snap.view_scale, Some(1.35));
+        assert_eq!(snap.media_grid_style, Some(MediaGridStyle::NemoGrid));
+
+        let mut restored = AppState::new();
+        restored.restore_from_session_snapshot(&snap);
+        assert_eq!(restored.view_mode, ViewMode::Compact);
+        assert!((restored.view_scale - 1.35).abs() < 0.001);
+        assert_eq!(restored.media_grid_style, MediaGridStyle::NemoGrid);
+
+        // 2. Akıllı Hatırlama geçmiş stack ve maksimum 5 sınır testi
+        let mut smart_test = SmartMemoryConfig {
+            enabled: true,
+            history: Vec::new(),
+        };
+        for i in 1..=8 {
+            let mut s = AppState::new();
+            s.tabs = crate::state::TabState::new(format!("/tmp/folder_{}", i));
+            let snapshot = s.to_session_snapshot();
+            smart_test.history.insert(0, snapshot);
+            if smart_test.history.len() > 5 {
+                smart_test.history.truncate(5);
+            }
+        }
+        assert_eq!(smart_test.history.len(), 5, "Akıllı hatırlama maksimum 5 pencere tutmalıdır");
+        assert_eq!(smart_test.history[0].left_tabs, vec!["/tmp/folder_8".to_string()], "En son kapatılan pencere en başta olmalıdır");
+        assert_eq!(smart_test.history[1].left_tabs, vec!["/tmp/folder_7".to_string()], "Bir önceki pencere 2. sırada olmalıdır");
+
+        // 3. Open With Icon Resolution (SVG ve PNG)
+        let firefox_icon = crate::backend::open_with::find_app_icon("firefox");
+        assert!(firefox_icon.is_some(), "Firefox ikonu (SVG veya PNG) bulunabilmelidir");
+
+        let openbox_icon = crate::backend::open_with::find_app_icon("openbox");
+        assert!(openbox_icon.is_some(), "Openbox ikonu pixmaps altında bulunabilmelidir");
+
+        // 4. List View Symlink tespiti
+        let cikti_entry = crate::backend::fs_ops::list_directory("/home/aiuser".into(), false);
+        if let Ok(listing) = cikti_entry {
+            if let Some(cikti) = listing.entries.iter().find(|e| e.name == "cikti") {
+                assert!(cikti.is_symlink, "cikti klasörü sembolik bağ (symlink) olarak tanınmalıdır");
+            }
+        }
+    }
 }

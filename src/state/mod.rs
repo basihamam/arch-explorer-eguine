@@ -11,7 +11,7 @@ use crate::backend::mounts::BlockDevice;
 
 // ─── Enums ───────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ViewMode {
     Grid,
     List,
@@ -320,13 +320,69 @@ pub fn save_perf_settings_to_disk(cfg: &PerfSettings) {
 
 // ── Session Persistence (Tabs & Split View State like Firefox) ────────────────
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionState {
     pub left_tabs: Vec<String>,
     pub left_active_idx: usize,
     pub dual_pane: bool,
+    #[serde(default)]
     pub right_tabs: Option<Vec<String>>,
+    #[serde(default)]
     pub right_active_idx: Option<usize>,
+    #[serde(default)]
+    pub view_mode: Option<ViewMode>,
+    #[serde(default)]
+    pub view_scale: Option<f32>,
+    #[serde(default)]
+    pub media_grid_style: Option<MediaGridStyle>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct SmartMemoryConfig {
+    pub enabled: bool, // Varsayılan kapalı (false)
+    #[serde(default)]
+    pub history: Vec<SessionState>, // Maksimum 5 pencere
+}
+
+pub fn smart_memory_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join("smart_memory.json")
+}
+
+pub fn load_smart_memory_config() -> SmartMemoryConfig {
+    let p = smart_memory_path();
+    if !p.exists() { return SmartMemoryConfig::default(); }
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_smart_memory_config(cfg: &SmartMemoryConfig) {
+    let p = smart_memory_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+pub fn record_window_closed(state: &AppState) {
+    let snap = state.to_session_snapshot();
+    // 1. En son kapatılan pencereyi session.json'a kaydet
+    save_session_state_to_disk(&snap);
+
+    // 2. Akıllı Hatırlama geçmişini güncelle (maksimum 5 pencere)
+    let mut smart = load_smart_memory_config();
+    smart.history.retain(|item| item != &snap);
+    smart.history.insert(0, snap);
+    if smart.history.len() > 5 {
+        smart.history.truncate(5);
+    }
+    save_smart_memory_config(&smart);
 }
 
 pub fn session_state_path() -> std::path::PathBuf {
@@ -1570,7 +1626,12 @@ impl AppState {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "/".to_string());
 
-        let session = load_session_state();
+        let smart_cfg = load_smart_memory_config();
+        let session = if smart_cfg.enabled && !smart_cfg.history.is_empty() {
+            Some(smart_cfg.history[0].clone())
+        } else {
+            load_session_state()
+        };
 
         let mut initial_nav = NavigationState::new();
         let initial_tabs = if let Some(ref sess) = session {
@@ -1690,9 +1751,19 @@ impl AppState {
         let init_path = app_state.nav.current_path.clone();
         app_state.apply_dir_view_settings(&init_path);
 
-        if let Some(sess) = session {
+        if let Some(ref sess) = session {
+            if let Some(vm) = sess.view_mode {
+                app_state.view_mode = vm;
+            }
+            if let Some(vs) = sess.view_scale {
+                app_state.view_scale = vs.clamp(0.4, 3.0);
+            }
+            if let Some(mgs) = sess.media_grid_style {
+                app_state.media_grid_style = mgs;
+            }
+
             if sess.dual_pane {
-                let right_tabs = if let Some(r_tabs) = sess.right_tabs {
+                let right_tabs = if let Some(ref r_tabs) = sess.right_tabs {
                     if !r_tabs.is_empty() {
                         let tab_entries: Vec<TabEntry> = r_tabs.iter().map(|p| TabEntry::new(p.clone())).collect();
                         let active = sess.right_active_idx.unwrap_or(0).min(tab_entries.len().saturating_sub(1));
@@ -1713,6 +1784,93 @@ impl AppState {
         }
 
         app_state
+    }
+
+    pub fn to_session_snapshot(&self) -> SessionState {
+        let left_paths: Vec<String> = self.tabs.tabs.iter().map(|t| t.path.clone()).collect();
+        let right_data = self.right_pane.as_ref().map(|rp| {
+            let r_paths: Vec<String> = rp.tabs.tabs.iter().map(|t| t.path.clone()).collect();
+            (r_paths, rp.tabs.active_idx)
+        });
+
+        SessionState {
+            left_tabs: left_paths,
+            left_active_idx: self.tabs.active_idx,
+            dual_pane: self.dual_pane,
+            right_tabs: right_data.as_ref().map(|(p, _)| p.clone()),
+            right_active_idx: right_data.map(|(_, idx)| idx),
+            view_mode: Some(self.view_mode),
+            view_scale: Some(self.view_scale),
+            media_grid_style: Some(self.media_grid_style),
+        }
+    }
+
+    pub fn restore_from_session_snapshot(&mut self, sess: &SessionState) {
+        let default_home = dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/".to_string());
+
+        if !sess.left_tabs.is_empty() {
+            let mut tab_entries: Vec<TabEntry> = Vec::new();
+            for p in &sess.left_tabs {
+                if std::path::Path::new(p).exists() {
+                    tab_entries.push(TabEntry::new(p.clone()));
+                }
+            }
+            if tab_entries.is_empty() {
+                tab_entries.push(TabEntry::new(default_home.clone()));
+            }
+
+            let mut active = sess.left_active_idx.min(tab_entries.len().saturating_sub(1));
+            if std::fs::read_dir(&tab_entries[active].path).is_err() {
+                if let Some(pos) = tab_entries.iter().position(|t| std::fs::read_dir(&t.path).is_ok()) {
+                    active = pos;
+                } else {
+                    tab_entries = vec![TabEntry::new(default_home.clone())];
+                    active = 0;
+                }
+            }
+
+            let active_path = tab_entries[active].path.clone();
+            self.tabs = TabState {
+                tabs: tab_entries,
+                active_idx: active,
+            };
+            self.navigate(active_path);
+        }
+
+        if let Some(vm) = sess.view_mode {
+            self.view_mode = vm;
+        }
+        if let Some(vs) = sess.view_scale {
+            self.view_scale = vs.clamp(0.4, 3.0);
+        }
+        if let Some(mgs) = sess.media_grid_style {
+            self.media_grid_style = mgs;
+        }
+
+        if sess.dual_pane {
+            let right_tabs = if let Some(ref r_tabs) = sess.right_tabs {
+                if !r_tabs.is_empty() {
+                    let tab_entries: Vec<TabEntry> = r_tabs.iter().map(|p| TabEntry::new(p.clone())).collect();
+                    let active = sess.right_active_idx.unwrap_or(0).min(tab_entries.len().saturating_sub(1));
+                    TabState { tabs: tab_entries, active_idx: active }
+                } else {
+                    TabState::new(default_home.clone())
+                }
+            } else {
+                TabState::new(default_home.clone())
+            };
+
+            let mut right_snap = PaneSnapshot::from_state(self, PaneId::Right);
+            right_snap.tabs = right_tabs;
+            right_snap.nav = NavigationState::with_path(right_snap.tabs.active().path.clone());
+            self.right_pane = Some(right_snap);
+            self.dual_pane = true;
+        } else {
+            self.dual_pane = false;
+            self.right_pane = None;
+        }
     }
 
     pub fn save_root_settings(&self) {
@@ -1743,19 +1901,7 @@ impl AppState {
     }
 
     pub fn save_session_state(&self) {
-        let left_paths: Vec<String> = self.tabs.tabs.iter().map(|t| t.path.clone()).collect();
-        let right_data = self.right_pane.as_ref().map(|rp| {
-            let r_paths: Vec<String> = rp.tabs.tabs.iter().map(|t| t.path.clone()).collect();
-            (r_paths, rp.tabs.active_idx)
-        });
-
-        let sess = SessionState {
-            left_tabs: left_paths,
-            left_active_idx: self.tabs.active_idx,
-            dual_pane: self.dual_pane,
-            right_tabs: right_data.as_ref().map(|(p, _)| p.clone()),
-            right_active_idx: right_data.map(|(_, idx)| idx),
-        };
+        let sess = self.to_session_snapshot();
         save_session_state_to_disk(&sess);
     }
 

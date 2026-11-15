@@ -1633,6 +1633,18 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                     }
 
+                    // Symlink rozeti: Dosya/klasör ikonu üzerinde bağlantı işareti (🔗 / \u{f0c1})
+                    if entry.is_symlink {
+                        let badge_pos = Pos2::new(icon_cx + icon_display_sz * 0.35, rect.center().y + icon_display_sz * 0.25);
+                        ui.painter().text(
+                            badge_pos,
+                            Align2::CENTER_CENTER,
+                            icon(t, "symlink"),
+                            FontId::new((icon_display_sz * 0.55).clamp(9.0, 15.0), FontFamily::Monospace),
+                            c.accent(),
+                        );
+                    }
+
                     // Name or Rename Edit
                     // Yazı başlangıç x konumu thumbnail/ikon genişliğine göre sağa kayar!
                     let name_x = actual_name_x;
@@ -1701,14 +1713,14 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             if is_sel { c.text_primary() } else { c.text_secondary() },
                         );
 
-                        // Symlink rozeti: Arch-Explorer Tauri gibi "⤷" işareti
+                        // Symlink rozeti: İsim yanında Nerd Font link ikonu (🔗)
                         if entry.is_symlink {
                             let text_len = name_text.chars().count() as f32;
-                            let sym_x = actual_name_x + (text_len * name_font_sz * 0.58) + 6.0;
+                            let sym_x = (actual_name_x + (text_len * name_font_sz * 0.58) + 6.0).min(rect.max.x - right_space - 14.0);
                             ui.painter().text(
                                 Pos2::new(sym_x, rect.min.y + row_h / 2.0),
                                 Align2::LEFT_CENTER,
-                                "⤷",
+                                icon(t, "symlink"),
                                 FontId::new(name_font_sz * 1.1, FontFamily::Monospace),
                                 c.accent(),
                             );

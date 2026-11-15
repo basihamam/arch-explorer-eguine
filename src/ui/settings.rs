@@ -762,6 +762,101 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
     });
     ui.label(RichText::new("Geçici root yetkisi uygulama kapatılınca kendiliğinden sonlanır")
         .color(c.text_disabled()).size(t.typography.size_xs).italics());
+
+    ui.add_space(sp.md);
+    section(ui, t, "SESSION & WINDOW MEMORY (OTURUM & PENCERE HAFIZASI)");
+    ui.add_space(sp.sm);
+
+    let mut smart_cfg = crate::state::load_smart_memory_config();
+    let mut smart_enabled = smart_cfg.enabled;
+    if ui.checkbox(
+        &mut smart_enabled,
+        RichText::new("Akıllı Hatırlama (Smart Memory)").color(c.text_secondary()).size(t.typography.size_sm),
+    ).changed() {
+        smart_cfg.enabled = smart_enabled;
+        crate::state::save_smart_memory_config(&smart_cfg);
+        if smart_enabled {
+            state.notify.info("Akıllı Hatırlama açıldı (Kapatılan son 5 pencerenin sekme ve ayarları hatırlanır)".into());
+        } else {
+            state.notify.info("Akıllı Hatırlama kapatıldı".into());
+        }
+    }
+    ui.label(
+        RichText::new("Kapatılan pencerelerin tüm sekmelerini ve görünüm ayarlarını hafızada tutar (maksimum 5 pencere). Yeni pencere açtığınızda önceki oturumları sırayla geri yükler.")
+            .color(c.text_disabled())
+            .size(t.typography.size_xs)
+            .italics(),
+    );
+
+    ui.add_space(sp.md);
+    section(ui, t, "FACTORY RESET (HER ŞEYİ SIFIRLA)");
+    ui.add_space(sp.sm);
+
+    ui.horizontal(|ui| {
+        let reset_btn = ui.add(
+            egui::Button::new(
+                RichText::new("⚠️ Her Şeyi Sıfırla (Reset All)")
+                    .color(Color32::WHITE)
+                    .size(t.typography.size_sm)
+                    .strong(),
+            )
+            .fill(c.danger())
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(t.shape.radius_sm)),
+        );
+
+        if reset_btn.clicked() {
+            // 1. Önbellekleri temizle (Thumbnails & du_cache)
+            crate::backend::thumbnails::clear_cache();
+            crate::backend::du_cache::clear_all();
+            state.du_sizes.clear();
+            state.preview_cache.clear();
+            let _ = crate::backend::clipboard::clear_undo_stack();
+
+            // 2. Yapılandırma ve önbellek dosyalarını temizle
+            if let Some(cfg_dir) = dirs::config_dir() {
+                let ae_cfg = cfg_dir.join("arch-explorer");
+                let _ = std::fs::remove_dir_all(&ae_cfg);
+                let _ = std::fs::create_dir_all(&ae_cfg);
+            }
+            if let Some(cache_dir) = dirs::cache_dir() {
+                let ae_cache = cache_dir.join("arch-explorer");
+                let _ = std::fs::remove_dir_all(&ae_cache);
+            }
+
+            // 3. Tema ayarlarını varsayılana döndür
+            engine.active = crate::theme::defaults::default_theme();
+            engine.active_id = "default".to_string();
+            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
+            engine.save_active_theme();
+
+            // 4. State ayarlarını varsayılana döndür
+            state.view_mode = crate::state::ViewMode::Grid;
+            state.view_scale = 1.0;
+            state.media_grid_style = crate::state::MediaGridStyle::NemoGrid;
+            state.preview_mode = crate::state::PreviewBehaviorMode::AutoOnSelect;
+            state.always_root = false;
+            state.perf_settings = crate::state::PerfSettings::default();
+            state.list_columns = crate::state::ListViewColumns::default();
+
+            // Sekmeleri ana dizine sıfırla
+            let default_home = dirs::home_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            state.tabs = crate::state::TabState::new(default_home.clone());
+            state.dual_pane = false;
+            state.right_pane = None;
+            state.navigate(default_home);
+
+            state.notify.success("Tüm ayarlar, önbellekler (thumbnails, disk usage) ve oturum başarıyla sıfırlandı!".into());
+        }
+    });
+    ui.label(
+        RichText::new("Tüm önbellekleri, disk kullanım verilerini (du), küçük resimleri, sekmeleri ve özel tema/görünüm ayarlarını fabrika ayarlarına döndürür.")
+            .color(c.text_disabled())
+            .size(t.typography.size_xs)
+            .italics(),
+    );
 }
 
 // ── Keybinds Tab ─────────────────────────────────────────────────────────────
