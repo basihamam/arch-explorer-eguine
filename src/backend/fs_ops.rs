@@ -15,6 +15,8 @@ pub struct FileEntry {
     pub size: u64,
     pub modified: String,
     pub created: String,
+    #[serde(default)]
+    pub accessed: String,
     pub permissions: String,
     pub mime_type: String,
     pub extension: String,
@@ -106,6 +108,10 @@ fn build_entry(path: &Path) -> Option<FileEntry> {
         .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default();
 
+    let accessed = real_meta.accessed().ok()
+        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+
     let extension = path.extension()
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -140,6 +146,7 @@ fn build_entry(path: &Path) -> Option<FileEntry> {
         size: if real_meta.is_dir() { 0 } else { real_meta.len() },
         modified,
         created,
+        accessed,
         permissions: format_permissions(&real_meta),
         mime_type,
         extension,
@@ -177,6 +184,10 @@ fn build_entry_from_direntry(de: &fs::DirEntry) -> Option<FileEntry> {
         .unwrap_or_default();
 
     let created = meta.created().ok()
+        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+
+    let accessed = meta.accessed().ok()
         .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default();
 
@@ -233,6 +244,7 @@ fn build_entry_from_direntry(de: &fs::DirEntry) -> Option<FileEntry> {
         size: if is_dir { 0 } else { meta.len() },
         modified,
         created,
+        accessed,
         permissions: format_permissions(&meta),
         mime_type,
         extension,
@@ -483,6 +495,37 @@ fn sudo_run_elevated_single(cmd: &str, args: &[&str], pw: &str) -> Result<(), St
     }
 }
 
+/// Korumalı/root dosyaları kullanıcının okuyabilmesi ve oynatabilmesi için geçici okuma alanına kopyalar
+pub fn make_file_readable_for_user(file_path: &str, password: Option<&str>) -> Result<String, String> {
+    if std::fs::File::open(file_path).is_ok() {
+        return Ok(file_path.to_string());
+    }
+
+    let pw = password
+        .map(|s| s.to_string())
+        .or_else(get_root_password)
+        .ok_or_else(|| "ROOT_PW_REQUIRED".to_string())?;
+
+    let temp_dir = std::path::PathBuf::from("/tmp/arch-explorer-readable");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut s = DefaultHasher::new();
+    file_path.hash(&mut s);
+    let hash = s.finish();
+
+    let p = std::path::Path::new(file_path);
+    let fname = p.file_name().unwrap_or_default().to_string_lossy();
+    let dst = temp_dir.join(format!("{:x}_{}", hash, fname));
+    let dst_str = dst.to_string_lossy().to_string();
+
+    let cmd_str = format!("cp -f \"{}\" \"{}\" && chmod 666 \"{}\"", file_path, dst_str, dst_str);
+    sudo_run_elevated_single("sh", &["-c", &cmd_str], &pw)?;
+
+    Ok(dst_str)
+}
+
 pub const DIRECTORY_SCAN_PY_SCRIPT: &str = r#"
 import os, json, sys, stat, datetime
 
@@ -502,6 +545,7 @@ try:
                 size = 0 if is_dir else st.st_size
                 mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M')
                 created = datetime.datetime.fromtimestamp(st.st_ctime).strftime('%Y-%m-%d %H:%M')
+                accessed = datetime.datetime.fromtimestamp(st.st_atime).strftime('%Y-%m-%d %H:%M')
                 entries.append({
                     'name': entry.name,
                     'path': entry.path,
@@ -510,6 +554,7 @@ try:
                     'size': size,
                     'modified': mtime,
                     'created': created,
+                    'accessed': accessed,
                     'permissions': stat.filemode(st.st_mode),
                     'mime_type': 'inode/directory' if is_dir else 'application/octet-stream',
                     'extension': os.path.splitext(entry.name)[1].lstrip('.'),

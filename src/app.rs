@@ -58,6 +58,7 @@ pub enum BackendMsg {
     // Root / Polkit / Sudo yetkilendirme
     RootAuthDone { success: bool, message: String, reload: bool },
     RootAuthWrongPassword,
+    FileMadeReadableAndOpen { path: String, readable_path: String },
     // Async dosya önizleme
     PreviewLoaded {
         path: String,
@@ -1069,6 +1070,20 @@ impl ArchExplorer {
                     self.state.pending_root_wrong = true;
                     self.state.root_auth_loading = false;
                 }
+                BackendMsg::FileMadeReadableAndOpen { path, readable_path } => {
+                    let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    let is_video = matches!(ext.as_str(), "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
+                    let is_audio = matches!(ext.as_str(), "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
+                    if is_video || is_audio {
+                        self.state.selection.select_only(path.clone());
+                        if self.state.panels.active != crate::state::ActivePanel::Preview {
+                            self.state.panels.open_preview();
+                        }
+                        self.state.media_player.play(readable_path, is_video);
+                    } else {
+                        std::process::Command::new("xdg-open").arg(&readable_path).spawn().ok();
+                    }
+                }
                 BackendMsg::PreviewLoaded { path, result } => {
                     if self.state.preview_loading.as_deref() == Some(&path) {
                         self.state.preview_loading = None;
@@ -1352,6 +1367,20 @@ impl ArchExplorer {
             BackendMsg::RootAuthWrongPassword => {
                 sw.state.pending_root_wrong = true;
                 sw.state.root_auth_loading = false;
+            }
+            BackendMsg::FileMadeReadableAndOpen { path, readable_path } => {
+                let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                let is_video = matches!(ext.as_str(), "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
+                let is_audio = matches!(ext.as_str(), "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
+                if is_video || is_audio {
+                    sw.state.selection.select_only(path.clone());
+                    if sw.state.panels.active != crate::state::ActivePanel::Preview {
+                        sw.state.panels.open_preview();
+                    }
+                    sw.state.media_player.play(readable_path, is_video);
+                } else {
+                    std::process::Command::new("xdg-open").arg(&readable_path).spawn().ok();
+                }
             }
             BackendMsg::PreviewLoaded { path, result } => {
                 if sw.state.preview_loading.as_deref() == Some(&path) {
@@ -2842,6 +2871,7 @@ impl ArchExplorer {
                         size: 0,
                         modified: String::new(),
                         created: String::new(),
+                        accessed: String::new(),
                         permissions: String::new(),
                         mime_type: String::new(),
                         extension: ext,
@@ -3531,6 +3561,36 @@ fn render_root_auth_dialog(
                             return;
                         }
                     }
+                } else if let Some(target_file) = atype.strip_prefix("file_open:") {
+                    match crate::backend::fs_ops::make_file_readable_for_user(target_file, Some(&pw_clone)) {
+                        Ok(dst_str) => {
+                            if remember {
+                                crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                            }
+                            tx_clone.send(BackendMsg::FileMadeReadableAndOpen {
+                                path: target_file.to_string(),
+                                readable_path: dst_str,
+                            }).ok();
+                            tx_clone.send(BackendMsg::RootAuthDone {
+                                success: true,
+                                message: "Dosya erişimi sağlandı".to_string(),
+                                reload: false,
+                            }).ok();
+                            return;
+                        }
+                        Err(err) if err == "WRONG_PASSWORD" => {
+                            tx_clone.send(BackendMsg::RootAuthWrongPassword).ok();
+                            return;
+                        }
+                        Err(e) => {
+                            tx_clone.send(BackendMsg::RootAuthDone {
+                                success: false,
+                                message: format!("Dosya açılamadı: {}", e),
+                                reload: false,
+                            }).ok();
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -3865,6 +3925,7 @@ fn render_item_visual_badge(
         size: 0,
         modified: String::new(),
         created: String::new(),
+        accessed: String::new(),
         permissions: String::new(),
         mime_type: String::new(),
         extension: ext,

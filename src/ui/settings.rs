@@ -112,7 +112,9 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 // ── Tab content ───────────────────────────────────────────
                 egui::ScrollArea::vertical()
                     .max_height(ph - 130.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_width(pw - sp.xl * 2.0);
                         egui::Frame {
                             inner_margin: Margin::symmetric(sp.xl, sp.sm),
                             fill: Color32::TRANSPARENT,
@@ -548,8 +550,9 @@ fn tab_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Them
     cols_changed |= ui.checkbox(&mut state.list_columns.show_type, RichText::new("Dosya Türü (Type)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
     cols_changed |= ui.checkbox(&mut state.list_columns.show_size, RichText::new("Boyut (Size)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
     cols_changed |= ui.checkbox(&mut state.list_columns.show_perm, RichText::new("İzinler (Permissions)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.list_columns.show_created, RichText::new("Oluşturulma Tarihi (Created)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.list_columns.show_accessed, RichText::new("Son Erişim Tarihi (Accessed)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
     cols_changed |= ui.checkbox(&mut state.list_columns.show_modified, RichText::new("Değiştirilme Tarihi (Modified)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
-    cols_changed |= ui.checkbox(&mut state.list_columns.show_accessed, RichText::new("Erişim / Oluşturulma (Accessed / Created)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
 
     if cols_changed {
         state.save_list_columns();
@@ -744,7 +747,7 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 state.refresh();
             }
         } else {
-            if ui.add(egui::Button::new(RichText::new("🔑 Root Ol (Bu Oturum İçin)").size(t.typography.size_sm).strong())
+            if ui.add(egui::Button::new(RichText::new("🔑 Root Ol (Bu Oturum İçin)").color(Color32::WHITE).size(t.typography.size_sm).strong())
                 .fill(c.accent())
                 .stroke(Stroke::NONE)
                 .rounding(Rounding::same(t.shape.radius_sm))).clicked() {

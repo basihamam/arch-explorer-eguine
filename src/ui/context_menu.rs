@@ -509,21 +509,21 @@ pub fn render(
                 }
             };
 
-            let sub_w = 210.0_f32;
+            let sub_w = 230.0_f32;
             let sub_x = if x + menu_w + sub_w + 8.0 > screen.right() {
                 (x - sub_w - 4.0).max(8.0)
             } else {
                 x + menu_w + 4.0
             };
-            let sub_item_h = t.context_menu.item_height;
+            let sub_item_h = (t.context_menu.item_height + 4.0).max(28.0);
             let sub_count  = 1 + default_app.is_some() as usize + recommended.len();
-            let sub_h = sub_item_h * sub_count as f32 + sp.sm * 2.0;
-            let sub_y = y.min(screen.bottom() - sub_h - 8.0);
+            let sub_h = sub_item_h * sub_count as f32 + sp.xs * 2.0 + 20.0;
+            let sub_y = y.min((screen.bottom() - sub_h - 8.0).max(8.0));
             let sub_rect = Rect::from_min_size(
                 Pos2::new(sub_x, sub_y), Vec2::new(sub_w, sub_h)
             );
 
-            let _sub_resp = egui::Area::new(Id::new("ctx_ow_submenu"))
+            let sub_resp = egui::Area::new(Id::new("ctx_ow_submenu"))
                 .fixed_pos(Pos2::new(sub_x, sub_y))
                 .order(Order::Tooltip)
                 .show(ctx, |ui| {
@@ -570,7 +570,8 @@ pub fn render(
                         ctx_sep(ui, t);
 
                         // More…
-                        if ctx_item(ui, t, icon(t, "open_with"), "More Applications…", None).clicked() {
+                        let more_resp = ctx_item(ui, t, icon(t, "open_with"), "More Applications…", None);
+                        if more_resp.clicked() {
                             state.panels.open_open_with(path.clone());
                             state.panels.close_context_menu();
                             ow_hovered = false;
@@ -578,10 +579,13 @@ pub fn render(
                     });
                 });
 
+            let actual_sub_rect = sub_resp.response.rect.union(sub_rect);
+            ctx.data_mut(|d| d.insert_temp(Id::new("ctx_ow_sub_rect"), actual_sub_rect));
+
             // Submenu veya ana menü dışına çıkınca kapat
             let sub_hovered = ctx.input(|i| {
                 i.pointer.hover_pos()
-                    .map(|p| sub_rect.expand(6.0).contains(p) || menu_rect.expand(4.0).contains(p))
+                    .map(|p| actual_sub_rect.expand(16.0).contains(p) || menu_rect.expand(8.0).contains(p))
                     .unwrap_or(false)
             });
             if !sub_hovered { ow_hovered = false; }
@@ -594,6 +598,13 @@ pub fn render(
             let is_other_open: bool = ctx.data_mut(|d| d.get_temp(egui::Id::new("ctx_other_open")).unwrap_or(false));
             let menu_rect_actual = area_resp.response.rect.union(menu_rect);
             let mut in_any_menu = menu_rect_actual.contains(pos);
+            if ow_hovered {
+                if let Some(ow_box) = ctx.data_mut(|d| d.get_temp::<Rect>(Id::new("ctx_ow_sub_rect"))) {
+                    if ow_box.expand(4.0).contains(pos) {
+                        in_any_menu = true;
+                    }
+                }
+            }
             if is_other_open {
                 let is_other_left = menu_rect_actual.min.x >= 228.0;
                 let other_sub_rect = if is_other_left {

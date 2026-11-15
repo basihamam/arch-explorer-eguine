@@ -272,6 +272,7 @@ pub fn list_adb_directory(serial: &str, device_path: &str, show_hidden: bool) ->
             size: if is_dir { 0 } else { size },
             modified,
             created: String::new(),
+            accessed: String::new(),
             permissions: perms.to_string(),
             mime_type,
             extension,

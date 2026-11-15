@@ -812,6 +812,7 @@ mod tests {
             size: 1024,
             modified: "2026-11-13 18:00".into(),
             created: "2026-11-13 18:00".into(),
+            accessed: "2026-11-13 18:00".into(),
             permissions: "rw-r--r--".into(),
             mime_type: "text/plain".into(),
             extension: "txt".into(),
@@ -1039,5 +1040,99 @@ mod tests {
                 assert!(cikti.is_symlink, "cikti klasörü sembolik bağ (symlink) olarak tanınmalıdır");
             }
         }
+    }
+
+    #[test]
+    fn test_26_list_columns_folder_sort_root_access_and_open_with_recommendations() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, DirectoryState, SortBy, ListViewColumns};
+
+        // 1. FileEntry created & accessed alanları ve SortBy testleri
+        let make_file = |name: &str, created: &str, accessed: &str| FileEntry {
+            name: name.to_string(),
+            path: format!("/tmp/{}", name),
+            is_dir: false,
+            is_symlink: false,
+            size: 500,
+            modified: "2026-11-14 12:00".to_string(),
+            created: created.to_string(),
+            accessed: accessed.to_string(),
+            permissions: "644".to_string(),
+            mime_type: "text/plain".to_string(),
+            extension: "txt".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+
+        let mut files = vec![
+            make_file("f1.txt", "2026-11-10 10:00", "2026-11-15 08:00"),
+            make_file("f2.txt", "2026-11-05 09:00", "2026-11-15 11:00"),
+            make_file("f3.txt", "2026-11-12 14:00", "2026-11-15 09:00"),
+        ];
+
+        // Sort by Created Ascending
+        DirectoryState::sort_slice(&mut files, SortBy::Created, true);
+        assert_eq!(files[0].name, "f2.txt");
+        assert_eq!(files[1].name, "f1.txt");
+        assert_eq!(files[2].name, "f3.txt");
+
+        // Sort by Accessed Descending
+        DirectoryState::sort_slice(&mut files, SortBy::Accessed, false);
+        assert_eq!(files[0].name, "f2.txt"); // 11:00
+        assert_eq!(files[1].name, "f3.txt"); // 09:00
+        assert_eq!(files[2].name, "f1.txt"); // 08:00
+
+        // 2. ListViewColumns defaults ve ensure_all_columns
+        let mut cols = ListViewColumns::default();
+        assert!(cols.order.contains(&"created".to_string()));
+        assert!(cols.order.contains(&"accessed".to_string()));
+        assert_eq!(cols.created_w, 140.0);
+        assert_eq!(cols.accessed_w, 140.0);
+
+        // Eski veya eksik liste sütun sıralamasının otomatik tamamlanması
+        cols.order = vec!["name".into(), "size".into()];
+        cols.ensure_all_columns();
+        assert!(cols.order.contains(&"created".to_string()));
+        assert!(cols.order.contains(&"accessed".to_string()));
+
+        // 3. Klasöre özel sıralama kalıcılığı (Per-directory sorting)
+        let mut app_state = AppState::new();
+        app_state.navigate("/tmp/custom_sort_dir_a".into());
+        app_state.set_sort_for_current_dir(SortBy::Created, false);
+        assert_eq!(app_state.dir.sort_by, SortBy::Created);
+        assert!(!app_state.dir.sort_asc);
+
+        // Başka bir klasöre geçiş ve ona özel sıralama atama
+        app_state.navigate("/tmp/custom_sort_dir_b".into());
+        app_state.set_sort_for_current_dir(SortBy::Size, true);
+        assert_eq!(app_state.dir.sort_by, SortBy::Size);
+        assert!(app_state.dir.sort_asc);
+
+        // Yeniden ilk klasöre dönüş - Klasör A'nın ayarı otomatik geri yüklenmeli!
+        app_state.navigate("/tmp/custom_sort_dir_a".into());
+        assert_eq!(app_state.dir.sort_by, SortBy::Created);
+        assert!(!app_state.dir.sort_asc);
+
+        // Yeniden ikinci klasöre dönüş - Klasör B'nin ayarı otomatik geri yüklenmeli!
+        app_state.navigate("/tmp/custom_sort_dir_b".into());
+        assert_eq!(app_state.dir.sort_by, SortBy::Size);
+        assert!(app_state.dir.sort_asc);
+
+        // 4. Akıllı Open With Önerileri (Smart curated recommendations)
+        let blend_recs = crate::backend::open_with::get_curated_recommendations("blend");
+        assert!(blend_recs.contains(&"blender.desktop") || blend_recs.contains(&"org.blender.Blender.desktop"));
+
+        let psd_recs = crate::backend::open_with::get_curated_recommendations("psd");
+        assert!(psd_recs.contains(&"gimp.desktop") || psd_recs.contains(&"krita.desktop"));
+
+        let stl_recs = crate::backend::open_with::get_curated_recommendations("stl");
+        assert!(stl_recs.contains(&"blender.desktop") || stl_recs.contains(&"prusa-slicer.desktop"));
+
+        let code_recs = crate::backend::open_with::get_curated_recommendations("rs");
+        assert!(code_recs.contains(&"code.desktop") || code_recs.contains(&"kate.desktop"));
+
+        // 5. Normal okunabilir dosyalar için make_file_readable_for_user doğrudan yolu döner
+        let readable_res = crate::backend::fs_ops::make_file_readable_for_user("/etc/hosts", None);
+        assert_eq!(readable_res.unwrap(), "/etc/hosts");
     }
 }

@@ -412,6 +412,52 @@ pub fn save_dir_view_scale(dir_path: &str, scale: f32) {
     }
 }
 
+pub fn load_dir_sorts() -> std::collections::HashMap<String, (String, bool)> {
+    let content = fs::read_to_string(settings_path()).ok().unwrap_or_default();
+    let table: toml::Table = toml::from_str(&content).ok().unwrap_or_default();
+    let mut map = std::collections::HashMap::new();
+    if let Some(tbl) = table.get("dir_sorts").and_then(|v| v.as_table()) {
+        for (k, v) in tbl {
+            if let Some(arr) = v.as_array() {
+                if arr.len() >= 2 {
+                    let sb = arr[0].as_str().unwrap_or("name").to_string();
+                    let sa = arr[1].as_bool().unwrap_or(true);
+                    map.insert(k.clone(), (sb, sa));
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn save_dir_sort(dir_path: &str, sort_by: &str, sort_asc: bool) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+
+    let mut table: toml::Table = fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| toml::from_str(&c).ok())
+        .unwrap_or_default();
+
+    let clean = dir_path.trim_end_matches('/');
+    let key = if clean.is_empty() { "/" } else { clean };
+
+    let mut sorts_table = table.get("dir_sorts")
+        .and_then(|v| v.as_table())
+        .cloned()
+        .unwrap_or_default();
+
+    let arr = vec![toml::Value::String(sort_by.to_string()), toml::Value::Boolean(sort_asc)];
+    sorts_table.insert(key.to_string(), toml::Value::Array(arr));
+    table.insert("dir_sorts".to_string(), toml::Value::Table(sorts_table));
+
+    if let Ok(serialized) = toml::to_string_pretty(&table) {
+        fs::write(&path, serialized).ok();
+    }
+}
+
 pub fn load_saved_media_grid_style() -> Option<crate::state::MediaGridStyle> {
     let content = fs::read_to_string(settings_path()).ok()?;
     let table: toml::Table = toml::from_str(&content).ok()?;

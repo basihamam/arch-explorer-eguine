@@ -42,6 +42,20 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 state.refresh();
             }
 
+            // ── Sol Üst Hızlı Klasör Ayarları Butonu ─────────────────────
+            let view_opts_id = Id::new("toolbar_view_options_popup_open");
+            let mut popup_open: bool = ui.ctx().data_mut(|d| d.get_temp(view_opts_id).unwrap_or(false));
+            let left_opts_color = if popup_open { c.accent() } else { c.text_hint() };
+            let left_opts_btn = icon_btn(ui, t, "\u{f013}", left_opts_color)
+                .on_hover_text("Folder Options & View Settings (Klasör Ayarları)");
+            if left_opts_btn.clicked() {
+                popup_open = !popup_open;
+                ui.ctx().data_mut(|d| d.insert_temp(view_opts_id, popup_open));
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_anchor_left"), true));
+            }
+            let left_opts_rect = left_opts_btn.rect;
+            ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_left_opts_rect"), left_opts_rect));
+
             ui.add_space(sp.sm);
 
             // ── Separator ─────────────────────────────────────────────────
@@ -227,17 +241,25 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 let mut popup_open: bool = ui.ctx().data_mut(|d| d.get_temp(view_opts_id).unwrap_or(false));
                 let opts_color = if popup_open { c.accent() } else { c.text_hint() };
                 let opts_btn = icon_btn(ui, t, icon(t, "settings"), opts_color)
-                    .on_hover_text("Folder Options & View Settings");
+                    .on_hover_text("Folder Options & View Settings (Klasör Ayarları)");
                 if opts_btn.clicked() {
                     popup_open = !popup_open;
                     ui.ctx().data_mut(|d| d.insert_temp(view_opts_id, popup_open));
+                    ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_anchor_left"), false));
                 }
 
                 if popup_open {
-                    let popup_w = 230.0;
+                    let is_anchor_left: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("toolbar_popup_anchor_left")).unwrap_or(false));
+                    let left_opts_rect: Rect = ui.ctx().data_mut(|d| d.get_temp(Id::new("toolbar_left_opts_rect")).unwrap_or_else(|| opts_btn.rect));
+                    let popup_w = 260.0;
                     let screen_r = ui.ctx().screen_rect().right();
-                    let popup_x = opts_btn.rect.left().clamp(4.0, (screen_r - popup_w - 4.0).max(4.0));
-                    let popup_pos = Pos2::new(popup_x, opts_btn.rect.bottom() + 4.0);
+                    let popup_x = if is_anchor_left {
+                        left_opts_rect.left().clamp(4.0, (screen_r - popup_w - 4.0).max(4.0))
+                    } else {
+                        opts_btn.rect.left().clamp(4.0, (screen_r - popup_w - 4.0).max(4.0))
+                    };
+                    let popup_y = if is_anchor_left { left_opts_rect.bottom() + 4.0 } else { opts_btn.rect.bottom() + 4.0 };
+                    let popup_pos = Pos2::new(popup_x, popup_y);
 
                     let menu_fill = if t.effects.glass_panels {
                         Color32::from_rgba_unmultiplied(
@@ -273,120 +295,132 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                             .show(ui, |ui| {
                                 ui.set_width(popup_w - (sp.xs + 3.0) * 2.0);
 
-                                let has_hidden = !show_view_modes
-                                    || !show_hidden_toggle
-                                    || !show_dual_pane
-                                    || !show_preview
-                                    || (!show_search_btn && !state.search.active);
-
-                                if has_hidden {
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new("GÖRÜNÜM & ARAÇLAR / TOOLBAR")
-                                            .size(9.0)
-                                            .color(c.text_hint())
-                                            .strong(),
-                                    );
-                                    ui.add_space(3.0);
-
-                                    // Hidden Search
-                                    if !show_search_btn && !state.search.active {
-                                        if menu_action_item(ui, t, icon(t, "search"), "Search (Ctrl+F)", false, false).clicked() {
-                                            state.search.active = true;
-                                            state.search.request_focus = true;
-                                            close_popup = true;
-                                        }
-                                    }
-
-                                    // Hidden View Modes
-                                    if !show_view_modes {
-                                        if menu_action_item(ui, t, icon(t, "grid"), "Grid View (Ctrl+1)", state.view_mode == ViewMode::Grid, true).clicked() {
-                                            state.set_view_mode_for_current_dir(ViewMode::Grid);
-                                            close_popup = true;
-                                        }
-                                        if menu_action_item(ui, t, icon(t, "list"), "List View (Ctrl+2)", state.view_mode == ViewMode::List, true).clicked() {
-                                            state.set_view_mode_for_current_dir(ViewMode::List);
-                                            close_popup = true;
-                                        }
-                                        if menu_action_item(ui, t, icon(t, "compact"), "Compact View (Ctrl+3)", state.view_mode == ViewMode::Compact, true).clicked() {
-                                            state.set_view_mode_for_current_dir(ViewMode::Compact);
-                                            close_popup = true;
-                                        }
-                                    }
-
-                                    // Hidden toggle
-                                    if !show_hidden_toggle {
-                                        let is_hid = state.dir.show_hidden;
-                                        let hid_lbl = if is_hid { "Hide Hidden Files (Ctrl+H)" } else { "Show Hidden Files (Ctrl+H)" };
-                                        let hid_ico = icon(t, if is_hid { "visible" } else { "hidden" });
-                                        if menu_action_item(ui, t, hid_ico, hid_lbl, is_hid, true).clicked() {
-                                            state.dir.show_hidden = !state.dir.show_hidden;
-                                            state.refresh();
-                                            close_popup = true;
-                                        }
-                                    }
-
-                                    // Dual Pane
-                                    if !show_dual_pane {
-                                        if menu_action_item(ui, t, "\u{f0db}", "Dual Pane (Ctrl+P)", state.dual_pane, true).clicked() {
-                                            if state.dual_pane { state.close_dual_pane(); }
-                                            else               { state.open_dual_pane(); }
-                                            close_popup = true;
-                                        }
-                                    }
-
-                                    // Preview Panel
-                                    if !show_preview {
-                                        let is_prev = state.panels.active == crate::state::ActivePanel::Preview;
-                                        if menu_action_item(ui, t, icon(t, "preview"), "Preview Panel (F3)", is_prev, true).clicked() {
-                                            if is_prev {
-                                                state.media_player.stop();
-                                                state.panels.close();
-                                            } else {
-                                                state.panels.open_preview();
-                                            }
-                                            close_popup = true;
-                                        }
-                                    }
-
-                                    ui.add_space(4.0);
-                                    ui.painter().hline(
-                                        ui.cursor().left()..=ui.cursor().right(),
-                                        ui.cursor().top(),
-                                        Stroke::new(1.0_f32, c.border()),
-                                    );
-                                    ui.add_space(4.0);
-                                }
-
-                                // ── Daha Fazla / More Options ────────────────
+                                // ── Klasör Görünüm Modu & Ölçek ─────────────
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new("DAHA FAZLA / MORE OPTIONS")
+                                    RichText::new("KLASÖRE ÖZEL GÖRÜNÜM & ÖLÇEK")
                                         .size(9.0)
                                         .color(c.text_hint())
                                         .strong(),
                                 );
                                 ui.add_space(3.0);
 
-                                // Option 1: Nemo Uniform Grid
+                                ui.horizontal(|ui| {
+                                    if menu_action_item(ui, t, icon(t, "grid"), "Grid", state.view_mode == ViewMode::Grid, true).clicked() {
+                                        state.set_view_mode_for_current_dir(ViewMode::Grid);
+                                    }
+                                    if menu_action_item(ui, t, icon(t, "list"), "List", state.view_mode == ViewMode::List, true).clicked() {
+                                        state.set_view_mode_for_current_dir(ViewMode::List);
+                                    }
+                                    if menu_action_item(ui, t, icon(t, "compact"), "Compact", state.view_mode == ViewMode::Compact, true).clicked() {
+                                        state.set_view_mode_for_current_dir(ViewMode::Compact);
+                                    }
+                                });
+                                ui.add_space(3.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Boyut:").size(10.0).color(c.text_secondary()));
+                                    let mut scale_val = state.view_scale;
+                                    if ui.add(egui::Slider::new(&mut scale_val, 0.5..=2.5)
+                                        .show_value(true)
+                                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
+                                        state.set_view_scale_for_current_dir(scale_val);
+                                    }
+                                });
+                                ui.add_space(3.0);
+
                                 let is_nemo = state.media_grid_style == MediaGridStyle::NemoGrid;
                                 if menu_action_item(ui, t, icon(t, "grid"), "Nemo Uniform Grid", is_nemo, true).clicked() {
                                     new_style = Some(MediaGridStyle::NemoGrid);
-                                    close_popup = true;
                                 }
-
-                                // Option 2: Masonry (Mansion) Flow
                                 let is_masonry = state.media_grid_style == MediaGridStyle::Masonry;
                                 if menu_action_item(ui, t, "\u{f009}", "Masonry (Mansion) Flow", is_masonry, true).clicked() {
                                     new_style = Some(MediaGridStyle::Masonry);
-                                    close_popup = true;
+                                }
+
+                                ui.add_space(4.0);
+                                ui.painter().hline(
+                                    ui.cursor().left()..=ui.cursor().right(),
+                                    ui.cursor().top(),
+                                    Stroke::new(1.0_f32, c.border()),
+                                );
+                                ui.add_space(4.0);
+
+                                // ── Klasör Sıralaması ───────────────────────
+                                ui.label(
+                                    RichText::new("KLASÖRE ÖZEL SIRALAMA")
+                                        .size(9.0)
+                                        .color(c.text_hint())
+                                        .strong(),
+                                );
+                                ui.add_space(3.0);
+
+                                let mut cur_sb = state.dir.sort_by;
+                                let mut cur_sa = state.dir.sort_asc;
+                                let mut sort_changed = false;
+
+                                ui.horizontal(|ui| {
+                                    let asc_text = if cur_sa { "↑ Artan" } else { "↓ Azalan" };
+                                    if ui.button(RichText::new(asc_text).size(10.0).color(c.accent())).clicked() {
+                                        cur_sa = !cur_sa;
+                                        sort_changed = true;
+                                    }
+                                });
+                                ui.add_space(2.0);
+
+                                for &(sb_target, label) in &[
+                                    (crate::state::SortBy::Name, "İsim (Name)"),
+                                    (crate::state::SortBy::Size, "Boyut (Size)"),
+                                    (crate::state::SortBy::Modified, "Değiştirilme (Modified)"),
+                                    (crate::state::SortBy::Created, "Oluşturulma (Created)"),
+                                    (crate::state::SortBy::Accessed, "Son Erişim (Accessed)"),
+                                    (crate::state::SortBy::Type, "Tür (Type)"),
+                                ] {
+                                    let active = cur_sb == sb_target;
+                                    if menu_action_item(ui, t, if active { "●" } else { "○" }, label, active, false).clicked() {
+                                        cur_sb = sb_target;
+                                        sort_changed = true;
+                                    }
+                                }
+
+                                if sort_changed {
+                                    state.set_sort_for_current_dir(cur_sb, cur_sa);
+                                }
+
+                                ui.add_space(4.0);
+                                ui.painter().hline(
+                                    ui.cursor().left()..=ui.cursor().right(),
+                                    ui.cursor().top(),
+                                    Stroke::new(1.0_f32, c.border()),
+                                );
+                                ui.add_space(4.0);
+
+                                // ── Liste Görünümü Sütunları ───────────────
+                                ui.label(
+                                    RichText::new("LİSTE GÖRÜNÜMÜ SÜTUNLARI")
+                                        .size(9.0)
+                                        .color(c.text_hint())
+                                        .strong(),
+                                );
+                                ui.add_space(3.0);
+
+                                let mut cols_changed = false;
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_created, RichText::new("Oluşturulma (Created)").size(10.0).color(c.text_secondary())).changed();
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_accessed, RichText::new("Son Erişim (Accessed)").size(10.0).color(c.text_secondary())).changed();
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_modified, RichText::new("Değiştirilme (Modified)").size(10.0).color(c.text_secondary())).changed();
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_size, RichText::new("Boyut (Size)").size(10.0).color(c.text_secondary())).changed();
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_type, RichText::new("Tür (Type)").size(10.0).color(c.text_secondary())).changed();
+                                cols_changed |= ui.checkbox(&mut state.list_columns.show_perm, RichText::new("İzinler (Perm)").size(10.0).color(c.text_secondary())).changed();
+
+                                if cols_changed {
+                                    state.save_list_columns();
                                 }
 
                                 // Check click outside or Escape
                                 let popup_rect = ui.min_rect();
                                 if ui.input(|i| i.pointer.any_pressed()) {
                                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                        if !popup_rect.contains(pos) && !opts_btn.rect.contains(pos) {
+                                        if !popup_rect.contains(pos) && !opts_btn.rect.contains(pos) && !left_opts_rect.contains(pos) {
                                             close_popup = true;
                                         }
                                     }

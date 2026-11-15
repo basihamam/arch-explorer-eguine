@@ -1339,9 +1339,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
         let perm_w = if state.list_columns.show_perm { state.list_columns.perm_w.clamp(60.0, 300.0) + 16.0 } else { 0.0 };
         let mod_w = if state.list_columns.show_modified { state.list_columns.modified_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
         let type_w = if state.list_columns.show_type { state.list_columns.type_w.clamp(50.0, 250.0) + 16.0 } else { 0.0 };
+        let cr_w = if state.list_columns.show_created { state.list_columns.created_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
         let acc_w = if state.list_columns.show_accessed { state.list_columns.accessed_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
         let prefix_w = sp.md + 26.0;
-        let fixed_right = size_w + perm_w + mod_w + type_w + acc_w + 32.0; // modified'ı sola çekecek rahat pay
+        let fixed_right = size_w + perm_w + mod_w + type_w + cr_w + acc_w + 32.0; // Sola çekecek rahat pay
         prefix_w + 140.0 + fixed_right // En az 140px isim alanı garanti
     };
 
@@ -1495,7 +1496,20 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let size_w = state.list_columns.size_w.clamp(60.0, 300.0);
                 let perm_w = state.list_columns.perm_w.clamp(60.0, 300.0);
                 let mod_w = state.list_columns.modified_w.clamp(80.0, 400.0);
-                let right_space = size_w + perm_w + mod_w + 24.0;
+                let type_w = state.list_columns.type_w.clamp(50.0, 250.0);
+                let cr_w = state.list_columns.created_w.clamp(80.0, 400.0);
+                let acc_w = state.list_columns.accessed_w.clamp(80.0, 400.0);
+
+                let right_space = {
+                    let mut s = 24.0;
+                    if state.list_columns.show_type { s += type_w + 12.0; }
+                    if state.list_columns.show_size { s += size_w + 12.0; }
+                    if state.list_columns.show_perm { s += perm_w + 12.0; }
+                    if state.list_columns.show_created { s += cr_w + 12.0; }
+                    if state.list_columns.show_accessed { s += acc_w + 12.0; }
+                    if state.list_columns.show_modified { s += mod_w + 12.0; }
+                    s
+                };
 
                 // Dinamik boyutlandırma: Row yüksekliğine göre ikon/thumbnail boyutu ve yazı başlangıç konumu
                 let th_sz = (row_h - 4.0).clamp(16.0, 72.0);
@@ -1760,15 +1774,24 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                 cur_right -= mod_w + 12.0;
                             }
                             "accessed" if state.list_columns.show_accessed => {
-                                let acc_str = if !entry.created.is_empty() { &entry.created } else { &entry.modified };
                                 ui.painter().text(
                                     Pos2::new(cur_right, rect.min.y + row_h / 2.0),
                                     Align2::RIGHT_CENTER,
-                                    acc_str,
+                                    &entry.accessed,
                                     FontId::new(t.typography.size_sm, FontFamily::Monospace),
                                     c.text_hint(),
                                 );
-                                cur_right -= state.list_columns.accessed_w.clamp(80.0, 400.0) + 12.0;
+                                cur_right -= acc_w + 12.0;
+                            }
+                            "created" if state.list_columns.show_created => {
+                                ui.painter().text(
+                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
+                                    Align2::RIGHT_CENTER,
+                                    &entry.created,
+                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
+                                    c.text_hint(),
+                                );
+                                cur_right -= cr_w + 12.0;
                             }
                             "perm" if state.list_columns.show_perm => {
                                 ui.painter().text(
@@ -1994,11 +2017,12 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
     let prefix_w = t.spacing.md + 26.0;
     let size_w = if state.list_columns.show_size { state.list_columns.size_w.clamp(60.0, 300.0) } else { 0.0 };
     let perm_w = if state.list_columns.show_perm { state.list_columns.perm_w.clamp(60.0, 300.0) } else { 0.0 };
+    let cr_w = if state.list_columns.show_created { state.list_columns.created_w.clamp(80.0, 400.0) } else { 0.0 };
+    let acc_w = if state.list_columns.show_accessed { state.list_columns.accessed_w.clamp(80.0, 400.0) } else { 0.0 };
     let mod_w = if state.list_columns.show_modified { state.list_columns.modified_w.clamp(80.0, 400.0) } else { 0.0 };
     let type_w = if state.list_columns.show_type { state.list_columns.type_w.clamp(50.0, 250.0) } else { 0.0 };
-    let acc_w = if state.list_columns.show_accessed { state.list_columns.accessed_w.clamp(80.0, 400.0) } else { 0.0 };
 
-    let fixed_right = size_w + perm_w + mod_w + type_w + acc_w + 32.0;
+    let fixed_right = size_w + perm_w + cr_w + acc_w + mod_w + type_w + 32.0;
     let name_w = (w - prefix_w - fixed_right).max(100.0);
 
     let mut changed = false;
@@ -2025,7 +2049,7 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                         state.list_columns.type_w = (state.list_columns.type_w - delta).clamp(50.0, 250.0);
                         changed = true;
                     }
-                    if sort_header(ui, t, state, "Type", crate::state::SortBy::Name, type_w, Align2::RIGHT_CENTER, Some("type")) {
+                    if sort_header(ui, t, state, "Type", crate::state::SortBy::Type, type_w, Align2::RIGHT_CENTER, Some("type")) {
                         changed = true;
                     }
                 }
@@ -2049,13 +2073,23 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
                         changed = true;
                     }
                 }
+                "created" if state.list_columns.show_created => {
+                    let sep = column_resizer(ui, t, "resizer_cr", pane_tag);
+                    if let Some(delta) = sep {
+                        state.list_columns.created_w = (state.list_columns.created_w - delta).clamp(80.0, 400.0);
+                        changed = true;
+                    }
+                    if sort_header(ui, t, state, "Created", crate::state::SortBy::Created, cr_w, Align2::RIGHT_CENTER, Some("created")) {
+                        changed = true;
+                    }
+                }
                 "accessed" if state.list_columns.show_accessed => {
                     let sep = column_resizer(ui, t, "resizer_acc", pane_tag);
                     if let Some(delta) = sep {
                         state.list_columns.accessed_w = (state.list_columns.accessed_w - delta).clamp(80.0, 400.0);
                         changed = true;
                     }
-                    if sort_header(ui, t, state, "Accessed", crate::state::SortBy::Modified, acc_w, Align2::RIGHT_CENTER, Some("accessed")) {
+                    if sort_header(ui, t, state, "Accessed", crate::state::SortBy::Accessed, acc_w, Align2::RIGHT_CENTER, Some("accessed")) {
                         changed = true;
                     }
                 }
@@ -2079,10 +2113,11 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
             if let Some(last_col) = order.last() {
                 match last_col.as_str() {
                     "modified" => state.list_columns.modified_w = (state.list_columns.modified_w + delta).clamp(80.0, 400.0),
+                    "created" => state.list_columns.created_w = (state.list_columns.created_w + delta).clamp(80.0, 400.0),
+                    "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
                     "size" => state.list_columns.size_w = (state.list_columns.size_w + delta).clamp(60.0, 300.0),
                     "perm" => state.list_columns.perm_w = (state.list_columns.perm_w + delta).clamp(60.0, 300.0),
                     "type" => state.list_columns.type_w = (state.list_columns.type_w + delta).clamp(50.0, 250.0),
-                    "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
                     _ => {}
                 }
                 changed = true;
@@ -2838,6 +2873,38 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
         let is_audio = matches!(ext.as_str(), "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
         let is_windows = matches!(ext.as_str(), "exe" | "msi" | "bat");
         let is_script = !is_windows && matches!(ext.as_str(), "sh"|"bash"|"zsh");
+
+        if !entry.path.starts_with("adb://") && std::fs::File::open(&entry.path).is_err() {
+            // Root korumalı veya erişim engelli dosya
+            if crate::backend::fs_ops::get_root_password().is_some() {
+                if let Ok(readable_path) = crate::backend::fs_ops::make_file_readable_for_user(&entry.path, None) {
+                    if is_video || is_audio {
+                        state.selection.select_only(entry.path.clone());
+                        if state.panels.active != crate::state::ActivePanel::Preview {
+                            state.panels.open_preview();
+                        }
+                        state.media_player.play(readable_path, is_video);
+                    } else {
+                        std::process::Command::new("xdg-open")
+                            .arg(&readable_path)
+                            .spawn()
+                            .ok();
+                    }
+                    return;
+                }
+            }
+            // Oturum boyunca root yetkisi verilmediyse kullanıcıdan sudo şifresi iste
+            state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                title: format!("Dosyayı Aç: {}", entry.name),
+                cmd: "sh".to_string(),
+                args: vec![],
+                reload: false,
+                auth_type: Some(format!("file_open:{}", entry.path)),
+                step: 1,
+            });
+            state.pending_root_wrong = false;
+            return;
+        }
 
         if entry.path.starts_with("adb://") {
             // ADB üzerindeki dosyayı /tmp altına geçici çekip aç
@@ -3883,6 +3950,7 @@ mod tests {
             size: 1024,
             modified: "".to_string(),
             created: "".to_string(),
+            accessed: "".to_string(),
             permissions: "rwxr-xr-x".to_string(),
             mime_type: "application/octet-stream".to_string(),
             extension: ext.to_string(),
@@ -3939,6 +4007,7 @@ mod tests {
             size: 100,
             modified: "".to_string(),
             created: "".to_string(),
+            accessed: "".to_string(),
             permissions: "rwxr-xr-x".to_string(),
             mime_type: "".to_string(),
             extension: ext.to_string(),
@@ -4072,6 +4141,7 @@ mod tests {
             size: 1024,
             modified: "".to_string(),
             created: "".to_string(),
+            accessed: "".to_string(),
             permissions: "rwxr-xr-x".to_string(),
             mime_type: "".to_string(),
             extension: ext.to_string(),

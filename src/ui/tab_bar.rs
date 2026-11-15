@@ -688,6 +688,7 @@ mod tests {
                     size: 1024,
                     modified: "now".to_string(),
                     created: "now".to_string(),
+                    accessed: "now".to_string(),
                     permissions: "rwx".to_string(),
                     mime_type: "text/plain".to_string(),
                     extension: "txt".to_string(),

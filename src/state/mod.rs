@@ -31,11 +31,13 @@ impl Default for MediaGridStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SortBy {
     Name,
     Size,
     Modified,
+    Created,
+    Accessed,
     Permissions,
     Type,
 }
@@ -168,7 +170,14 @@ pub fn save_root_settings_to_disk(cfg: &RootSettings) {
 // ── List View Columns Settings ────────────────────────────────────────────────
 
 fn default_col_order() -> Vec<String> {
-    vec!["type".to_string(), "size".to_string(), "perm".to_string(), "modified".to_string()]
+    vec![
+        "type".to_string(),
+        "size".to_string(),
+        "perm".to_string(),
+        "created".to_string(),
+        "accessed".to_string(),
+        "modified".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -178,6 +187,8 @@ pub struct ListViewColumns {
     pub modified_w: f32,
     #[serde(default = "default_type_w")]
     pub type_w: f32,
+    #[serde(default = "default_created_w")]
+    pub created_w: f32,
     #[serde(default = "default_accessed_w")]
     pub accessed_w: f32,
     #[serde(default = "default_show_type")]
@@ -186,21 +197,25 @@ pub struct ListViewColumns {
     pub show_size: bool,
     #[serde(default = "default_show_perm")]
     pub show_perm: bool,
-    #[serde(default = "default_show_modified")]
-    pub show_modified: bool,
+    #[serde(default = "default_show_created")]
+    pub show_created: bool,
     #[serde(default = "default_show_accessed")]
     pub show_accessed: bool,
+    #[serde(default = "default_show_modified")]
+    pub show_modified: bool,
     #[serde(default = "default_col_order")]
     pub order: Vec<String>,
 }
 
 fn default_type_w() -> f32 { 90.0 }
+fn default_created_w() -> f32 { 140.0 }
 fn default_accessed_w() -> f32 { 140.0 }
 fn default_show_type() -> bool { true }
 fn default_show_size() -> bool { true }
 fn default_show_perm() -> bool { true }
-fn default_show_modified() -> bool { true }
+fn default_show_created() -> bool { false }
 fn default_show_accessed() -> bool { false }
+fn default_show_modified() -> bool { true }
 
 impl Default for ListViewColumns {
     fn default() -> Self {
@@ -209,20 +224,32 @@ impl Default for ListViewColumns {
             perm_w: 110.0,
             modified_w: 150.0,
             type_w: 90.0,
+            created_w: 140.0,
             accessed_w: 140.0,
             show_type: true,
             show_size: true,
             show_perm: true,
-            show_modified: true,
+            show_created: false,
             show_accessed: false,
+            show_modified: true,
             order: default_col_order(),
         }
     }
 }
 
 impl ListViewColumns {
+    pub fn ensure_all_columns(&mut self) {
+        let all = ["type", "size", "perm", "created", "accessed", "modified"];
+        for c in &all {
+            if !self.order.iter().any(|o| o == c) {
+                self.order.push(c.to_string());
+            }
+        }
+    }
+
     pub fn move_col_left(&mut self, col: &str) {
         if self.order.is_empty() { self.order = default_col_order(); }
+        self.ensure_all_columns();
         if let Some(idx) = self.order.iter().position(|c| c == col) {
             if idx > 0 {
                 self.order.swap(idx, idx - 1);
@@ -232,6 +259,7 @@ impl ListViewColumns {
 
     pub fn move_col_right(&mut self, col: &str) {
         if self.order.is_empty() { self.order = default_col_order(); }
+        self.ensure_all_columns();
         if let Some(idx) = self.order.iter().position(|c| c == col) {
             if idx + 1 < self.order.len() {
                 self.order.swap(idx, idx + 1);
@@ -252,10 +280,12 @@ pub fn load_list_columns() -> ListViewColumns {
     if !p.exists() {
         return ListViewColumns::default();
     }
-    std::fs::read_to_string(&p)
+    let mut cols: ListViewColumns = std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cols.ensure_all_columns();
+    cols
 }
 
 pub fn save_list_columns_to_disk(cfg: &ListViewColumns) {
@@ -674,6 +704,12 @@ impl DirectoryState {
             }
             SortBy::Modified => {
                 entries.sort_unstable_by(|a, b| a.modified.cmp(&b.modified));
+            }
+            SortBy::Created => {
+                entries.sort_unstable_by(|a, b| a.created.cmp(&b.created));
+            }
+            SortBy::Accessed => {
+                entries.sort_unstable_by(|a, b| a.accessed.cmp(&b.accessed));
             }
             SortBy::Permissions => {
                 entries.sort_unstable_by(|a, b| a.permissions.cmp(&b.permissions));
@@ -1566,6 +1602,7 @@ pub struct AppState {
     pub is_root_active: bool,
     pub dir_view_modes: std::collections::HashMap<String, String>,
     pub dir_view_scales: std::collections::HashMap<String, f32>,
+    pub dir_sorts: std::collections::HashMap<String, (SortBy, bool)>,
     pub list_columns: ListViewColumns,
     pub perf_settings: PerfSettings,
     pub pending_transfer: Option<TransferRequest>,
@@ -1741,6 +1778,24 @@ impl AppState {
             is_root_active:           false,
             dir_view_modes:           crate::theme::load_dir_view_modes(),
             dir_view_scales:          crate::theme::load_dir_view_scales(),
+            dir_sorts: {
+                let loaded = crate::theme::load_dir_sorts();
+                let mut map = std::collections::HashMap::new();
+                for (k, (sb_str, sa)) in loaded {
+                    let sb = match sb_str.as_str() {
+                        "name" => SortBy::Name,
+                        "size" => SortBy::Size,
+                        "modified" => SortBy::Modified,
+                        "created" => SortBy::Created,
+                        "accessed" => SortBy::Accessed,
+                        "type" => SortBy::Type,
+                        "perm" | "permissions" => SortBy::Permissions,
+                        _ => SortBy::Name,
+                    };
+                    map.insert(k, (sb, sa));
+                }
+                map
+            },
             list_columns:             load_list_columns(),
             perf_settings:            load_perf_settings(),
             pending_transfer:         None,
@@ -1945,6 +2000,34 @@ impl AppState {
             self.view_scale = default_scale;
             self.tabs.active_mut().view_scale = None;
         }
+
+        if let Some(&(saved_sort, saved_asc)) = self.dir_sorts.get(key) {
+            self.dir.sort_by = saved_sort;
+            self.dir.sort_asc = saved_asc;
+            self.tabs.active_mut().sort_by = Some(saved_sort);
+            self.tabs.active_mut().sort_asc = Some(saved_asc);
+        }
+    }
+
+    pub fn set_sort_for_current_dir(&mut self, sort_by: SortBy, sort_asc: bool) {
+        self.dir.sort_by = sort_by;
+        self.dir.sort_asc = sort_asc;
+        self.tabs.active_mut().sort_by = Some(sort_by);
+        self.tabs.active_mut().sort_asc = Some(sort_asc);
+        let path_clean = self.nav.current_path.trim_end_matches('/');
+        let key = if path_clean.is_empty() { "/" } else { path_clean };
+        self.dir_sorts.insert(key.to_string(), (sort_by, sort_asc));
+        let sb_str = match sort_by {
+            SortBy::Name => "name",
+            SortBy::Size => "size",
+            SortBy::Modified => "modified",
+            SortBy::Created => "created",
+            SortBy::Accessed => "accessed",
+            SortBy::Type => "type",
+            SortBy::Permissions => "permissions",
+        };
+        crate::theme::save_dir_sort(key, sb_str, sort_asc);
+        self.dir.sort();
     }
 
     pub fn navigate(&mut self, path: String) {
@@ -3444,6 +3527,7 @@ mod tests {
             size: 10,
             modified: String::new(),
             created: String::new(),
+            accessed: String::new(),
             permissions: "644".into(),
             mime_type: "text/plain".into(),
             extension: "txt".into(),

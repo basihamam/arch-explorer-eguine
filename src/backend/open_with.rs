@@ -109,6 +109,58 @@ fn get_cached_mime_index() -> HashMap<String, Vec<AppEntry>> {
     map
 }
 
+pub fn get_curated_recommendations(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "blend" => &["blender.desktop", "org.blender.Blender.desktop"],
+        "psd" | "xcf" => &[
+            "gimp.desktop", "org.gimp.GIMP.desktop",
+            "krita.desktop", "org.kde.krita.desktop",
+        ],
+        "kra" => &["krita.desktop", "org.kde.krita.desktop"],
+        "ase" | "aseprite" => &["aseprite.desktop", "org.aseprite.Aseprite.desktop"],
+        "stl" | "3mf" | "obj" | "fbx" | "gltf" | "glb" | "dae" => &[
+            "blender.desktop", "org.blender.Blender.desktop",
+            "prusa-slicer.desktop", "org.prusa3d.PrusaSlicer.desktop",
+            "cura.desktop", "com.ultimaker.cura.desktop",
+            "org.freecad.FreeCAD.desktop", "freecad.desktop",
+        ],
+        "svg" | "ai" | "eps" => &[
+            "org.inkscape.Inkscape.desktop", "inkscape.desktop",
+        ],
+        "epub" | "mobi" | "azw" | "azw3" => &[
+            "com.github.johnfactotum.Foliate.desktop", "foliate.desktop",
+            "calibre-gui.desktop",
+        ],
+        "cbz" | "cbr" | "cb7" => &[
+            "mcomix.desktop", "yacreader.desktop",
+        ],
+        "kdbx" => &[
+            "org.keepassxc.KeePassXC.desktop", "keepassxc.desktop",
+        ],
+        "torrent" => &[
+            "org.qbittorrent.qBittorrent.desktop", "qbittorrent.desktop",
+            "transmission-gtk.desktop", "transmission-qt.desktop",
+        ],
+        "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "mp3" => &[
+            "audacity.desktop", "org.audacityteam.Audacity.desktop",
+            "vlc.desktop", "org.videolan.VLC.desktop",
+            "mpv.desktop", "io.mpv.Mpv.desktop",
+        ],
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" => &[
+            "mpv.desktop", "io.mpv.Mpv.desktop",
+            "vlc.desktop", "org.videolan.VLC.desktop",
+        ],
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "html" | "css" | "c" | "cpp" | "h" | "hpp" | "json" | "toml" | "yaml" | "yml" | "sh" | "lua" | "go" | "java" => &[
+            "code.desktop", "com.visualstudio.code.desktop",
+            "codium.desktop", "com.vscodium.codium.desktop",
+            "kate.desktop", "org.kde.kate.desktop",
+            "sublime_text.desktop", "sublime-text.desktop",
+            "geany.desktop",
+        ],
+        _ => &[],
+    }
+}
+
 pub fn get_open_with_info(path: String) -> Result<OpenWithInfo, String> {
     // 1. Önce dosya uzantısından anında tespit et (process spawn etmeden 0ms)
     let p = Path::new(&path);
@@ -130,6 +182,17 @@ pub fn get_open_with_info(path: String) -> Result<OpenWithInfo, String> {
 
     let index = get_cached_mime_index();
     let mut apps = index.get(&mime).cloned().unwrap_or_default();
+
+    // Akıllı ve küratörlü uygulama önerileri (sistemi değiştirmeden en uygun uygulamaları başa al)
+    let curated_ids = get_curated_recommendations(&ext);
+    for &cid in curated_ids.iter().rev() {
+        if let Some(pos) = apps.iter().position(|a| a.id.eq_ignore_ascii_case(cid)) {
+            let entry = apps.remove(pos);
+            apps.insert(0, entry);
+        } else if let Some(entry) = find_desktop_entry_by_id(cid) {
+            apps.insert(0, entry);
+        }
+    }
 
     // Eğer exe/msi/bat ise ve listede wine yoksa doğrudan wine ekle
     if matches!(ext.as_str(), "exe" | "msi" | "bat" | "cmd") {
@@ -168,30 +231,35 @@ pub fn find_desktop_entry_by_id(id: &str) -> Option<AppEntry> {
 }
 
 pub fn open_with_app(path: String, desktop_id: String) -> Result<(), String> {
-    let p = Path::new(&path);
+    let real_path = if std::fs::File::open(&path).is_err() {
+        crate::backend::fs_ops::make_file_readable_for_user(&path, None).unwrap_or(path.clone())
+    } else {
+        path
+    };
+    let p = Path::new(&real_path);
     let parent = p.parent().unwrap_or_else(|| Path::new("/"));
 
     // Wine veya custom desktop için özel çalıştırma desteği
     if desktop_id == "wine.desktop" || desktop_id == "wine" {
-        return open_with_wine(&path);
+        return open_with_wine(&real_path);
     }
 
     // İlk olarak .desktop dosyasını bulup içindeki Exec satırını güvenle parse et
     if let Some(app) = find_desktop_entry_by_id(&desktop_id) {
         if app.exec.contains("wine") {
-            return open_with_wine(&path);
+            return open_with_wine(&real_path);
         }
-        return open_with_exec(path, app.exec);
+        return open_with_exec(real_path, app.exec);
     }
 
     // gtk-launch fallback
-    let status = Command::new("gtk-launch").arg(&desktop_id).arg(&path).current_dir(parent).spawn();
+    let status = Command::new("gtk-launch").arg(&desktop_id).arg(&real_path).current_dir(parent).spawn();
     if let Ok(_) = status {
         return Ok(());
     }
 
     // xdg-open fallback
-    Command::new("xdg-open").arg(&path).current_dir(parent).spawn().map_err(|e| e.to_string())?;
+    Command::new("xdg-open").arg(&real_path).current_dir(parent).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 
