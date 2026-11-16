@@ -38,25 +38,10 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
             .show(ui, |ui| {
                 let selected: Vec<String> = state.selected_paths();
 
-                if selected.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("PREVIEW")
-                                .color(c.text_hint())
-                                .size(t.typography.size_xs)
-                                .strong()
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button(icon(t, "close")).clicked() {
-                                state.media_player.stop();
-                                state.panels.close();
-                            }
-                        });
-                    });
-                    ui.add_space(sp.sm);
-                    empty_preview(ui, t, state);
-                    return;
-                }
+                let active_path = state.active_preview_path.clone().or_else(|| {
+                    let sel = state.selected_paths();
+                    if sel.len() == 1 { Some(sel[0].clone()) } else { None }
+                });
 
                 if selected.len() > 1 {
                     ui.horizontal(|ui| {
@@ -84,7 +69,25 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                     return;
                 }
 
-                let path = selected[0].clone();
+                let Some(path) = active_path else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("PREVIEW")
+                                .color(c.text_hint())
+                                .size(t.typography.size_xs)
+                                .strong()
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(icon(t, "close")).clicked() {
+                                state.media_player.stop();
+                                state.panels.close();
+                            }
+                        });
+                    });
+                    ui.add_space(sp.sm);
+                    empty_preview(ui, t, state);
+                    return;
+                };
 
                 // Farklı dosya seçildiyse texture cache'ini temizle
                 let tex_path_id = Id::new("preview_tex_path");
@@ -615,6 +618,7 @@ struct GifCache {
     size:     [u32; 2],
 }
 
+#[derive(Clone)]
 pub struct DecodedGifFrame {
     pub rgba: Vec<u8>,
     pub width: u32,
@@ -668,115 +672,6 @@ pub fn load_gif_frames(path: &str) -> Vec<DecodedGifFrame> {
         }
     }
 
-    // Dosya okunamıyorsa (izin hatası vs.) harici araçları boş yere çağırma
-    if bytes.is_none() {
-        return Vec::new();
-    }
-
-    // Strateji 3: ffmpeg ile kareleri çıkarma (bozuk GIF header veya disposal hataları durumunda)
-    let tmp_dir = std::env::temp_dir().join(format!("aex_gif_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let out_pattern = tmp_dir.join("f_%04d.png");
-
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v", "error",
-            "-i", path,
-            "-fps_mode", "passthrough",
-            out_pattern.to_str().unwrap_or(""),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    if let Ok(s) = status {
-        if s.success() {
-            let mut entries: Vec<_> = std::fs::read_dir(&tmp_dir)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("png"))
-                .collect();
-            entries.sort();
-
-            let mut frames_out = Vec::new();
-            for p in &entries {
-                if let Ok(img) = image::open(p) {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    frames_out.push(DecodedGifFrame {
-                        rgba: rgba.into_raw(),
-                        width: w,
-                        height: h,
-                        delay_ms: 100,
-                    });
-                }
-                let _ = std::fs::remove_file(p);
-            }
-            let _ = std::fs::remove_dir(&tmp_dir);
-            if !frames_out.is_empty() {
-                return frames_out;
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    // Strateji 4: ImageMagick / GraphicsMagick convert fallback
-    let tmp_dir2 = std::env::temp_dir().join(format!("aex_conv_gif_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir2);
-    let out_pattern2 = tmp_dir2.join("frame.png");
-
-    let status2 = std::process::Command::new("magick")
-        .args([
-            "-coalesce",
-            path,
-            out_pattern2.to_str().unwrap_or(""),
-        ])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .or_else(|_| {
-            std::process::Command::new("convert")
-                .args([
-                    "-coalesce",
-                    path,
-                    out_pattern2.to_str().unwrap_or(""),
-                ])
-                .stderr(std::process::Stdio::null())
-                .status()
-        });
-
-    if let Ok(s) = status2 {
-        if s.success() {
-            let mut entries: Vec<_> = std::fs::read_dir(&tmp_dir2)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("png"))
-                .collect();
-            entries.sort();
-
-            let mut frames_out = Vec::new();
-            for p in &entries {
-                if let Ok(img) = image::open(p) {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    frames_out.push(DecodedGifFrame {
-                        rgba: rgba.into_raw(),
-                        width: w,
-                        height: h,
-                        delay_ms: 100,
-                    });
-                }
-                let _ = std::fs::remove_file(p);
-            }
-            let _ = std::fs::remove_dir(&tmp_dir2);
-            if !frames_out.is_empty() {
-                return frames_out;
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir2);
-
     Vec::new()
 }
 
@@ -784,48 +679,72 @@ fn render_gif(ui: &mut Ui, t: &AexTheme, path: &str) {
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    let gif_id  = egui::Id::new(format!("gif_cache_{}", path));
-    let time_id = egui::Id::new(format!("gif_start_{}", path));
+    let gif_id     = egui::Id::new(format!("gif_cache_{}", path));
+    let time_id    = egui::Id::new(format!("gif_start_{}", path));
+    let req_id     = egui::Id::new(format!("gif_req_loading_{}", path));
+    let pending_id = egui::Id::new(format!("gif_pending_{}", path));
 
-    let cache: GifCache = {
-        let existing = ui.ctx().data_mut(|d| d.get_temp::<GifCache>(gif_id));
-        match existing {
-            Some(c) => c,
-            None => {
-                let decoded = load_gif_frames(path);
-                let new_cache = if !decoded.is_empty() {
-                    let mut handles = Vec::with_capacity(decoded.len());
-                    let mut delays  = Vec::with_capacity(decoded.len());
-                    let mut size    = [decoded[0].width, decoded[0].height];
+    // Arka plandaki decode thread'i tamamlandıysa kareleri dokuya dönüştür
+    let pending: Option<Vec<DecodedGifFrame>> = ui.ctx().data_mut(|d| d.get_temp(pending_id));
+    if let Some(decoded) = pending {
+        ui.ctx().data_mut(|d| d.remove::<Vec<DecodedGifFrame>>(pending_id));
+        let new_cache = if !decoded.is_empty() {
+            let mut handles = Vec::with_capacity(decoded.len());
+            let mut delays  = Vec::with_capacity(decoded.len());
+            let mut size    = [decoded[0].width, decoded[0].height];
 
-                    for (i, frame) in decoded.into_iter().enumerate() {
-                        delays.push(frame.delay_ms);
-                        if i == 0 { size = [frame.width, frame.height]; }
+            for (i, frame) in decoded.into_iter().enumerate() {
+                delays.push(frame.delay_ms);
+                if i == 0 { size = [frame.width, frame.height]; }
 
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            &frame.rgba,
-                        );
-                        let handle = ui.ctx().load_texture(
-                            format!("gif_frame_{}_{}", path, i),
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        handles.push(handle);
-                    }
-
-                    let total_ms = delays.iter().sum::<u64>().max(1);
-                    GifCache { frames: handles, delays, total_ms, size }
-                } else {
-                    GifCache { frames: vec![], delays: vec![], total_ms: 1, size: [1, 1] }
-                };
-
-                ui.ctx().data_mut(|d| d.insert_temp(gif_id, new_cache.clone()));
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(time_id, std::time::Instant::now());
-                });
-                new_cache
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                let handle = ui.ctx().load_texture(
+                    format!("gif_frame_{}_{}", path, i),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                handles.push(handle);
             }
+
+            let total_ms = delays.iter().sum::<u64>().max(1);
+            GifCache { frames: handles, delays, total_ms, size }
+        } else {
+            GifCache { frames: vec![], delays: vec![], total_ms: 1, size: [1, 1] }
+        };
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(gif_id, new_cache);
+            d.insert_temp(time_id, std::time::Instant::now());
+            d.remove::<bool>(req_id);
+        });
+    }
+
+    let existing = ui.ctx().data_mut(|d| d.get_temp::<GifCache>(gif_id));
+    let cache: GifCache = match existing {
+        Some(c) => c,
+        None => {
+            let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
+            if !loading {
+                ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+                let path_c = path.to_string();
+                let ctx_c = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let decoded = load_gif_frames(&path_c);
+                    ctx_c.data_mut(|d| {
+                        d.insert_temp(pending_id, decoded);
+                    });
+                    ctx_c.request_repaint();
+                });
+            }
+            ui.vertical_centered(|ui| {
+                ui.add_space(sp.md);
+                ui.spinner();
+                ui.add_space(sp.xs);
+                ui.label(RichText::new("GIF yükleniyor…").color(c.text_hint()).size(t.typography.size_xs));
+            });
+            return;
         }
     };
 
@@ -1228,7 +1147,20 @@ fn render_video_sorcerer(
         );
 
         if card_resp.clicked() {
-            state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+                state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                    title: format!("Medyayı Oynat: {}", fname),
+                    cmd: "sh".to_string(),
+                    args: vec![],
+                    reload: false,
+                    auth_type: Some(format!("file_open:{}", path)),
+                    step: 1,
+                });
+                state.pending_root_wrong = false;
+            } else {
+                state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+            }
         }
     }
 
@@ -1247,7 +1179,12 @@ fn render_video_sorcerer(
     if ui.put(mpv_rect, mpv_btn).on_hover_text("Varsayılan Oynatıcıda Aç (mpv)").clicked() {
         let p = path.to_string();
         std::thread::spawn(move || {
-            std::process::Command::new("mpv").arg(&p).spawn().ok();
+            let real_p = if std::fs::File::open(&p).is_err() {
+                crate::backend::fs_ops::make_file_readable_for_user(&p, None).unwrap_or(p.clone())
+            } else {
+                p.clone()
+            };
+            std::process::Command::new("mpv").arg(&real_p).spawn().ok();
         });
     }
 
@@ -1266,7 +1203,20 @@ fn render_video_sorcerer(
     let fs_rect = Rect::from_min_size(pos2(card_rect.max.x - 8.0 - fs_w, card_rect.min.y + 8.0), Vec2::new(fs_w, 26.0));
     if ui.put(fs_rect, fs_btn).on_hover_text("Tam Ekran").clicked() {
         if !is_playing {
-            state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+                state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                    title: format!("Medyayı Oynat: {}", fname),
+                    cmd: "sh".to_string(),
+                    args: vec![],
+                    reload: false,
+                    auth_type: Some(format!("file_open:{}", path)),
+                    step: 1,
+                });
+                state.pending_root_wrong = false;
+            } else {
+                state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+            }
         }
         state.is_video_fullscreen = true;
     }
@@ -1416,7 +1366,20 @@ fn render_video_sorcerer(
             .rounding(Rounding::same(4.0));
         if ui.add_sized(Vec2::new(34.0, 24.0), play_btn).on_hover_text(if is_running { "Duraklat (Boşluk)" } else { "Oynat (Boşluk)" }).clicked() {
             if !state.media_player.is_playing && !state.media_player.is_paused {
-                state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+                if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                    let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+                    state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                        title: format!("Medyayı Oynat: {}", fname),
+                        cmd: "sh".to_string(),
+                        args: vec![],
+                        reload: false,
+                        auth_type: Some(format!("file_open:{}", path)),
+                        step: 1,
+                    });
+                    state.pending_root_wrong = false;
+                } else {
+                    state.media_player.play_at(path.to_string(), true, 0.0, effective_total_dur);
+                }
             } else {
                 state.media_player.toggle_pause();
             }
@@ -1710,7 +1673,20 @@ fn render_audio_sorcerer(
                 .rounding(Rounding::same(4.0));
             if ui.add_sized(Vec2::new(36.0, 24.0), play_btn).on_hover_text(if is_running { "Duraklat (Boşluk)" } else { "Oynat (Boşluk)" }).clicked() {
                 if !state.media_player.is_playing && !state.media_player.is_paused {
-                    state.media_player.play_at(path.to_string(), false, 0.0, effective_total_dur);
+                    if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                        let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+                        state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                            title: format!("Sesi Oynat: {}", fname),
+                            cmd: "sh".to_string(),
+                            args: vec![],
+                            reload: false,
+                            auth_type: Some(format!("file_open:{}", path)),
+                            step: 1,
+                        });
+                        state.pending_root_wrong = false;
+                    } else {
+                        state.media_player.play_at(path.to_string(), false, 0.0, effective_total_dur);
+                    }
                 } else {
                     state.media_player.toggle_pause();
                 }

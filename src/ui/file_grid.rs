@@ -75,6 +75,119 @@ pub struct ListHitArea {
     pub item_hit: Rect,
 }
 
+#[derive(Clone, Debug)]
+pub struct ListColumnInfo {
+    pub key: String,
+    pub label: String,
+    pub sort: crate::state::SortBy,
+    pub width: f32,
+    pub x_start: f32,
+    pub x_end: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListTableLayout {
+    pub total_w: f32,
+    pub prefix_w: f32,
+    pub name_x_start: f32,
+    pub name_x_end: f32,
+    pub columns: Vec<ListColumnInfo>,
+}
+
+impl ListTableLayout {
+    pub fn compute(avail_w: f32, prefix_w: f32, state: &AppState) -> Self {
+        let mut columns = Vec::new();
+        for col in &state.list_columns.order {
+            match col.as_str() {
+                "type" if state.list_columns.show_type => {
+                    columns.push(ListColumnInfo {
+                        key: "type".into(),
+                        label: "Tür".into(),
+                        sort: crate::state::SortBy::Type,
+                        width: state.list_columns.type_w.clamp(50.0, 300.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                "size" if state.list_columns.show_size => {
+                    columns.push(ListColumnInfo {
+                        key: "size".into(),
+                        label: "Boyut".into(),
+                        sort: crate::state::SortBy::Size,
+                        width: state.list_columns.size_w.clamp(60.0, 300.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                "perm" if state.list_columns.show_perm => {
+                    columns.push(ListColumnInfo {
+                        key: "perm".into(),
+                        label: "İzinler".into(),
+                        sort: crate::state::SortBy::Permissions,
+                        width: state.list_columns.perm_w.clamp(60.0, 300.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                "created" if state.list_columns.show_created => {
+                    columns.push(ListColumnInfo {
+                        key: "created".into(),
+                        label: "Oluşturulma".into(),
+                        sort: crate::state::SortBy::Created,
+                        width: state.list_columns.created_w.clamp(80.0, 400.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                "accessed" if state.list_columns.show_accessed => {
+                    columns.push(ListColumnInfo {
+                        key: "accessed".into(),
+                        label: "Son Erişim".into(),
+                        sort: crate::state::SortBy::Accessed,
+                        width: state.list_columns.accessed_w.clamp(80.0, 400.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                "modified" if state.list_columns.show_modified => {
+                    columns.push(ListColumnInfo {
+                        key: "modified".into(),
+                        label: "Değiştirilme".into(),
+                        sort: crate::state::SortBy::Modified,
+                        width: state.list_columns.modified_w.clamp(80.0, 400.0),
+                        x_start: 0.0,
+                        x_end: 0.0,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let sum_cols_w: f32 = columns.iter().map(|c| c.width).sum();
+        let right_pad = 24.0;
+        let min_w = prefix_w + 140.0 + sum_cols_w + right_pad;
+        let total_w = avail_w.max(min_w);
+        let name_w = total_w - prefix_w - sum_cols_w - right_pad;
+        let name_x_start = prefix_w;
+        let name_x_end = prefix_w + name_w;
+
+        let mut cur_x = name_x_end;
+        for col in &mut columns {
+            col.x_start = cur_x;
+            col.x_end = cur_x + col.width;
+            cur_x = col.x_end;
+        }
+
+        Self {
+            total_w,
+            prefix_w,
+            name_x_start,
+            name_x_end,
+            columns,
+        }
+    }
+}
+
 impl GridHitArea {
     #[inline]
     pub fn contains(&self, p: Pos2) -> bool {
@@ -1333,18 +1446,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
     let row_h = (t.layout.item_height * state.view_scale).clamp(18.0, 80.0);
     let show_thumb = row_h >= 28.0;
 
-    // Minimum içerik genişliği: Başlıklar ve satırların dar pencerelerde ezilip iç içe girmesini önler
-    let min_list_w = {
-        let size_w = if state.list_columns.show_size { state.list_columns.size_w.clamp(60.0, 300.0) + 16.0 } else { 0.0 };
-        let perm_w = if state.list_columns.show_perm { state.list_columns.perm_w.clamp(60.0, 300.0) + 16.0 } else { 0.0 };
-        let mod_w = if state.list_columns.show_modified { state.list_columns.modified_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
-        let type_w = if state.list_columns.show_type { state.list_columns.type_w.clamp(50.0, 250.0) + 16.0 } else { 0.0 };
-        let cr_w = if state.list_columns.show_created { state.list_columns.created_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
-        let acc_w = if state.list_columns.show_accessed { state.list_columns.accessed_w.clamp(80.0, 400.0) + 16.0 } else { 0.0 };
-        let prefix_w = sp.md + 26.0;
-        let fixed_right = size_w + perm_w + mod_w + type_w + cr_w + acc_w + 32.0; // Sola çekecek rahat pay
-        prefix_w + 140.0 + fixed_right // En az 140px isim alanı garanti
-    };
+    let prefix_w = sp.md + 26.0;
+    let initial_avail_w = ui.available_width();
+    let initial_layout = ListTableLayout::compute(initial_avail_w, prefix_w, state);
 
     // Her iki yönde scroll (ScrollArea::both) ile uygulama daraldığında yatay kaydırma çubuğu devreye girer
     egui::ScrollArea::both()
@@ -1352,11 +1456,16 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
         .auto_shrink([false; 2])
         .drag_to_scroll(false)
         .show(ui, |ui| {
-            let avail_w = ui.available_width().max(min_list_w);
+            let avail_w = ui.available_width().max(initial_layout.total_w);
             ui.set_min_width(avail_w);
+            let layout = if (avail_w - initial_layout.total_w).abs() > 1.0 {
+                ListTableLayout::compute(avail_w, prefix_w, state)
+            } else {
+                initial_layout
+            };
 
             // Column headers sticky inside scroll area
-            list_headers_with_width(ui, t, state, avail_w, pane_tag);
+            list_headers_with_layout(ui, t, state, &layout, pane_tag);
 
             let bg_rect = ui.clip_rect();
             let ptr_clicked  = ui.ctx().input(|i| i.pointer.primary_clicked());
@@ -1493,29 +1602,11 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
                 rendered_entries.push(entry.clone());
 
-                let size_w = state.list_columns.size_w.clamp(60.0, 300.0);
-                let perm_w = state.list_columns.perm_w.clamp(60.0, 300.0);
-                let mod_w = state.list_columns.modified_w.clamp(80.0, 400.0);
-                let type_w = state.list_columns.type_w.clamp(50.0, 250.0);
-                let cr_w = state.list_columns.created_w.clamp(80.0, 400.0);
-                let acc_w = state.list_columns.accessed_w.clamp(80.0, 400.0);
-
-                let right_space = {
-                    let mut s = 24.0;
-                    if state.list_columns.show_type { s += type_w + 12.0; }
-                    if state.list_columns.show_size { s += size_w + 12.0; }
-                    if state.list_columns.show_perm { s += perm_w + 12.0; }
-                    if state.list_columns.show_created { s += cr_w + 12.0; }
-                    if state.list_columns.show_accessed { s += acc_w + 12.0; }
-                    if state.list_columns.show_modified { s += mod_w + 12.0; }
-                    s
-                };
-
                 // Dinamik boyutlandırma: Row yüksekliğine göre ikon/thumbnail boyutu ve yazı başlangıç konumu
                 let th_sz = (row_h - 4.0).clamp(16.0, 72.0);
                 let icon_display_sz = (row_h * 0.60).clamp(15.0, 48.0);
                 let icon_cx = rect.min.x + sp.md + 4.0 + (th_sz.max(icon_display_sz) / 2.0);
-                let actual_name_x = (icon_cx + (th_sz.max(icon_display_sz) / 2.0) + 8.0).max(rect.min.x + sp.md + 26.0);
+                let actual_name_x = (icon_cx + (th_sz.max(icon_display_sz) / 2.0) + 8.0).max(rect.min.x + layout.prefix_w);
 
                 // Rubber-band hit testing
                 let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
@@ -1664,7 +1755,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     let name_x = actual_name_x;
 
                     if is_renaming {
-                        let te_w = (rect.max.x - actual_name_x - right_space).max(100.0);
+                        let te_w = (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(100.0);
                         let te_rect = Rect::from_min_size(
                             Pos2::new(actual_name_x, rect.min.y + 4.0),
                             Vec2::new(te_w, row_h - 8.0),
@@ -1707,8 +1798,8 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             }
                         }
                     } else {
-                        // Max visible characters for Name
-                        let max_name_w = (rect.max.x - actual_name_x - right_space).max(40.0);
+                        // Max visible characters for Name inside its dedicated column
+                        let max_name_w = (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(40.0);
                         let mut name_text = entry.name.clone();
                         // Truncate if overly long for available name width
                         let approx_char_w = 8.0_f32;
@@ -1730,7 +1821,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         // Symlink rozeti: İsim yanında Nerd Font link ikonu (🔗)
                         if entry.is_symlink {
                             let text_len = name_text.chars().count() as f32;
-                            let sym_x = (actual_name_x + (text_len * name_font_sz * 0.58) + 6.0).min(rect.max.x - right_space - 14.0);
+                            let sym_x = (actual_name_x + (text_len * name_font_sz * 0.58) + 6.0).min(rect.min.x + layout.name_x_end - 24.0);
                             ui.painter().text(
                                 Pos2::new(sym_x, rect.min.y + row_h / 2.0),
                                 Align2::LEFT_CENTER,
@@ -1743,7 +1834,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
                     // Git status badge
                     if let Some((b_str, b_col)) = git_badge_for(state, entry) {
-                        let badge_x = rect.max.x - right_space - 10.0;
+                        let badge_x = rect.min.x + layout.name_x_end - 12.0;
                         let b_rect = Rect::from_center_size(
                             Pos2::new(badge_x, rect.min.y + row_h / 2.0),
                             Vec2::new(14.0, 14.0),
@@ -1758,52 +1849,28 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                     }
 
-                    // Dynamically position columns based on state.list_columns.order:
-                    // Sağ kenardan 24px ofset ile Modified'ı daha sola alarak ferah alan sağlıyoruz
-                    let mut cur_right = rect.max.x - 24.0;
-                    for col_name in state.list_columns.order.iter().rev() {
-                        match col_name.as_str() {
-                            "modified" if state.list_columns.show_modified => {
+                    // Dynamically position columns based on layout:
+                    for col in &layout.columns {
+                        let cell_right_x = rect.min.x + col.x_end - 8.0;
+                        let cell_center_y = rect.min.y + row_h / 2.0;
+                        match col.key.as_str() {
+                            "type" => {
+                                let type_str = if entry.is_dir {
+                                    "Klasör".to_string()
+                                } else if !entry.extension.is_empty() {
+                                    format!("{} Dosyası", entry.extension.to_uppercase())
+                                } else {
+                                    "Dosya".to_string()
+                                };
                                 ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
+                                    Pos2::new(cell_right_x, cell_center_y),
                                     Align2::RIGHT_CENTER,
-                                    &entry.modified,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
+                                    type_str,
+                                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
                                     c.text_hint(),
                                 );
-                                cur_right -= mod_w + 12.0;
                             }
-                            "accessed" if state.list_columns.show_accessed => {
-                                ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
-                                    Align2::RIGHT_CENTER,
-                                    &entry.accessed,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                                cur_right -= acc_w + 12.0;
-                            }
-                            "created" if state.list_columns.show_created => {
-                                ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
-                                    Align2::RIGHT_CENTER,
-                                    &entry.created,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                                cur_right -= cr_w + 12.0;
-                            }
-                            "perm" if state.list_columns.show_perm => {
-                                ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
-                                    Align2::RIGHT_CENTER,
-                                    &entry.permissions,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                                cur_right -= perm_w + 12.0;
-                            }
-                            "size" if state.list_columns.show_size => {
+                            "size" => {
                                 let size_display = if entry.is_dir {
                                     if let Some(&sz) = state.du_sizes.get(&entry.path) {
                                         human_size(sz)
@@ -1819,30 +1886,52 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                     human_size(entry.size)
                                 };
                                 ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
+                                    Pos2::new(cell_right_x, cell_center_y),
                                     Align2::RIGHT_CENTER,
                                     size_display,
                                     FontId::new(t.typography.size_sm, FontFamily::Proportional),
                                     c.text_hint(),
                                 );
-                                cur_right -= size_w + 12.0;
                             }
-                            "type" if state.list_columns.show_type => {
-                                let type_str = if entry.is_dir {
-                                    "Klasör".to_string()
-                                } else if !entry.extension.is_empty() {
-                                    format!("{} Dosyası", entry.extension.to_uppercase())
-                                } else {
-                                    "Dosya".to_string()
-                                };
+                            "perm" => {
+                                let perm_str = if entry.permissions.is_empty() { "—" } else { &entry.permissions };
                                 ui.painter().text(
-                                    Pos2::new(cur_right, rect.min.y + row_h / 2.0),
+                                    Pos2::new(cell_right_x, cell_center_y),
                                     Align2::RIGHT_CENTER,
-                                    type_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                                    perm_str,
+                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
                                     c.text_hint(),
                                 );
-                                cur_right -= state.list_columns.type_w.clamp(50.0, 250.0) + 12.0;
+                            }
+                            "created" => {
+                                let cr_str = if entry.created.is_empty() { "—" } else { &entry.created };
+                                ui.painter().text(
+                                    Pos2::new(cell_right_x, cell_center_y),
+                                    Align2::RIGHT_CENTER,
+                                    cr_str,
+                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
+                                    c.text_hint(),
+                                );
+                            }
+                            "accessed" => {
+                                let acc_str = if entry.accessed.is_empty() { "—" } else { &entry.accessed };
+                                ui.painter().text(
+                                    Pos2::new(cell_right_x, cell_center_y),
+                                    Align2::RIGHT_CENTER,
+                                    acc_str,
+                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
+                                    c.text_hint(),
+                                );
+                            }
+                            "modified" => {
+                                let mod_str = if entry.modified.is_empty() { "—" } else { &entry.modified };
+                                ui.painter().text(
+                                    Pos2::new(cell_right_x, cell_center_y),
+                                    Align2::RIGHT_CENTER,
+                                    mod_str,
+                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
+                                    c.text_hint(),
+                                );
                             }
                             _ => {}
                         }
@@ -1856,10 +1945,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     );
                 }
 
-                // Calculate item hit area (Icon + Name label + extended right area so clicking isn't missed)
+                // Calculate item hit area (Icon + Name label + extended right area inside Name column)
                 let text_len = entry.name.chars().count().min(40) as f32;
-                let text_w = (text_len * 9.0).clamp(32.0, (rect.max.x - actual_name_x - right_space).max(32.0));
-                let hit_max_x = (actual_name_x + text_w + 180.0).min(rect.max.x - 12.0).max(actual_name_x + text_w + 24.0);
+                let text_w = (text_len * 9.0).clamp(32.0, (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(32.0));
+                let hit_max_x = (actual_name_x + text_w + 180.0).min(rect.min.x + layout.name_x_end).max(actual_name_x + text_w + 24.0);
                 let hit_area = Rect::from_min_max(
                     Pos2::new(rect.min.x + sp.md, rect.min.y),
                     Pos2::new(hit_max_x, rect.max.y),
@@ -2008,122 +2097,164 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
 fn list_headers(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let w = ui.available_width().max(200.0);
-    list_headers_with_width(ui, t, state, w, "single");
+    let layout = ListTableLayout::compute(w, t.spacing.md + 26.0, state);
+    list_headers_with_layout(ui, t, state, &layout, "single");
 }
 
-fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f32, pane_tag: &str) {
+fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, layout: &ListTableLayout, pane_tag: &str) {
     let c = &t.colors;
 
-    let prefix_w = t.spacing.md + 26.0;
-    let size_w = if state.list_columns.show_size { state.list_columns.size_w.clamp(60.0, 300.0) } else { 0.0 };
-    let perm_w = if state.list_columns.show_perm { state.list_columns.perm_w.clamp(60.0, 300.0) } else { 0.0 };
-    let cr_w = if state.list_columns.show_created { state.list_columns.created_w.clamp(80.0, 400.0) } else { 0.0 };
-    let acc_w = if state.list_columns.show_accessed { state.list_columns.accessed_w.clamp(80.0, 400.0) } else { 0.0 };
-    let mod_w = if state.list_columns.show_modified { state.list_columns.modified_w.clamp(80.0, 400.0) } else { 0.0 };
-    let type_w = if state.list_columns.show_type { state.list_columns.type_w.clamp(50.0, 250.0) } else { 0.0 };
-
-    let fixed_right = size_w + perm_w + cr_w + acc_w + mod_w + type_w + 32.0;
-    let name_w = (w - prefix_w - fixed_right).max(100.0);
-
+    let (head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
     let mut changed = false;
+    let mut is_resizing_any = false;
 
-    let (head_rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
-    let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(head_rect));
+    // 1. Name column header
+    let name_header_rect = Rect::from_min_max(
+        Pos2::new(head_rect.min.x + layout.name_x_start, head_rect.min.y),
+        Pos2::new(head_rect.min.x + layout.name_x_end - 4.0, head_rect.max.y),
+    );
+    let name_resp = ui.interact(name_header_rect, Id::new(format!("hdr_name_{}", pane_tag)), Sense::click());
+    if name_resp.hovered() {
+        ui.painter().rect_filled(name_header_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+    }
+    if name_resp.clicked() {
+        let (new_by, new_asc) = if state.dir.sort_by == crate::state::SortBy::Name {
+            (crate::state::SortBy::Name, !state.dir.sort_asc)
+        } else {
+            (crate::state::SortBy::Name, true)
+        };
+        state.set_sort_for_current_dir(new_by, new_asc);
+        changed = true;
+    }
+    let name_label = if state.dir.sort_by == crate::state::SortBy::Name {
+        format!("Ad {}", if state.dir.sort_asc { "↑" } else { "↓" })
+    } else {
+        "Ad".to_string()
+    };
+    ui.painter().text(
+        Pos2::new(head_rect.min.x + layout.name_x_start + 4.0, head_rect.center().y),
+        Align2::LEFT_CENTER,
+        name_label,
+        FontId::new(t.typography.size_xs, FontFamily::Proportional),
+        if state.dir.sort_by == crate::state::SortBy::Name { c.accent() } else { c.text_hint() },
+    );
 
-    let order = state.list_columns.order.clone();
-
-    header_ui.spacing_mut().item_spacing.x = 0.0;
-    header_ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(prefix_w);
-
-        // 1. Name column
-        sort_header(ui, t, state, "Name", crate::state::SortBy::Name, name_w, Align2::LEFT_CENTER, None);
-
-        // Columns according to dynamic order:
-        for col in &order {
-            match col.as_str() {
-                "type" if state.list_columns.show_type => {
-                    let sep = column_resizer(ui, t, "resizer_type", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.type_w = (state.list_columns.type_w - delta).clamp(50.0, 250.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Type", crate::state::SortBy::Type, type_w, Align2::RIGHT_CENTER, Some("type")) {
-                        changed = true;
-                    }
-                }
-                "size" if state.list_columns.show_size => {
-                    let sep = column_resizer(ui, t, "resizer_size", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.size_w = (state.list_columns.size_w - delta).clamp(60.0, 300.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Size", crate::state::SortBy::Size, size_w, Align2::RIGHT_CENTER, Some("size")) {
-                        changed = true;
-                    }
-                }
-                "perm" if state.list_columns.show_perm => {
-                    let sep = column_resizer(ui, t, "resizer_perm", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.perm_w = (state.list_columns.perm_w - delta).clamp(60.0, 300.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Permissions", crate::state::SortBy::Permissions, perm_w, Align2::RIGHT_CENTER, Some("perm")) {
-                        changed = true;
-                    }
-                }
-                "created" if state.list_columns.show_created => {
-                    let sep = column_resizer(ui, t, "resizer_cr", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.created_w = (state.list_columns.created_w - delta).clamp(80.0, 400.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Created", crate::state::SortBy::Created, cr_w, Align2::RIGHT_CENTER, Some("created")) {
-                        changed = true;
-                    }
-                }
-                "accessed" if state.list_columns.show_accessed => {
-                    let sep = column_resizer(ui, t, "resizer_acc", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.accessed_w = (state.list_columns.accessed_w - delta).clamp(80.0, 400.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Accessed", crate::state::SortBy::Accessed, acc_w, Align2::RIGHT_CENTER, Some("accessed")) {
-                        changed = true;
-                    }
-                }
-                "modified" if state.list_columns.show_modified => {
-                    let sep = column_resizer(ui, t, "resizer_mod", pane_tag);
-                    if let Some(delta) = sep {
-                        state.list_columns.modified_w = (state.list_columns.modified_w - delta).clamp(80.0, 400.0);
-                        changed = true;
-                    }
-                    if sort_header(ui, t, state, "Modified", crate::state::SortBy::Modified, mod_w, Align2::RIGHT_CENTER, Some("modified")) {
-                        changed = true;
-                    }
-                }
+    // Divider between Name and first column
+    if let Some(first_col) = layout.columns.first() {
+        let div_x = head_rect.min.x + layout.name_x_end;
+        let div_rect = Rect::from_min_max(Pos2::new(div_x - 4.0, head_rect.min.y), Pos2::new(div_x + 4.0, head_rect.max.y));
+        let div_resp = ui.interact(div_rect, Id::new(format!("div_hdr_name_{}", pane_tag)), Sense::click_and_drag());
+        if div_resp.hovered() || div_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        }
+        if div_resp.dragged() {
+            is_resizing_any = true;
+            let delta = div_resp.drag_delta().x;
+            match first_col.key.as_str() {
+                "type" => state.list_columns.type_w = (state.list_columns.type_w - delta).clamp(50.0, 300.0),
+                "size" => state.list_columns.size_w = (state.list_columns.size_w - delta).clamp(60.0, 300.0),
+                "perm" => state.list_columns.perm_w = (state.list_columns.perm_w - delta).clamp(60.0, 300.0),
+                "created" => state.list_columns.created_w = (state.list_columns.created_w - delta).clamp(80.0, 400.0),
+                "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w - delta).clamp(80.0, 400.0),
+                "modified" => state.list_columns.modified_w = (state.list_columns.modified_w - delta).clamp(80.0, 400.0),
                 _ => {}
             }
+            changed = true;
+        }
+        let is_active = div_resp.hovered() || div_resp.dragged();
+        let stroke_col = if is_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
+        ui.painter().vline(div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if is_active { 2.0 } else { 1.0 }, stroke_col));
+    }
+
+    // 2. Each column header & divider
+    for col in &layout.columns {
+        let col_rect = Rect::from_min_max(
+            Pos2::new(head_rect.min.x + col.x_start + 4.0, head_rect.min.y),
+            Pos2::new(head_rect.min.x + col.x_end - 4.0, head_rect.max.y),
+        );
+        let resp = ui.interact(col_rect, Id::new(format!("hdr_{}_{}", col.key, pane_tag)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
         }
 
-        // Right-edge resizer for the last column (e.g. Modified) so user can drag left/right freely
-        let sep_end = column_resizer(ui, t, "resizer_end", pane_tag);
-        if let Some(delta) = sep_end {
-            if let Some(last_col) = order.last() {
-                match last_col.as_str() {
-                    "modified" => state.list_columns.modified_w = (state.list_columns.modified_w + delta).clamp(80.0, 400.0),
-                    "created" => state.list_columns.created_w = (state.list_columns.created_w + delta).clamp(80.0, 400.0),
-                    "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
-                    "size" => state.list_columns.size_w = (state.list_columns.size_w + delta).clamp(60.0, 300.0),
-                    "perm" => state.list_columns.perm_w = (state.list_columns.perm_w + delta).clamp(60.0, 300.0),
-                    "type" => state.list_columns.type_w = (state.list_columns.type_w + delta).clamp(50.0, 250.0),
-                    _ => {}
+        // Left/Right reorder buttons on hover
+        let mut reordered = false;
+        if resp.hovered() && col_rect.width() > 50.0 {
+            let btn_size = Vec2::new(14.0, 14.0);
+            let btn_left_rect = Rect::from_center_size(Pos2::new(col_rect.min.x + 8.0, col_rect.center().y), btn_size);
+            let btn_right_rect = Rect::from_center_size(Pos2::new(col_rect.min.x + 22.0, col_rect.center().y), btn_size);
+
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                if btn_left_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
+                    state.list_columns.move_col_left(&col.key);
+                    reordered = true;
+                    changed = true;
+                } else if btn_right_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
+                    state.list_columns.move_col_right(&col.key);
+                    reordered = true;
+                    changed = true;
                 }
-                changed = true;
             }
+
+            ui.painter().text(btn_left_rect.center(), Align2::CENTER_CENTER, "◀", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
+            ui.painter().text(btn_right_rect.center(), Align2::CENTER_CENTER, "▶", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
         }
-    });
+
+        if resp.clicked() && !reordered {
+            let (new_by, new_asc) = if state.dir.sort_by == col.sort {
+                (col.sort, !state.dir.sort_asc)
+            } else {
+                (col.sort, true)
+            };
+            state.set_sort_for_current_dir(new_by, new_asc);
+            changed = true;
+        }
+
+        let is_active_sort = state.dir.sort_by == col.sort;
+        let lbl_text = if is_active_sort {
+            format!("{} {}", col.label, if state.dir.sort_asc { "↑" } else { "↓" })
+        } else {
+            col.label.clone()
+        };
+        ui.painter().text(
+            Pos2::new(head_rect.min.x + col.x_end - 8.0, head_rect.center().y),
+            Align2::RIGHT_CENTER,
+            lbl_text,
+            FontId::new(t.typography.size_xs, FontFamily::Proportional),
+            if is_active_sort { c.accent() } else { c.text_hint() },
+        );
+
+        // Divider on right edge of column
+        let div_x = head_rect.min.x + col.x_end;
+        let div_rect = Rect::from_min_max(Pos2::new(div_x - 4.0, head_rect.min.y), Pos2::new(div_x + 4.0, head_rect.max.y));
+        let div_resp = ui.interact(div_rect, Id::new(format!("div_hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
+        if div_resp.hovered() || div_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        }
+        if div_resp.dragged() {
+            is_resizing_any = true;
+            let delta = div_resp.drag_delta().x;
+            match col.key.as_str() {
+                "type" => state.list_columns.type_w = (state.list_columns.type_w + delta).clamp(50.0, 300.0),
+                "size" => state.list_columns.size_w = (state.list_columns.size_w + delta).clamp(60.0, 300.0),
+                "perm" => state.list_columns.perm_w = (state.list_columns.perm_w + delta).clamp(60.0, 300.0),
+                "created" => state.list_columns.created_w = (state.list_columns.created_w + delta).clamp(80.0, 400.0),
+                "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
+                "modified" => state.list_columns.modified_w = (state.list_columns.modified_w + delta).clamp(80.0, 400.0),
+                _ => {}
+            }
+            changed = true;
+        }
+        let is_div_active = div_resp.hovered() || div_resp.dragged();
+        let stroke_col = if is_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
+        ui.painter().vline(div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if is_div_active { 2.0 } else { 1.0 }, stroke_col));
+    }
+
+    if is_resizing_any {
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new(format!("is_resizing_column_{}", pane_tag)), true));
+    } else if ui.input(|i| !i.pointer.any_down()) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(Id::new(format!("is_resizing_column_{}", pane_tag))));
+    }
 
     if changed {
         state.save_list_columns();
@@ -2134,108 +2265,6 @@ fn list_headers_with_width(ui: &mut Ui, t: &AexTheme, state: &mut AppState, w: f
         head_rect.bottom(),
         Stroke::new(1.0_f32, c.border()),
     );
-}
-
-fn column_resizer(ui: &mut Ui, t: &AexTheme, id_str: &str, pane_tag: &str) -> Option<f32> {
-    let c = &t.colors;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(8.0, 24.0), Sense::click_and_drag());
-    let is_active = resp.hovered() || resp.dragged();
-
-    // Görünür, belirgin ayırıcı çizgi: normalde hafif sınır rengi, hover/drag durumunda parlak accent rengi
-    let line_col = if is_active {
-        c.accent()
-    } else {
-        Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 160)
-    };
-    let line_w = if is_active { 2.5_f32 } else { 1.5_f32 };
-
-    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(line_w, line_col));
-
-    if is_active {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        ui.ctx().data_mut(|d| d.insert_temp(Id::new(format!("is_resizing_column_{}", pane_tag)), true));
-    } else if ui.input(|i| !i.pointer.any_down()) {
-        ui.ctx().data_mut(|d| d.remove::<bool>(Id::new(format!("is_resizing_column_{}", pane_tag))));
-    }
-    if resp.dragged() {
-        Some(resp.drag_delta().x)
-    } else {
-        None
-    }
-}
-
-fn sort_header(
-    ui: &mut Ui,
-    t: &AexTheme,
-    state: &mut AppState,
-    label: &str,
-    sort: crate::state::SortBy,
-    width: f32,
-    align: Align2,
-    col_key: Option<&str>,
-) -> bool {
-    let c = &t.colors;
-    let is_active = state.dir.sort_by == sort;
-    let mut order_changed = false;
-
-    let text = if is_active {
-        format!("{} {}", label, if state.dir.sort_asc { "↑" } else { "↓" })
-    } else {
-        label.to_string()
-    };
-
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(20.0), 24.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 10));
-    }
-
-    let pos = match align {
-        Align2::LEFT_CENTER => Pos2::new(rect.min.x + 2.0, rect.center().y),
-        Align2::RIGHT_CENTER => Pos2::new(rect.max.x - 2.0, rect.center().y),
-        _ => rect.center(),
-    };
-
-    ui.painter().text(
-        pos,
-        align,
-        text,
-        FontId::new(t.typography.size_xs, FontFamily::Proportional),
-        if is_active { c.accent() } else { c.text_hint() },
-    );
-
-    // Left/Right reorder buttons on hover for custom columns
-    if let Some(col) = col_key {
-        if resp.hovered() && rect.width() > 50.0 {
-            let btn_size = Vec2::new(14.0, 14.0);
-            let btn_left_rect = Rect::from_center_size(Pos2::new(rect.min.x + 10.0, rect.center().y), btn_size);
-            let btn_right_rect = Rect::from_center_size(Pos2::new(rect.min.x + 26.0, rect.center().y), btn_size);
-
-            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                if btn_left_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
-                    state.list_columns.move_col_left(col);
-                    order_changed = true;
-                } else if btn_right_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
-                    state.list_columns.move_col_right(col);
-                    order_changed = true;
-                }
-            }
-
-            ui.painter().text(btn_left_rect.center(), Align2::CENTER_CENTER, "◀", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
-            ui.painter().text(btn_right_rect.center(), Align2::CENTER_CENTER, "▶", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
-        }
-    }
-
-    if resp.clicked() && !order_changed {
-        if is_active {
-            state.dir.sort_asc = !state.dir.sort_asc;
-        } else {
-            state.dir.sort_by = sort;
-            state.dir.sort_asc = true;
-        }
-        state.dir.sort();
-    }
-
-    order_changed
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2878,18 +2907,7 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
             // Root korumalı veya erişim engelli dosya
             if crate::backend::fs_ops::get_root_password().is_some() {
                 if let Ok(readable_path) = crate::backend::fs_ops::make_file_readable_for_user(&entry.path, None) {
-                    if is_video || is_audio {
-                        state.selection.select_only(entry.path.clone());
-                        if state.panels.active != crate::state::ActivePanel::Preview {
-                            state.panels.open_preview();
-                        }
-                        state.media_player.play(readable_path, is_video);
-                    } else {
-                        std::process::Command::new("xdg-open")
-                            .arg(&readable_path)
-                            .spawn()
-                            .ok();
-                    }
+                    let _ = crate::backend::open_with::open_file_smart(&readable_path);
                     return;
                 }
             }
@@ -2921,30 +2939,15 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
                 cmd.args(["-s", &serial, "pull", &dev_path, &local_str]);
                 if let Ok(out) = cmd.output() {
                     if out.status.success() {
-                        if is_video || is_audio {
-                            state.selection.select_only(entry.path.clone());
-                            if state.panels.active != crate::state::ActivePanel::Preview {
-                                state.panels.open_preview();
-                            }
-                            state.media_player.play(local_str, is_video);
-                        } else {
-                            std::process::Command::new("xdg-open")
-                                .arg(&local_str)
-                                .spawn()
-                                .ok();
-                        }
+                        let _ = crate::backend::open_with::open_file_smart(&local_str);
                     } else {
                         state.notify.error("Telefondan dosya açılamadı (ADB pull başarısız)".into());
                     }
                 }
             }
         } else if is_video || is_audio {
-            // Panel içinde doğrudan oynat!
-            state.selection.select_only(entry.path.clone());
-            if state.panels.active != crate::state::ActivePanel::Preview {
-                state.panels.open_preview();
-            }
-            state.media_player.play(entry.path.clone(), is_video);
+            // Çift tıklandığında sistemin varsayılan medya oynatıcısıyla aç (mpv, vlc vb.)
+            let _ = crate::backend::open_with::open_file_smart(&entry.path);
         } else if is_windows {
             // Windows çalıştırılabilir dosyalarını Wine ile doğrudan arka planda çalıştır (terminal açmadan!)
             let path_clone = entry.path.clone();
@@ -2970,11 +2973,8 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
             });
             state.notify.info(format!("Başlatıldı: {}", entry.name));
         } else {
-            // Diğer dosyaları xdg-open ile aç
-            std::process::Command::new("xdg-open")
-                .arg(&entry.path)
-                .spawn()
-                .ok();
+            // Diğer dosyaları akıllı varsayılan / xdg-open ile aç
+            let _ = crate::backend::open_with::open_file_smart(&entry.path);
         }
     }
 }

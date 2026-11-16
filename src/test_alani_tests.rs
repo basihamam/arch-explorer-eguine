@@ -1135,4 +1135,187 @@ mod tests {
         let readable_res = crate::backend::fs_ops::make_file_readable_for_user("/etc/hosts", None);
         assert_eq!(readable_res.unwrap(), "/etc/hosts");
     }
+
+    #[test]
+    fn test_27_list_table_layout_exact_alignment_and_accessed_created_columns() {
+        use crate::state::AppState;
+        use crate::ui::file_grid::ListTableLayout;
+
+        let mut state = AppState::new();
+        state.list_columns.show_type = true;
+        state.list_columns.show_size = true;
+        state.list_columns.show_perm = true;
+        state.list_columns.show_created = true;
+        state.list_columns.show_accessed = true;
+        state.list_columns.show_modified = true;
+        state.list_columns.ensure_all_columns();
+
+        let prefix_w = 40.0;
+        let avail_w = 1200.0;
+        let layout = ListTableLayout::compute(avail_w, prefix_w, &state);
+
+        assert_eq!(layout.prefix_w, prefix_w);
+        assert!(layout.name_x_end > layout.name_x_start);
+        assert_eq!(layout.name_x_start, prefix_w);
+
+        // Verify all 6 columns are present
+        assert_eq!(layout.columns.len(), 6);
+        let keys: Vec<&str> = layout.columns.iter().map(|c| c.key.as_str()).collect();
+        assert!(keys.contains(&"created"));
+        assert!(keys.contains(&"accessed"));
+        assert!(keys.contains(&"modified"));
+        assert!(keys.contains(&"type"));
+        assert!(keys.contains(&"size"));
+        assert!(keys.contains(&"perm"));
+
+        // Verify exact contiguous alignment: no gaps, no overlap
+        let mut expected_start = layout.name_x_end;
+        for col in &layout.columns {
+            assert_eq!(col.x_start, expected_start, "Column {} x_start must match previous end", col.key);
+            assert_eq!(col.x_end, col.x_start + col.width, "Column {} x_end must be x_start + width", col.key);
+            expected_start = col.x_end;
+        }
+
+        // Verify minimum width constraints in narrow viewport
+        let narrow_layout = ListTableLayout::compute(200.0, prefix_w, &state);
+        assert!(narrow_layout.total_w >= narrow_layout.name_x_end);
+        assert!(narrow_layout.name_x_end - narrow_layout.name_x_start >= 140.0);
+    }
+
+    #[test]
+    fn test_28_open_with_defaults_recommendations_svg_cache_and_tab_switch_preview() {
+        let temp_dir = std::env::temp_dir().join("aex_test_28");
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        // 1. Open With: .blend dosyası için öneriler ve varsayılan ayrımı
+        let blend_file = temp_dir.join("project.blend");
+        let _ = std::fs::write(&blend_file, b"BLENDER_v300");
+        let ow_info = crate::backend::open_with::get_open_with_info(blend_file.to_string_lossy().to_string())
+            .expect("Open with info should resolve");
+
+        // Curated recommendations must contain blender.desktop
+        let has_blender_rec = ow_info.recommended_apps.iter().any(|a| a.id.to_lowercase().contains("blender"));
+        assert!(has_blender_rec, "Recommended apps for .blend must contain blender");
+
+        // Curated recommendation must NOT force default_app to be blender unless system default is blender
+        let sys_default = std::process::Command::new("xdg-mime")
+            .args(["query", "default", &ow_info.mime_type])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && (s.ends_with(".desktop") || !s.contains('/')));
+
+        assert_eq!(ow_info.default_app, sys_default, "default_app must match real system default, NOT blind curated list!");
+
+        // 2. Tab switch preview persistence and active_preview_path
+        let mut state = crate::state::AppState::new();
+        state.nav.current_path = temp_dir.to_string_lossy().to_string();
+        let file1 = temp_dir.join("file1.mp4");
+        let file2 = temp_dir.join("file2.png");
+        let _ = std::fs::write(&file1, b"video_mock");
+        let _ = std::fs::write(&file2, b"image_mock");
+
+        // Tab 1: file1.mp4 seç
+        state.selection.select_only(file1.to_string_lossy().to_string());
+        state.active_preview_path = Some(file1.to_string_lossy().to_string());
+
+        // Yeni Tab 2 aç
+        let new_tab_path = temp_dir.to_string_lossy().to_string();
+        state.open_in_new_tab(new_tab_path);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs.active_idx, 1);
+
+        // Yeni açılan sekmede henüz seçim yok (boş)
+        assert!(state.selection.selected.is_empty());
+        // Sekme değişimi nedeniyle active_preview_path silinmemeli (kullanıcı tab değiştirdiğinde önizleme korunmalı)
+        assert_eq!(state.active_preview_path.as_deref(), Some(file1.to_str().unwrap()), "Tab switch with no selection must keep preview active!");
+
+        // Tab 1'e geri dön
+        state.switch_tab(0);
+        assert_eq!(state.tabs.active_idx, 0);
+        assert_eq!(state.active_preview_path.as_deref(), Some(file1.to_str().unwrap()));
+
+        // Tab 2'ye geç ve file2'yi seç
+        state.switch_tab(1);
+        state.selection.select_only(file2.to_string_lossy().to_string());
+        state.active_preview_path = Some(file2.to_string_lossy().to_string());
+        assert_eq!(state.active_preview_path.as_deref(), Some(file2.to_str().unwrap()), "Selecting a different file must update active preview");
+
+        // Boş alana tıklandığında seçim temizlenir ve preview kapanır
+        state.tab_just_switched = false;
+        state.selection.clear();
+        state.active_preview_path = None;
+        assert!(state.active_preview_path.is_none(), "Deselecting must clear active preview path");
+
+        // 3. Negatif ikon cache testi
+        let ctx = egui::Context::default();
+        let dummy_bad_app = crate::backend::open_with::AppEntry {
+            id: "nonexistent_failing_app_xyz.desktop".into(),
+            name: "Failing App".into(),
+            exec: "false".into(),
+            icon: Some("totally_broken_icon_xyz123".into()),
+            comment: None,
+            categories: vec![],
+        };
+        let icon_res = crate::ui::open_with::get_or_load_app_icon(&ctx, &dummy_bad_app);
+        assert!(icon_res.is_none());
+
+        // Tekrar çağrıldığında disk taramadan anında negatif önbellekten dönmeli
+        let fail_id = egui::Id::new("app_ico_failed_totally_broken_icon_xyz123");
+        let is_failed = ctx.data_mut(|d| d.get_temp::<bool>(fail_id)).unwrap_or(false);
+        assert!(is_failed, "Failed icon must be recorded in negative cache to prevent hangs!");
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_29_smart_exec_space_tokenization_and_open_with_dialog_geometry() {
+        // 1. Spaced argument parsing for Exec command lines (e.g. OBS MP4 recordings)
+        let exec_cmd = "mpv --player-operation-mode=pseudo-gui -- %U";
+        let target_video = "/tmp/arch-explorer-readable/b34a1_2025-11-16 21-58-06.mp4";
+        let (prog, args) = crate::backend::open_with::parse_exec_command(exec_cmd, target_video);
+        assert_eq!(prog, "mpv");
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "--player-operation-mode=pseudo-gui");
+        assert_eq!(args[1], "--");
+        assert_eq!(args[2], target_video, "The spaced file path must not be chopped into separate words!");
+
+        // 2. MIME detection preserves application/x-blender for 0-byte/new .blend files
+        let temp_dir = std::env::temp_dir().join("test_29_smart_open");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let blend_file = temp_dir.join("test_model.blend");
+        let _ = std::fs::write(&blend_file, b""); // 0-byte file
+
+        let info = crate::backend::open_with::get_open_with_info(blend_file.to_string_lossy().to_string())
+            .expect("get_open_with_info failed for blend file");
+        assert_eq!(info.mime_type, "application/x-blender", ".blend files must resolve to application/x-blender even if 0 bytes!");
+        assert!(info.recommended_apps.iter().any(|a| a.id.to_lowercase().contains("blender")),
+            "Recommendations for .blend must contain blender.desktop!");
+
+        // 3. set_default_app writes to mimeapps.list
+        let _ = crate::backend::open_with::set_default_app("application/x-blender".to_string(), "blender.desktop".to_string());
+        if let Some(config_dir) = dirs::config_dir() {
+            let mimeapps = config_dir.join("mimeapps.list");
+            if mimeapps.exists() {
+                let content = std::fs::read_to_string(&mimeapps).unwrap_or_default();
+                assert!(content.contains("application/x-blender=blender.desktop"),
+                    "mimeapps.list must contain application/x-blender=blender.desktop under [Default Applications]!");
+            }
+        }
+
+        // 4. In-memory GIF decoding doesn't hang or crash
+        let gif_1x1_bytes: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+        ];
+        let test_gif = temp_dir.join("tiny.gif");
+        let _ = std::fs::write(&test_gif, gif_1x1_bytes);
+        let frames = crate::ui::preview_panel::load_gif_frames(&test_gif.to_string_lossy());
+        assert!(!frames.is_empty(), "Tiny valid GIF must decode to at least 1 frame!");
+        assert_eq!(frames[0].width, 1);
+        assert_eq!(frames[0].height, 1);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }

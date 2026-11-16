@@ -35,12 +35,14 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
 
     let pw = 520.0_f32;
     let ph = 540.0_f32;
-    let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
+
+    let actual_rect_id = Id::new(format!("ow_actual_dialog_rect_{}", path));
+    let last_actual_rect: Option<Rect> = ctx.data_mut(|d| d.get_temp(actual_rect_id));
 
     // ── Semi-transparent backdrop ─────────────────────────────────────────────
     egui::Area::new(Id::new("ow_backdrop"))
         .fixed_pos(screen.min)
-        .order(Order::Background)
+        .order(Order::Foreground)
         .show(ctx, |ui| {
             ui.painter().rect_filled(
                 screen,
@@ -49,16 +51,20 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
             );
             let r = ui.allocate_rect(screen, Sense::click());
             let click_pos = ctx.input(|i| i.pointer.interact_pos());
-            if r.clicked() && click_pos.map(|p| !d_rect.contains(p) && p.y > 36.0).unwrap_or(false) {
+            let clicked_inside = match (click_pos, last_actual_rect) {
+                (Some(p), Some(rect)) => rect.contains(p),
+                _ => false,
+            };
+            if r.clicked() && !clicked_inside && click_pos.map(|p| p.y > 36.0).unwrap_or(false) {
                 state.panels.close();
             }
         });
 
     // ── Persistent/Cached UI state ────────────────────────────────────────────
-    let q_id      = Id::new("ow_search_query");
-    let sel_id    = Id::new("ow_selected_id");
-    let cmd_id    = Id::new("ow_custom_cmd");
-    let cache_id  = Id::new("ow_cached_info");
+    let q_id      = Id::new(format!("ow_search_query_{}", path));
+    let sel_id    = Id::new(format!("ow_selected_id_{}", path));
+    let cmd_id    = Id::new(format!("ow_custom_cmd_{}", path));
+    let cache_id  = Id::new(format!("ow_cached_info_{}", path));
     let apps_id   = Id::new("ow_all_apps_cache");
 
     let mut search_q: String = ctx.data_mut(|d| d.get_temp(q_id).unwrap_or_default());
@@ -66,23 +72,24 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
     let mut custom_cmd: String = ctx.data_mut(|d| d.get_temp(cmd_id).unwrap_or_default());
 
     // Cache OpenWithInfo per file path to avoid querying xdg-mime on every frame
-    let cached_info: Option<(String, OpenWithInfo)> = ctx.data_mut(|d| d.get_temp(cache_id));
+    let cached_info: Option<OpenWithInfo> = ctx.data_mut(|d| d.get_temp(cache_id));
     let info = match cached_info {
-        Some((ref p, ref inf)) if p == path => inf.clone(),
+        Some(ref inf) => inf.clone(),
         _ => {
             match crate::backend::open_with::get_open_with_info(path.to_string()) {
                 Ok(inf) => {
-                    ctx.data_mut(|d| d.insert_temp(cache_id, (path.to_string(), inf.clone())));
+                    ctx.data_mut(|d| d.insert_temp(cache_id, inf.clone()));
                     if selected_id.is_none() {
-                        selected_id = inf.default_app.clone().or_else(|| inf.apps.first().map(|a| a.id.clone()));
+                        selected_id = inf.default_app.clone();
                     }
                     inf
                 }
-                Err(e) => {
+                Err(_) => {
                     OpenWithInfo {
                         mime_type: "application/octet-stream".into(),
                         default_app: None,
                         apps: vec![],
+                        recommended_apps: vec![],
                     }
                 }
             }
@@ -98,9 +105,6 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
         })
     });
 
-    let pw = 520.0_f32;
-    let ph = 540.0_f32;
-
     let panel_fill = if t.effects.glass_panels {
         Color32::from_rgba_unmultiplied(
             c.bg_mantle().r(),
@@ -112,11 +116,11 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
         c.bg_mantle()
     };
 
-    egui::Area::new(Id::new("ow_dialog"))
+    let dialog_area_resp = egui::Area::new(Id::new("ow_dialog"))
         .fixed_pos(Pos2::new(screen.center().x - pw / 2.0, (screen.center().y - ph / 2.0).max(20.0)))
         .order(Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame {
+            let frame_resp = egui::Frame {
                 fill: panel_fill,
                 rounding: Rounding::same(14.0),
                 stroke: Stroke::new(1.0_f32, c.border()),
@@ -201,22 +205,35 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
 
                 // Partition apps
                 let mut default_app_entry: Option<AppEntry> = None;
-                let mut recommended_apps: Vec<AppEntry> = vec![];
-                let mut other_apps: Vec<AppEntry> = vec![];
-
-                for app in &info.apps {
-                    if Some(&app.id) == info.default_app.as_ref() {
+                if let Some(ref def_id) = info.default_app {
+                    if let Some(app) = info.apps.iter().find(|a| a.id.eq_ignore_ascii_case(def_id))
+                        .or_else(|| all_desktop_apps.iter().find(|a| a.id.eq_ignore_ascii_case(def_id))) {
                         default_app_entry = Some(app.clone());
-                    } else {
-                        recommended_apps.push(app.clone());
                     }
                 }
 
-                let rec_ids: std::collections::HashSet<String> = recommended_apps.iter().map(|a| a.id.clone()).collect();
-                let def_id = default_app_entry.as_ref().map(|a| a.id.clone());
+                let mut recommended_apps: Vec<AppEntry> = info.recommended_apps.clone();
+                // Varsayılan uygulama zaten DEFAULT sekmesinde çıkacağı için önerilerden çıkar
+                if let Some(ref def) = default_app_entry {
+                    recommended_apps.retain(|a| !a.id.eq_ignore_ascii_case(&def.id));
+                }
 
+                let mut other_apps: Vec<AppEntry> = vec![];
+                let rec_ids: std::collections::HashSet<String> = recommended_apps.iter().map(|a| a.id.to_lowercase()).collect();
+                let def_id = default_app_entry.as_ref().map(|a| a.id.to_lowercase());
+
+                // Önce mime ile ilişkili diğer uygulamalar
+                for app in &info.apps {
+                    let id_lower = app.id.to_lowercase();
+                    if !rec_ids.contains(&id_lower) && def_id.as_deref() != Some(&id_lower) {
+                        other_apps.push(app.clone());
+                    }
+                }
+
+                // Sonra tüm masaüstü uygulamaları
                 for app in &all_desktop_apps {
-                    if !rec_ids.contains(&app.id) && def_id.as_ref() != Some(&app.id) {
+                    let id_lower = app.id.to_lowercase();
+                    if !rec_ids.contains(&id_lower) && def_id.as_deref() != Some(&id_lower) && !other_apps.iter().any(|a| a.id.eq_ignore_ascii_case(&app.id)) {
                         other_apps.push(app.clone());
                     }
                 }
@@ -235,10 +252,12 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                         if let Some(ref def_app) = default_app_entry {
                             if search_lower.is_empty() || def_app.name.to_lowercase().contains(&search_lower) {
                                 ui.add_space(4.0);
-                                section_tag(ui, t, "DEFAULT");
-                                if render_app_row(ui, t, def_app, &mut selected_id, &mut custom_cmd, true) {
-                                    triggered_open = true;
-                                }
+                                section_tag(ui, t, "VARSAYILAN UYGULAMA (DEFAULT)");
+                                ui.push_id(format!("ow_def_{}", def_app.id), |ui| {
+                                    if render_app_row(ui, t, def_app, &mut selected_id, &mut custom_cmd, true) {
+                                        triggered_open = true;
+                                    }
+                                });
                             }
                         }
 
@@ -248,11 +267,13 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                             .collect();
                         if !filtered_rec.is_empty() {
                             ui.add_space(4.0);
-                            section_tag(ui, t, "RECOMMENDED");
+                            section_tag(ui, t, "ÖNERİLEN UYGULAMALAR (RECOMMENDED)");
                             for app in filtered_rec {
-                                if render_app_row(ui, t, app, &mut selected_id, &mut custom_cmd, false) {
-                                    triggered_open = true;
-                                }
+                                ui.push_id(format!("ow_rec_{}", app.id), |ui| {
+                                    if render_app_row(ui, t, app, &mut selected_id, &mut custom_cmd, false) {
+                                        triggered_open = true;
+                                    }
+                                });
                             }
                         }
 
@@ -262,11 +283,13 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                             .collect();
                         if !filtered_other.is_empty() {
                             ui.add_space(4.0);
-                            section_tag(ui, t, "OTHER APPLICATIONS");
+                            section_tag(ui, t, "DİĞER UYGULAMALAR (OTHER APPLICATIONS)");
                             for app in filtered_other {
-                                if render_app_row(ui, t, app, &mut selected_id, &mut custom_cmd, false) {
-                                    triggered_open = true;
-                                }
+                                ui.push_id(format!("ow_oth_{}", app.id), |ui| {
+                                    if render_app_row(ui, t, app, &mut selected_id, &mut custom_cmd, false) {
+                                        triggered_open = true;
+                                    }
+                                });
                             }
                         }
 
@@ -286,9 +309,11 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                     comment: Some(cmd.description.clone()),
                                     categories: vec!["Custom".into()],
                                 };
-                                if render_app_row(ui, t, &app_equiv, &mut selected_id, &mut custom_cmd, false) {
-                                    triggered_open = true;
-                                }
+                                ui.push_id(format!("ow_cmd_{}", cmd.id), |ui| {
+                                    if render_app_row(ui, t, &app_equiv, &mut selected_id, &mut custom_cmd, false) {
+                                        triggered_open = true;
+                                    }
+                                });
                             }
                         }
                     });
@@ -345,7 +370,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                     ).clicked() {
                         crate::backend::open_with::reset_default_for_mime(info.mime_type.clone()).ok();
                         state.notify.success("Sistem varsayılanına sıfırlandı".to_string());
-                        ctx.data_mut(|d| d.remove::<(String, OpenWithInfo)>(cache_id));
+                        ctx.data_mut(|d| d.remove::<OpenWithInfo>(cache_id));
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -359,6 +384,21 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                         );
 
                         if open_btn.clicked() || triggered_open {
+                            if !path.starts_with("adb://") && std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                                let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+                                state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                                    title: format!("Dosyayı Aç: {}", fname),
+                                    cmd: "sh".to_string(),
+                                    args: vec![],
+                                    reload: false,
+                                    auth_type: Some(format!("file_open:{}", path)),
+                                    step: 1,
+                                });
+                                state.pending_root_wrong = false;
+                                state.panels.close();
+                                return;
+                            }
+
                             if !custom_cmd.trim().is_empty() {
                                 crate::backend::open_with::open_with_exec(path.to_string(), custom_cmd.trim().to_string()).ok();
                                 state.panels.close();
@@ -388,8 +428,8 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                         ).clicked() {
                             if let Some(ref sel) = selected_id {
                                 crate::backend::open_with::set_default_app(info.mime_type.clone(), sel.clone()).ok();
-                                state.notify.success("Varsayılan uygulama ayarlandı".to_string());
-                                ctx.data_mut(|d| d.remove::<(String, OpenWithInfo)>(cache_id));
+                                state.notify.success(format!("Varsayılan yapıldı: {}", sel));
+                                ctx.data_mut(|d| d.remove::<OpenWithInfo>(cache_id));
                             }
                         }
 
@@ -404,10 +444,11 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                     });
                 });
             });
+            frame_resp.response.rect
         });
 
-    // Save temporary state
     ctx.data_mut(|d| {
+        d.insert_temp(actual_rect_id, dialog_area_resp.inner);
         d.insert_temp(q_id, search_q);
         d.insert_temp(sel_id, selected_id);
         d.insert_temp(cmd_id, custom_cmd);
@@ -429,21 +470,52 @@ fn section_tag(ui: &mut Ui, t: &AexTheme, title: &str) {
 
 pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHandle> {
     let icon_name = app.icon.as_deref().unwrap_or(&app.id);
+    let fail_id = Id::new(format!("app_ico_failed_{}", icon_name));
+    if ctx.data_mut(|d| d.get_temp::<bool>(fail_id)).unwrap_or(false) {
+        return None;
+    }
+
     let tex_id = Id::new(format!("app_ico_tex_{}", icon_name));
     if let Some(h) = ctx.data_mut(|d| d.get_temp::<TextureHandle>(tex_id)) {
         return Some(h);
     }
 
-    let icon_path = crate::backend::open_with::find_app_icon(icon_name)?;
+    let icon_path = match crate::backend::open_with::find_app_icon(icon_name) {
+        Some(p) => p,
+        None => {
+            ctx.data_mut(|d| d.insert_temp(fail_id, true));
+            return None;
+        }
+    };
     let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let bytes = std::fs::read(&icon_path).ok()?;
+    let bytes = match std::fs::read(&icon_path) {
+        Ok(b) => b,
+        Err(_) => {
+            ctx.data_mut(|d| d.insert_temp(fail_id, true));
+            return None;
+        }
+    };
 
     let color_img = if ext == "svg" {
-        egui_extras::image::load_svg_bytes(&bytes).ok()?
+        match egui_extras::image::load_svg_bytes(&bytes) {
+            Ok(img) => img,
+            Err(_) => {
+                ctx.data_mut(|d| d.insert_temp(fail_id, true));
+                return None;
+            }
+        }
     } else {
-        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw())
+        match image::load_from_memory(&bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
+            }
+            Err(_) => {
+                ctx.data_mut(|d| d.insert_temp(fail_id, true));
+                return None;
+            }
+        }
     };
 
     let handle = ctx.load_texture(
@@ -465,13 +537,20 @@ fn render_app_row(
 ) -> bool {
     let c = &t.colors;
     let s = &t.shape;
-    let is_sel = selected_id.as_deref() == Some(&app.id);
 
     let row_h = 42.0_f32;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
 
+    if resp.clicked() {
+        *selected_id = Some(app.id.clone());
+        custom_cmd.clear();
+        ui.ctx().request_repaint();
+    }
+
+    let is_sel = selected_id.as_deref() == Some(&app.id);
+
     let bg = if is_sel {
-        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 35)
+        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 65)
     } else if resp.hovered() {
         c.bg_surface0()
     } else {
@@ -480,10 +559,25 @@ fn render_app_row(
 
     ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
 
+    if is_sel {
+        // Belirgin parlama / seçili vurgusu (glow accent border)
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(s.radius_sm),
+            Stroke::new(1.8, c.accent()),
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(s.radius_sm),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 80)),
+        );
+    }
+
     if is_default {
         // Subtle accent bar on the left
-        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 6.0), Vec2::new(2.5, rect.height() - 12.0));
-        ui.painter().rect_filled(bar, Rounding::same(1.0), c.accent());
+        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, rect.height() - 12.0));
+        ui.painter().rect_filled(bar, Rounding::same(1.5), c.accent());
     }
 
     // Avatar or real Icon
@@ -542,24 +636,19 @@ fn render_app_row(
             FontId::new(14.0, FontFamily::Proportional),
             c.accent(),
         );
-        right_x -= 16.0;
+        right_x -= 18.0;
     }
 
     if is_default {
-        let badge_rect = Rect::from_center_size(Pos2::new(right_x - 18.0, rect.center().y), Vec2::new(36.0, 14.0));
+        let badge_rect = Rect::from_center_size(Pos2::new(right_x - 22.0, rect.center().y), Vec2::new(48.0, 16.0));
         ui.painter().rect_filled(badge_rect, Rounding::same(3.0), c.accent());
         ui.painter().text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
-            "default",
+            "Varsayılan",
             FontId::new(8.0, FontFamily::Proportional),
             Color32::WHITE,
         );
-    }
-
-    if resp.clicked() {
-        *selected_id = Some(app.id.clone());
-        custom_cmd.clear();
     }
 
     resp.double_clicked()

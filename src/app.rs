@@ -1071,18 +1071,9 @@ impl ArchExplorer {
                     self.state.root_auth_loading = false;
                 }
                 BackendMsg::FileMadeReadableAndOpen { path, readable_path } => {
-                    let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                    let is_video = matches!(ext.as_str(), "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
-                    let is_audio = matches!(ext.as_str(), "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
-                    if is_video || is_audio {
-                        self.state.selection.select_only(path.clone());
-                        if self.state.panels.active != crate::state::ActivePanel::Preview {
-                            self.state.panels.open_preview();
-                        }
-                        self.state.media_player.play(readable_path, is_video);
-                    } else {
-                        std::process::Command::new("xdg-open").arg(&readable_path).spawn().ok();
-                    }
+                    self.state.selection.select_only(path.clone());
+                    self.state.active_preview_path = Some(path.clone());
+                    let _ = crate::backend::open_with::open_file_smart(&readable_path);
                 }
                 BackendMsg::PreviewLoaded { path, result } => {
                     if self.state.preview_loading.as_deref() == Some(&path) {
@@ -1369,18 +1360,9 @@ impl ArchExplorer {
                 sw.state.root_auth_loading = false;
             }
             BackendMsg::FileMadeReadableAndOpen { path, readable_path } => {
-                let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                let is_video = matches!(ext.as_str(), "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
-                let is_audio = matches!(ext.as_str(), "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
-                if is_video || is_audio {
-                    sw.state.selection.select_only(path.clone());
-                    if sw.state.panels.active != crate::state::ActivePanel::Preview {
-                        sw.state.panels.open_preview();
-                    }
-                    sw.state.media_player.play(readable_path, is_video);
-                } else {
-                    std::process::Command::new("xdg-open").arg(&readable_path).spawn().ok();
-                }
+                sw.state.selection.select_only(path.clone());
+                sw.state.active_preview_path = Some(path.clone());
+                let _ = crate::backend::open_with::open_file_smart(&readable_path);
             }
             BackendMsg::PreviewLoaded { path, result } => {
                 if sw.state.preview_loading.as_deref() == Some(&path) {
@@ -2305,6 +2287,20 @@ impl ArchExplorer {
         let sel_paths = state.selected_paths();
         let sel_changed = sel_paths != state.selection_prev;
 
+        if sel_changed {
+            if state.tab_just_switched {
+                // Sekme değişiminde önizleme KESİNLİKLE yeniden yüklenmez veya değiştirilmez!
+                // Önizleme sadece kullanıcı dosya ızgarasından farklı bir öğe seçtiğinde veya seçimi kaldırdığında değişir.
+            } else if sel_paths.len() == 1 {
+                state.active_preview_path = Some(sel_paths[0].clone());
+            } else if sel_paths.is_empty() {
+                state.active_preview_path = None;
+            } else {
+                state.active_preview_path = None;
+            }
+        }
+        state.tab_just_switched = false;
+
         if !state.is_rubber_banding {
             match state.preview_mode {
                 crate::state::PreviewBehaviorMode::AlwaysOpen => {
@@ -2367,8 +2363,8 @@ impl ArchExplorer {
                 state.media_player.stop();
             }
         } else if let Some(ref current_media) = state.media_player.current_path.clone() {
-            let cur_selected = state.selected_paths();
-            if cur_selected.len() != 1 || cur_selected[0] != *current_media {
+            let active_target = state.active_preview_path.as_ref();
+            if active_target.map(|s| s.as_str()) != Some(current_media.as_str()) {
                 state.media_player.stop();
             }
         }

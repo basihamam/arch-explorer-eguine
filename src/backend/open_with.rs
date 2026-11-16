@@ -20,6 +20,7 @@ pub struct OpenWithInfo {
     pub mime_type: String,
     pub default_app: Option<String>,
     pub apps: Vec<AppEntry>,
+    pub recommended_apps: Vec<AppEntry>,
 }
 
 fn app_dirs() -> Vec<PathBuf> {
@@ -165,42 +166,102 @@ pub fn get_open_with_info(path: String) -> Result<OpenWithInfo, String> {
     // 1. Önce dosya uzantısından anında tespit et (process spawn etmeden 0ms)
     let p = Path::new(&path);
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let mime = if matches!(ext.as_str(), "exe" | "msi" | "bat" | "cmd") {
-        "application/x-ms-dos-executable".to_string()
-    } else {
-        mime_guess::from_path(p)
-            .first()
-            .map(|m| m.to_string())
-            .or_else(|| {
-                // Sadece uzantısız dosyalarda xdg-mime fallback'i çalıştır
-                let out = Command::new("xdg-mime").args(["query", "filetype", &path]).output().ok()?;
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if s.is_empty() { None } else { Some(s) }
-            })
-            .unwrap_or_else(|| "application/octet-stream".to_string())
+    let mime = match ext.as_str() {
+        "exe" | "msi" | "bat" | "cmd" => "application/x-ms-dos-executable".to_string(),
+        "blend" => "application/x-blender".to_string(),
+        "kra" => "application/x-krita".to_string(),
+        "ase" | "aseprite" => "image/x-aseprite".to_string(),
+        "stl" => "model/stl".to_string(),
+        "obj" => "model/obj".to_string(),
+        "fbx" => "application/octet-stream".to_string(),
+        "gltf" => "model/gltf+json".to_string(),
+        "glb" => "model/gltf-binary".to_string(),
+        "dae" => "model/vnd.collada+xml".to_string(),
+        "psd" => "image/vnd.adobe.photoshop".to_string(),
+        "xcf" => "image/x-xcf".to_string(),
+        "svg" => "image/svg+xml".to_string(),
+        "epub" => "application/epub+zip".to_string(),
+        "cbz" => "application/vnd.comicbook+zip".to_string(),
+        "cbr" => "application/vnd.comicbook-rar".to_string(),
+        "torrent" => "application/x-bittorrent".to_string(),
+        "kdbx" => "application/x-keepass2".to_string(),
+        _ => {
+            mime_guess::from_path(p)
+                .first()
+                .map(|m| m.to_string())
+                .or_else(|| {
+                    // Sadece uzantısız dosyalarda xdg-mime fallback'i çalıştır
+                    let out = Command::new("xdg-mime").args(["query", "filetype", &path]).output().ok()?;
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if s.is_empty() || s == "inode/x-empty" { None } else { Some(s) }
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string())
+        }
     };
 
     let index = get_cached_mime_index();
-    let mut apps = index.get(&mime).cloned().unwrap_or_default();
+    let apps = index.get(&mime).cloned().unwrap_or_default();
 
-    // Akıllı ve küratörlü uygulama önerileri (sistemi değiştirmeden en uygun uygulamaları başa al)
+    // Gerçek sistem varsayılanını bul (xdg-mime query default <mime> veya mimeapps.list)
+    let default_app = {
+        let mut def = None;
+        if let Ok(out) = Command::new("xdg-mime").args(["query", "default", &mime]).output() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() && (s.ends_with(".desktop") || !s.contains('/')) {
+                def = Some(s);
+            }
+        }
+        if def.is_none() {
+            if let Some(config_dir) = dirs::config_dir() {
+                let mimeapps = config_dir.join("mimeapps.list");
+                if let Ok(content) = fs::read_to_string(mimeapps) {
+                    let mut in_defaults = false;
+                    for line in content.lines() {
+                        let l = line.trim();
+                        if l == "[Default Applications]" {
+                            in_defaults = true;
+                            continue;
+                        } else if l.starts_with('[') {
+                            in_defaults = false;
+                        }
+                        if in_defaults && l.starts_with(&format!("{}=", mime)) {
+                            if let Some(val) = l.split('=').nth(1) {
+                                let first = val.split(';').next().unwrap_or("").trim();
+                                if !first.is_empty() {
+                                    def = Some(first.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        def
+    };
+
+    // Akıllı ve küratörlü uygulama önerileri (asla default'un üstüne yazmaz, ayrı bir öneri listesi sunar)
+    let mut recommended_apps = Vec::new();
     let curated_ids = get_curated_recommendations(&ext);
-    for &cid in curated_ids.iter().rev() {
-        if let Some(pos) = apps.iter().position(|a| a.id.eq_ignore_ascii_case(cid)) {
-            let entry = apps.remove(pos);
-            apps.insert(0, entry);
+    for &cid in curated_ids.iter() {
+        if let Some(entry) = apps.iter().find(|a| a.id.eq_ignore_ascii_case(cid)).cloned() {
+            if !recommended_apps.iter().any(|a: &AppEntry| a.id.eq_ignore_ascii_case(&entry.id)) {
+                recommended_apps.push(entry);
+            }
         } else if let Some(entry) = find_desktop_entry_by_id(cid) {
-            apps.insert(0, entry);
+            if !recommended_apps.iter().any(|a: &AppEntry| a.id.eq_ignore_ascii_case(&entry.id)) {
+                recommended_apps.push(entry);
+            }
         }
     }
 
-    // Eğer exe/msi/bat ise ve listede wine yoksa doğrudan wine ekle
+    // Eğer exe/msi/bat ise ve listede wine yoksa önerilere ekle
     if matches!(ext.as_str(), "exe" | "msi" | "bat" | "cmd") {
-        if !apps.iter().any(|a| a.id == "wine.desktop" || a.name.to_lowercase().contains("wine")) {
+        if !recommended_apps.iter().any(|a| a.id == "wine.desktop" || a.name.to_lowercase().contains("wine")) {
             if let Some(wine_entry) = find_desktop_entry_by_id("wine.desktop") {
-                apps.insert(0, wine_entry);
+                recommended_apps.push(wine_entry);
             } else if Command::new("which").arg("wine").output().map(|o| o.status.success()).unwrap_or(false) {
-                apps.insert(0, AppEntry {
+                recommended_apps.push(AppEntry {
                     id: "wine.desktop".to_string(),
                     name: "Wine Windows Program Loader".to_string(),
                     exec: "wine start /unix %f".to_string(),
@@ -212,10 +273,7 @@ pub fn get_open_with_info(path: String) -> Result<OpenWithInfo, String> {
         }
     }
 
-    // Default app'i bul
-    let default_app = apps.first().map(|a| a.id.clone());
-
-    Ok(OpenWithInfo { mime_type: mime, default_app, apps })
+    Ok(OpenWithInfo { mime_type: mime, default_app, apps, recommended_apps })
 }
 
 pub fn find_desktop_entry_by_id(id: &str) -> Option<AppEntry> {
@@ -230,14 +288,23 @@ pub fn find_desktop_entry_by_id(id: &str) -> Option<AppEntry> {
     None
 }
 
+fn safe_exec_parent(path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if std::fs::read_dir(parent).is_ok() {
+            return parent.to_path_buf();
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 pub fn open_with_app(path: String, desktop_id: String) -> Result<(), String> {
     let real_path = if std::fs::File::open(&path).is_err() {
         crate::backend::fs_ops::make_file_readable_for_user(&path, None).unwrap_or(path.clone())
     } else {
         path
     };
-    let p = Path::new(&real_path);
-    let parent = p.parent().unwrap_or_else(|| Path::new("/"));
+    let parent = safe_exec_parent(&real_path);
 
     // Wine veya custom desktop için özel çalıştırma desteği
     if desktop_id == "wine.desktop" || desktop_id == "wine" {
@@ -253,24 +320,23 @@ pub fn open_with_app(path: String, desktop_id: String) -> Result<(), String> {
     }
 
     // gtk-launch fallback
-    let status = Command::new("gtk-launch").arg(&desktop_id).arg(&real_path).current_dir(parent).spawn();
+    let status = Command::new("gtk-launch").arg(&desktop_id).arg(&real_path).current_dir(&parent).spawn();
     if let Ok(_) = status {
         return Ok(());
     }
 
     // xdg-open fallback
-    Command::new("xdg-open").arg(&real_path).current_dir(parent).spawn().map_err(|e| e.to_string())?;
+    Command::new("xdg-open").arg(&real_path).current_dir(&parent).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 
 pub fn open_with_wine(path: &str) -> Result<(), String> {
     use std::process::Stdio;
-    let p = Path::new(path);
-    let parent = p.parent().unwrap_or_else(|| Path::new("/"));
+    let safe_parent = safe_exec_parent(path);
     // 1. wine start /unix <path> (arka planda sessizce başlat — terminal açma!)
     let res = Command::new("wine")
         .args(["start", "/unix", path])
-        .current_dir(parent)
+        .current_dir(&safe_parent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -281,7 +347,7 @@ pub fn open_with_wine(path: &str) -> Result<(), String> {
     // 2. Doğrudan wine <path>
     Command::new("wine")
         .arg(path)
-        .current_dir(parent)
+        .current_dir(&safe_parent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -291,8 +357,51 @@ pub fn open_with_wine(path: &str) -> Result<(), String> {
 }
 
 pub fn set_default_app(mime_type: String, desktop_id: String) -> Result<(), String> {
-    Command::new("xdg-mime").args(["default", &desktop_id, &mime_type])
-        .status().map_err(|e| e.to_string())?;
+    // 1. xdg-mime ile ayarla
+    let _ = Command::new("xdg-mime").args(["default", &desktop_id, &mime_type]).status();
+
+    // 2. ~/.config/mimeapps.list dosyasına doğrudan [Default Applications] altına yaz
+    if let Some(config_dir) = dirs::config_dir() {
+        let _ = fs::create_dir_all(&config_dir);
+        let mimeapps = config_dir.join("mimeapps.list");
+        let content = fs::read_to_string(&mimeapps).unwrap_or_default();
+        let mut lines: Vec<String> = content.lines().map(String::from).collect();
+
+        let mut in_defaults = false;
+        let mut found_section = false;
+        let mut updated = false;
+
+        for line in &mut lines {
+            let l = line.trim();
+            if l == "[Default Applications]" {
+                in_defaults = true;
+                found_section = true;
+                continue;
+            } else if l.starts_with('[') {
+                in_defaults = false;
+            }
+            if in_defaults && l.starts_with(&format!("{}=", mime_type)) {
+                *line = format!("{}={}", mime_type, desktop_id);
+                updated = true;
+                break;
+            }
+        }
+
+        if !updated {
+            if found_section {
+                if let Some(pos) = lines.iter().position(|l| l.trim() == "[Default Applications]") {
+                    lines.insert(pos + 1, format!("{}={}", mime_type, desktop_id));
+                }
+            } else {
+                lines.push(String::new());
+                lines.push("[Default Applications]".to_string());
+                lines.push(format!("{}={}", mime_type, desktop_id));
+            }
+        }
+
+        let _ = fs::write(&mimeapps, lines.join("\n") + "\n");
+    }
+
     Ok(())
 }
 
@@ -354,22 +463,124 @@ pub fn remove_custom_app(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn parse_exec_command(exec: &str, file_path: &str) -> (String, Vec<String>) {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = ' ';
+
+    for ch in exec.chars() {
+        if in_quotes {
+            if ch == quote_char {
+                in_quotes = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(current);
+                current = String::new();
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    if tokens.is_empty() {
+        return (String::new(), Vec::new());
+    }
+
+    let program = tokens.remove(0);
+    let mut args = Vec::new();
+    let mut path_added = false;
+
+    for tok in tokens {
+        if tok == "%f" || tok == "%F" || tok == "%u" || tok == "%U" {
+            args.push(file_path.to_string());
+            path_added = true;
+        } else if tok.contains("%f") || tok.contains("%F") || tok.contains("%u") || tok.contains("%U") {
+            let replaced = tok
+                .replace("%f", file_path)
+                .replace("%F", file_path)
+                .replace("%u", file_path)
+                .replace("%U", file_path);
+            args.push(replaced);
+            path_added = true;
+        } else if tok.starts_with('%') && tok.len() == 2 {
+            // Drop field codes like %i, %c, %k according to XDG Desktop Entry spec
+            continue;
+        } else {
+            args.push(tok);
+        }
+    }
+
+    if !path_added && !file_path.is_empty() {
+        args.push(file_path.to_string());
+    }
+
+    (program, args)
+}
+
 /// Verilen exec string'i direkt çalıştır (custom app launcher)
 pub fn open_with_exec(file_path: String, exec: String) -> Result<(), String> {
-    let cmd = exec.replace("%f", &file_path)
-                  .replace("%F", &file_path)
-                  .replace("%u", &file_path)
-                  .replace("%U", &file_path);
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    if parts.is_empty() { return Err("Boş komut".into()); }
-    Command::new(parts[0])
-        .args(&parts[1..])
+    let real_path = if std::fs::File::open(&file_path).is_err() {
+        crate::backend::fs_ops::make_file_readable_for_user(&file_path, None).unwrap_or(file_path.clone())
+    } else {
+        file_path
+    };
+
+    let (program, args) = parse_exec_command(&exec, &real_path);
+    if program.is_empty() {
+        return Err("Boş komut".into());
+    }
+
+    let parent = safe_exec_parent(&real_path);
+
+    Command::new(program)
+        .args(&args)
+        .current_dir(parent)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Uygulama başlatma hatası: {}", e))?;
     Ok(())
 }
 
-/// İkon adından gerçek PNG veya SVG dosyasını bul
+/// Akıllı dosya açma: Önceden belirlenmiş varsayılan masaüstü uygulamasını doğrudan çağırır;
+/// bulunamazsa veya özel bir uygulama tanımlı değilse xdg-open'a yönlendirir.
+pub fn open_file_smart(path: &str) -> Result<(), String> {
+    let real_path = if std::fs::File::open(path).is_err() {
+        crate::backend::fs_ops::make_file_readable_for_user(path, None).unwrap_or_else(|_| path.to_string())
+    } else {
+        path.to_string()
+    };
+
+    // Uzantı ve MIME tespiti
+    if let Ok(info) = get_open_with_info(real_path.clone()) {
+        if let Some(ref def_app) = info.default_app {
+            // Eğer varsayılan bir desktop app varsa (örn: blender.desktop, mpv.desktop)
+            if open_with_app(real_path.clone(), def_app.clone()).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    // Fallback: xdg-open ile güvenli çalışma dizininde başlat
+    let parent = safe_exec_parent(&real_path);
+    Command::new("xdg-open")
+        .arg(&real_path)
+        .current_dir(parent)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// İkon adından gerçek PNG veya SVG dosyasını bul (Hızlı 0ms önbellekli)
 pub fn find_app_icon(icon_name: &str) -> Option<std::path::PathBuf> {
     if icon_name.is_empty() { return None; }
     // Cache kontrolü
@@ -405,55 +616,55 @@ pub fn find_app_icon(icon_name: &str) -> Option<std::path::PathBuf> {
     };
 
     let home = dirs::home_dir().unwrap_or_default();
-    let sizes = ["48x48", "scalable", "64x64", "128x128", "256x256", "32x32", "16x16"];
-    let themes = ["hicolor", "Tela", "Papirus", "breeze", "Adwaita", "Tela-dark", "Papirus-Dark", "breeze-dark"];
-    let exts   = ["png", "svg", "xpm"];
+    let exts = ["svg", "png", "xpm"];
 
-    // Sistem icon dizinleri
-    let search_dirs: Vec<std::path::PathBuf> = vec![
-        home.join(".local/share/icons"),
-        std::path::PathBuf::from("/usr/share/icons"),
+    // 1. Aşama: En hızlı ve en yaygın konumları doğrudan hedefle (Pixmaps & Hicolor)
+    let fast_locations = [
         std::path::PathBuf::from("/usr/share/pixmaps"),
-        home.join(".icons"),
+        home.join(".local/share/icons/hicolor/scalable/apps"),
+        home.join(".local/share/icons/hicolor/48x48/apps"),
+        std::path::PathBuf::from("/usr/share/icons/hicolor/scalable/apps"),
+        std::path::PathBuf::from("/usr/share/icons/hicolor/48x48/apps"),
+        std::path::PathBuf::from("/usr/share/icons/hicolor/64x64/apps"),
+        std::path::PathBuf::from("/usr/share/icons/hicolor/128x128/apps"),
+        std::path::PathBuf::from("/usr/share/icons/hicolor/32x32/apps"),
     ];
 
     let mut found = None;
-    'search: for base in &search_dirs {
-        // Doğrudan dosya adı olarak var mı?
-        let direct = base.join(icon_name);
-        if direct.exists() && direct.is_file() {
-            found = Some(direct);
-            break 'search;
-        }
-
-        // pixmaps / kök dizinde doğrudan
+    'fast: for dir in &fast_locations {
+        if !dir.exists() { continue; }
         for c_name in &candidates {
             for ext in &exts {
-                let p = base.join(format!("{}.{}", c_name, ext));
-                if p.exists() && p.is_file() {
+                let p = dir.join(format!("{}.{}", c_name, ext));
+                if p.is_file() {
                     found = Some(p);
-                    break 'search;
+                    break 'fast;
                 }
             }
         }
+    }
 
-        // theme/size/apps veya theme/scalable/apps
-        for theme in &themes {
-            let t_dir = base.join(theme);
-            if !t_dir.exists() { continue; }
-
-            for size in &sizes {
-                for c_name in &candidates {
-                    for ext in &exts {
-                        let p1 = t_dir.join(size).join("apps").join(format!("{}.{}", c_name, ext));
-                        if p1.exists() && p1.is_file() {
-                            found = Some(p1);
-                            break 'search;
-                        }
-                        let p2 = t_dir.join("apps").join(size).join(format!("{}.{}", c_name, ext));
-                        if p2.exists() && p2.is_file() {
-                            found = Some(p2);
-                            break 'search;
+    // 2. Aşama: Sadece bulunamadıysa popüler temalara bak (sınırlı arama)
+    if found.is_none() {
+        let themes = ["Papirus", "breeze", "Adwaita"];
+        let base_dirs = [
+            home.join(".local/share/icons"),
+            std::path::PathBuf::from("/usr/share/icons"),
+        ];
+        'theme_search: for base in &base_dirs {
+            for theme in &themes {
+                let t_dir = base.join(theme);
+                if !t_dir.exists() { continue; }
+                for size in ["scalable/apps", "48x48/apps"] {
+                    let s_dir = t_dir.join(size);
+                    if !s_dir.exists() { continue; }
+                    for c_name in &candidates {
+                        for ext in &exts {
+                            let p = s_dir.join(format!("{}.{}", c_name, ext));
+                            if p.is_file() {
+                                found = Some(p);
+                                break 'theme_search;
+                            }
                         }
                     }
                 }

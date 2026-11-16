@@ -48,10 +48,12 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
             let left_opts_color = if popup_open { c.accent() } else { c.text_hint() };
             let left_opts_btn = icon_btn(ui, t, "\u{f013}", left_opts_color)
                 .on_hover_text("Folder Options & View Settings (Klasör Ayarları)");
-            if left_opts_btn.clicked() {
+            let left_btn_clicked = left_opts_btn.clicked();
+            if left_btn_clicked {
                 popup_open = !popup_open;
                 ui.ctx().data_mut(|d| d.insert_temp(view_opts_id, popup_open));
                 ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_anchor_left"), true));
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_just_toggled"), true));
             }
             let left_opts_rect = left_opts_btn.rect;
             ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_left_opts_rect"), left_opts_rect));
@@ -242,10 +244,12 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 let opts_color = if popup_open { c.accent() } else { c.text_hint() };
                 let opts_btn = icon_btn(ui, t, icon(t, "settings"), opts_color)
                     .on_hover_text("Folder Options & View Settings (Klasör Ayarları)");
-                if opts_btn.clicked() {
+                let right_btn_clicked = opts_btn.clicked();
+                if right_btn_clicked {
                     popup_open = !popup_open;
                     ui.ctx().data_mut(|d| d.insert_temp(view_opts_id, popup_open));
                     ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_anchor_left"), false));
+                    ui.ctx().data_mut(|d| d.insert_temp(Id::new("toolbar_popup_just_toggled"), true));
                 }
 
                 if popup_open {
@@ -418,8 +422,11 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
 
                                 // Check click outside or Escape
                                 let popup_rect = ui.min_rect();
-                                if ui.input(|i| i.pointer.any_pressed()) {
-                                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                let just_toggled: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new("toolbar_popup_just_toggled")).unwrap_or(false));
+                                ui.ctx().data_mut(|d| d.remove::<bool>(Id::new("toolbar_popup_just_toggled")));
+
+                                if !just_toggled && ui.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked()) {
+                                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) {
                                         if !popup_rect.contains(pos) && !opts_btn.rect.contains(pos) && !left_opts_rect.contains(pos) {
                                             close_popup = true;
                                         }

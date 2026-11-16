@@ -1354,6 +1354,13 @@ impl MediaPlayerState {
         self.seek_offset = start_secs.max(0.0);
         self.total_duration = duration;
 
+        // Root veya izin engelli dosya kontrolü — kullanıcı okuyamıyorsa köprü dosya oluştur
+        let eff_path = if std::fs::File::open(&path).is_err() {
+            crate::backend::fs_ops::make_file_readable_for_user(&path, None).unwrap_or(path.clone())
+        } else {
+            path.clone()
+        };
+
         let start_str = format!("{:.2}", self.seek_offset);
 
         if is_video {
@@ -1369,7 +1376,7 @@ impl MediaPlayerState {
                 .args([
                     "-ss", &start_str,
                     "-re",
-                    "-i", &path,
+                    "-i", &eff_path,
                     "-f", "rawvideo",
                     "-pix_fmt", "rgba",
                     "-vf", "scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2",
@@ -1407,13 +1414,13 @@ impl MediaPlayerState {
 
             // Sesi arka planda penceresiz çal
             let audio_proc = std::process::Command::new("ffplay")
-                .args(["-nodisp", "-autoexit", "-v", "quiet", "-ss", &start_str, &path])
+                .args(["-nodisp", "-autoexit", "-v", "quiet", "-ss", &start_str, &eff_path])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .or_else(|_| {
                     std::process::Command::new("mpv")
-                        .args(["--no-video", &format!("--start={}", start_str), &path])
+                        .args(["--no-video", &format!("--start={}", start_str), &eff_path])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
@@ -1428,20 +1435,20 @@ impl MediaPlayerState {
         } else {
             // Müzik: Arka planda penceresiz doğrudan çal
             let child = std::process::Command::new("ffplay")
-                .args(["-nodisp", "-autoexit", "-v", "quiet", "-ss", &start_str, &path])
+                .args(["-nodisp", "-autoexit", "-v", "quiet", "-ss", &start_str, &eff_path])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .or_else(|_| {
                     std::process::Command::new("mpv")
-                        .args(["--no-video", &format!("--start={}", start_str), &path])
+                        .args(["--no-video", &format!("--start={}", start_str), &eff_path])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
                 })
                 .or_else(|_| {
                     std::process::Command::new("pw-play")
-                        .args([&path])
+                        .args([&eff_path])
                         .spawn()
                 })
                 .ok();
@@ -1583,6 +1590,8 @@ pub struct AppState {
     pub preview_custom_dir: bool,
     pub preview_cache: std::collections::HashMap<String, Result<crate::backend::preview::FilePreview, String>>,
     pub preview_loading: Option<String>,
+    pub active_preview_path: Option<String>,
+    pub tab_just_switched: bool,
     pub pending_root_auth: Option<RootAuthRequest>,
     pub pending_root_wrong: bool,
     pub root_auth_password: String,
@@ -1759,6 +1768,8 @@ impl AppState {
             preview_custom_dir:       prev_cfg.custom_dir,
             preview_cache:            std::collections::HashMap::new(),
             preview_loading:          None,
+            active_preview_path:      None,
+            tab_just_switched:        false,
             pending_root_auth:         None,
             pending_root_wrong:        false,
             root_auth_password:        String::new(),
@@ -2117,6 +2128,7 @@ impl AppState {
 
         // ── Yeni tab'a geç ────────────────────────────────────────────────
         self.tabs.switch_to(idx);
+        self.tab_just_switched = true;
 
         // ── Yeni tab'ın state'ini restore et ─────────────────────────────
         let mut had_cached_entries = false;
