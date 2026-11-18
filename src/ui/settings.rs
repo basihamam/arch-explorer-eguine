@@ -791,6 +791,55 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             .italics(),
     );
 
+    ui.add_space(sp.sm);
+    ui.label(
+        RichText::new("Pencere & Sekme Hatırlama Önceliği:")
+            .color(c.text_secondary())
+            .size(t.typography.size_sm)
+            .strong(),
+    );
+
+    let mut priority = smart_cfg.restore_priority;
+    let mut priority_changed = false;
+
+    ui.horizontal(|ui| {
+        if ui.radio_value(
+            &mut priority,
+            crate::state::SessionRestorePriority::LastClosed,
+            RichText::new("En Son Kapatılan Pencere (Varsayılan)").size(t.typography.size_xs),
+        ).clicked() {
+            priority_changed = true;
+        }
+        ui.add_space(sp.sm);
+        if ui.radio_value(
+            &mut priority,
+            crate::state::SessionRestorePriority::MostTabs,
+            RichText::new("En Fazla Sekmeye Sahip Pencere").size(t.typography.size_xs),
+        ).clicked() {
+            priority_changed = true;
+        }
+    });
+
+    if priority_changed {
+        smart_cfg.restore_priority = priority;
+        crate::state::save_smart_memory_config(&smart_cfg);
+        match priority {
+            crate::state::SessionRestorePriority::LastClosed => {
+                state.notify.info("Geri yükleme önceliği: En son kapatılan pencere".into());
+            }
+            crate::state::SessionRestorePriority::MostTabs => {
+                state.notify.info("Geri yükleme önceliği: En fazla sekmeye sahip pencere".into());
+            }
+        }
+    }
+
+    ui.label(
+        RichText::new("Pencereler yeniden açılırken hangi pencerenin sekmelerinin ve ayarlarının önce getirileceğini belirler.")
+            .color(c.text_disabled())
+            .size(t.typography.size_xs)
+            .italics(),
+    );
+
     ui.add_space(sp.md);
     section(ui, t, "FACTORY RESET (HER ŞEYİ SIFIRLA)");
     ui.add_space(sp.sm);

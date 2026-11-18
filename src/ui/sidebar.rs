@@ -288,44 +288,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
         ui.painter().rect_stroke(item_rect, Rounding::same(s.radius_sm), Stroke::new(1.5_f32, c.accent()));
     }
 
-    // Sol çıkarma / yer imini silme butonu
-    let remove_btn_rect = Rect::from_center_size(
-        Pos2::new(item_rect.min.x + sp.sm + 4.0, item_rect.center().y),
-        Vec2::splat(16.0),
-    );
-    let remove_resp = ui.interact(
-        remove_btn_rect,
-        ui.id().with(format!("bm_rm_btn_{}", bm.path)),
-        Sense::click(),
-    ).on_hover_text("Yer İmlerinden Kaldır / Remove Bookmark");
-
-    let is_bm_hovered = resp.hovered() || remove_resp.hovered();
-    let rm_color = if remove_resp.hovered() {
-        ui.painter().rect_filled(remove_btn_rect, Rounding::same(3.0), c.danger().linear_multiply(0.25));
-        c.danger()
-    } else if is_bm_hovered {
-        c.text_hint()
-    } else {
-        Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 80)
-    };
-
-    ui.painter().text(
-        remove_btn_rect.center(),
-        Align2::CENTER_CENTER,
-        "✕",
-        FontId::new(9.5, FontFamily::Proportional),
-        rm_color,
-    );
-
-    if remove_resp.clicked() {
-        let p_del = bm.path.clone();
-        crate::backend::fs_ops::remove_bookmark(p_del).ok();
-        state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
-        state.notify.info("Yer imi kaldırıldı".into());
-        return;
-    }
-
-    // Icon (sol butondan sonra)
+    // Icon
     let icon_str = sidebar_icon(t, &bm_icon);
     let icon_color = if bm_color.is_empty() {
         if is_active || is_drag_over { c.accent() } else { c.text_secondary() }
@@ -334,7 +297,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     };
 
     ui.painter().text(
-        item_rect.min + Vec2::new(sp.md + 14.0, item_rect.height() / 2.0),
+        item_rect.min + Vec2::new(sp.md + 2.0, item_rect.height() / 2.0),
         Align2::LEFT_CENTER,
         icon_str,
         FontId::new(t.icons.size_sm, FontFamily::Monospace),
@@ -344,7 +307,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     // Label
     let text_color = if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() };
     ui.painter().text(
-        item_rect.min + Vec2::new(sp.md + 34.0, item_rect.height() / 2.0),
+        item_rect.min + Vec2::new(sp.md + 22.0, item_rect.height() / 2.0),
         Align2::LEFT_CENTER,
         &bm_name,
         FontId::new(t.typography.size_sm, FontFamily::Proportional),
@@ -532,8 +495,8 @@ fn device_sidebar_item(
             }
         }
 
-        // Eject / Çıkar butonu (mounted ve kök dizin olmayan cihazlar için)
-        if dev.is_mounted && dev.mount_point.as_deref() != Some("/") {
+        // Eject / Çıkar butonu (yalnızca çıkarılabilir/USB harici sürücüler için)
+        if dev.is_mounted && dev.is_removable {
             let eject_btn_rect = Rect::from_center_size(
                 Pos2::new(rect.right() - sp.md - 6.0, rect.min.y + 16.0),
                 Vec2::splat(20.0),
@@ -603,7 +566,7 @@ fn device_sidebar_item(
                     state.navigate(mp_path.clone());
                     ui.close_menu();
                 }
-                if dev_path != "/" && mp_path != "/" {
+                if dev.is_removable && dev_path != "/" && mp_path != "/" {
                     ui.separator();
                     if ui.button(format!("{} Sürücüyü Çıkar / Unmount", icon(t, "drive"))).clicked() {
                         let dev_clone = dev_path.clone();

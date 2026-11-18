@@ -726,38 +726,61 @@ impl ArchExplorer {
 
     // ── Search debounce ──────────────────────────────────────────────────────
 
-    pub fn load_sidebar_data_for(tx: &Sender<BackendMsg>, runtime: &tokio::runtime::Runtime) {
-        let tx1 = tx.clone();
+    pub fn load_sidebar_data_for(tx: &Sender<BackendMsg>, _runtime: &tokio::runtime::Runtime) {
+        let tx = tx.clone();
         std::thread::spawn(move || {
-            // Bookmarks
             let bms = get_bookmarks();
-            tx1.send(BackendMsg::BookmarksLoaded(bms)).ok();
+            tx.send(BackendMsg::BookmarksLoaded(bms)).ok();
 
-            // Drives
             let drives = get_drives();
-            tx1.send(BackendMsg::DrivesLoaded(drives)).ok();
-        });
+            tx.send(BackendMsg::DrivesLoaded(drives)).ok();
 
-        // Block devices — async (zbus)
-        let tx2 = tx.clone();
-        runtime.spawn(async move {
             let devs = list_block_devices();
-            tx2.send(BackendMsg::BlockDevicesLoaded(devs)).ok();
-        });
+            tx.send(BackendMsg::BlockDevicesLoaded(devs)).ok();
 
-        // ADB devices
-        let tx3 = tx.clone();
-        std::thread::spawn(move || {
             let adb_devs = crate::backend::adb::list_adb_devices();
-            tx3.send(BackendMsg::AdbDevicesLoaded(adb_devs)).ok();
+            tx.send(BackendMsg::AdbDevicesLoaded(adb_devs)).ok();
         });
     }
 
     pub fn load_sidebar_data(&mut self) {
-        Self::load_sidebar_data_for(&self.tx, &self.runtime);
-        for sw in &self.sub_windows {
-            Self::load_sidebar_data_for(&sw.tx, &self.runtime);
+        static IS_SIDEBAR_SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if IS_SIDEBAR_SCANNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return; // Önceki tarama henüz bitmedi, thread yığılmasını önle
         }
+
+        let mut senders = vec![self.tx.clone()];
+        for sw in &self.sub_windows {
+            senders.push(sw.tx.clone());
+        }
+
+        std::thread::spawn(move || {
+            // Bookmarks
+            let bms = get_bookmarks();
+            for tx in &senders {
+                tx.send(BackendMsg::BookmarksLoaded(bms.clone())).ok();
+            }
+
+            // Drives
+            let drives = get_drives();
+            for tx in &senders {
+                tx.send(BackendMsg::DrivesLoaded(drives.clone())).ok();
+            }
+
+            // Block devices
+            let devs = list_block_devices();
+            for tx in &senders {
+                tx.send(BackendMsg::BlockDevicesLoaded(devs.clone())).ok();
+            }
+
+            // ADB devices
+            let adb_devs = crate::backend::adb::list_adb_devices();
+            for tx in &senders {
+                tx.send(BackendMsg::AdbDevicesLoaded(adb_devs.clone())).ok();
+            }
+
+            IS_SIDEBAR_SCANNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
     }
 
     pub fn open_new_window(&mut self, initial_path: Option<String>) {
@@ -771,10 +794,11 @@ impl ArchExplorer {
         let smart_cfg = crate::state::load_smart_memory_config();
         let mut restored_from_history = false;
 
+        let history = crate::state::get_prioritized_history(&smart_cfg);
         // Belirli bir yol belirtilmemişse ve Akıllı Hatırlama açıksa sıradaki geçmiş penceresini yükle
         if initial_path.is_none() && smart_cfg.enabled {
-            if self.smart_memory_consumed < smart_cfg.history.len() {
-                let snap = &smart_cfg.history[self.smart_memory_consumed];
+            if self.smart_memory_consumed < history.len() {
+                let snap = &history[self.smart_memory_consumed];
                 state.restore_from_session_snapshot(snap);
                 self.smart_memory_consumed += 1;
                 restored_from_history = true;
@@ -1499,8 +1523,8 @@ impl eframe::App for ArchExplorer {
             }
         }
 
-        // Periyodik cihaz/sidebar taraması (3 saniyede bir ADB & diskler)
-        if self.last_sidebar_refresh.elapsed() > std::time::Duration::from_secs(3) {
+        // Periyodik cihaz/sidebar taraması (15 saniyede bir ADB & diskler, çakışmasız)
+        if self.last_sidebar_refresh.elapsed() > std::time::Duration::from_secs(15) {
             self.last_sidebar_refresh = std::time::Instant::now();
             self.load_sidebar_data();
         }

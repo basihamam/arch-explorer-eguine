@@ -183,6 +183,7 @@ pub struct BlockDevice {
     pub is_mounted:  bool,
     pub is_windows:  bool,
     pub uuid:        String,
+    pub is_removable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -207,7 +208,7 @@ trait UDisks2Filesystem {
 
 pub fn list_block_devices() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,UUID,MODEL,TRAN,TYPE"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
         .output();
     let out = match out {
         Ok(o) => o,
@@ -221,14 +222,14 @@ pub fn list_block_devices() -> Vec<BlockDevice> {
     };
     let mut devices = vec![];
     if let Some(bd) = json["blockdevices"].as_array() {
-        for dev in bd { parse_lsblk_device(dev, &mut devices); }
+        for dev in bd { parse_lsblk_device(dev, &mut devices, None, false, false); }
     }
     devices
 }
 
 fn list_block_devices_fallback() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,TRAN,TYPE"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
         .output();
     let out = match out { Ok(o) => o, Err(_) => return vec![] };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -237,22 +238,39 @@ fn list_block_devices_fallback() -> Vec<BlockDevice> {
     };
     let mut devices = vec![];
     if let Some(bd) = json["blockdevices"].as_array() {
-        for dev in bd { parse_lsblk_device(dev, &mut devices); }
+        for dev in bd { parse_lsblk_device(dev, &mut devices, None, false, false); }
     }
     devices
 }
 
-fn parse_lsblk_device(dev: &serde_json::Value, out: &mut Vec<BlockDevice>) {
+fn parse_lsblk_device(
+    dev: &serde_json::Value,
+    out: &mut Vec<BlockDevice>,
+    parent_tran: Option<&str>,
+    parent_rm: bool,
+    parent_hotplug: bool,
+) {
     let mut children_count = 0;
+    let dev_tran = dev["tran"].as_str().or(parent_tran);
+    let dev_rm = dev["rm"].as_bool()
+        .or_else(|| dev["rm"].as_str().map(|s| s == "1" || s == "true"))
+        .unwrap_or(parent_rm);
+    let dev_hotplug = dev["hotplug"].as_bool()
+        .or_else(|| dev["hotplug"].as_str().map(|s| s == "1" || s == "true"))
+        .unwrap_or(parent_hotplug);
+
     if let Some(children) = dev["children"].as_array() {
         children_count = children.len();
-        for child in children { parse_lsblk_device(child, out); }
+        for child in children {
+            parse_lsblk_device(child, out, dev_tran, dev_rm, dev_hotplug);
+        }
     }
     let fs_type = dev["fstype"].as_str().unwrap_or("").to_string();
     let name    = dev["name"].as_str().unwrap_or("").to_string();
     if name.is_empty() { return; }
 
-    let mount_point = extract_mount_point(dev);
+    let all_mps = collect_all_mountpoints(dev);
+    let mount_point = choose_best_mount_point(&all_mps);
 
     // loop cihazlarını snap/squashfs için filtrele, eğer kullanıcı tarafından mount edilmemişse
     if name.starts_with("loop") && mount_point.as_deref().map(|mp| mp.starts_with("/var/lib/snapd")).unwrap_or(true) {
@@ -267,7 +285,7 @@ fn parse_lsblk_device(dev: &serde_json::Value, out: &mut Vec<BlockDevice>) {
     }
 
     let dev_path = format!("/dev/{}", name);
-    let final_mount = mount_point.or_else(|| get_mount_status(dev_path.clone()));
+    let final_mount = mount_point;
 
     let is_windows  = matches!(fs_type.to_lowercase().as_str(), "ntfs" | "ntfs-3g" | "exfat" | "vfat" | "fat32" | "fat");
     let label_raw   = dev["label"].as_str().unwrap_or("").to_string();
@@ -287,6 +305,8 @@ fn parse_lsblk_device(dev: &serde_json::Value, out: &mut Vec<BlockDevice>) {
         "disk".to_string()
     };
 
+    let is_removable = is_device_removable(&name, dev_tran, dev_rm, dev_hotplug, &all_mps);
+
     out.push(BlockDevice {
         device: dev_path,
         name: name.clone(),
@@ -297,20 +317,87 @@ fn parse_lsblk_device(dev: &serde_json::Value, out: &mut Vec<BlockDevice>) {
         mount_point: final_mount,
         is_windows,
         fs_type: final_fs,
+        is_removable,
     })
 }
 
-fn extract_mount_point(dev: &serde_json::Value) -> Option<String> {
+fn collect_all_mountpoints(dev: &serde_json::Value) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
     if let Some(arr) = dev["mountpoints"].as_array() {
-        return arr.iter()
-            .filter_map(|v| v.as_str())
-            .filter(|s| !s.is_empty() && *s != "[SWAP]")
-            .map(|s| s.to_string())
-            .next();
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed != "[SWAP]" && !all.contains(&trimmed.to_string()) {
+                    all.push(trimmed.to_string());
+                }
+            }
+        }
     }
-    dev["mountpoint"].as_str()
-        .filter(|s| !s.is_empty() && *s != "[SWAP]")
-        .map(|s| s.to_string())
+    if let Some(s) = dev["mountpoint"].as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed != "[SWAP]" && !all.contains(&trimmed.to_string()) {
+            all.push(trimmed.to_string());
+        }
+    }
+    all
+}
+
+fn choose_best_mount_point(all: &[String]) -> Option<String> {
+    if all.is_empty() {
+        return None;
+    }
+    // Öncelik: / veya /home
+    if all.iter().any(|p| p == "/") {
+        return Some("/".to_string());
+    }
+    if all.iter().any(|p| p == "/home") {
+        return Some("/home".to_string());
+    }
+    // Harici ortam yolları (/run/media/..., /media/..., /mnt/...)
+    if let Some(media_mp) = all.iter().find(|p| p.starts_with("/run/media/") || p.starts_with("/media/") || p.starts_with("/mnt/")) {
+        return Some(media_mp.clone());
+    }
+    // Arka plan /var/log, /snapshots yerine kullanıcı dizini
+    if let Some(user_mp) = all.iter().find(|p| !p.starts_with("/var/") && !p.starts_with("/snapshots")) {
+        return Some(user_mp.clone());
+    }
+    Some(all[0].clone())
+}
+
+fn is_device_removable(
+    name: &str,
+    tran: Option<&str>,
+    rm: bool,
+    hotplug: bool,
+    all_mps: &[String],
+) -> bool {
+    // 1. Sistem kritik bölüntüleri ASLA çıkarılabilir / unmountable sayılmaz:
+    let is_system = all_mps.iter().any(|mp| {
+        matches!(
+            mp.as_str(),
+            "/" | "/boot" | "/boot/efi" | "/home" | "/root" | "/etc" | "/var" | "/usr" | "/snapshots" | "[SWAP]"
+        ) || mp.starts_with("/boot/")
+          || mp.starts_with("/var/")
+          || mp.starts_with("/etc/")
+          || mp.starts_with("/usr/")
+    });
+    if is_system {
+        return false;
+    }
+
+    let tran_lower = tran.unwrap_or("").to_lowercase();
+    let is_usb_tran = tran_lower == "usb";
+
+    // 2. Çıkarılabilir ortam montaj yolu (/run/media/... veya /media/...)
+    let is_media_mount = all_mps.iter().any(|mp| mp.starts_with("/run/media/") || mp.starts_with("/media/"));
+
+    // 3. Dahili NVMe asla çıkarılabilir harici USB değildir
+    if tran_lower == "nvme" || name.starts_with("nvme") {
+        return false;
+    }
+
+    // 4. USB bağlantısı, çıkarılabilir bayrağı (rm/hotplug) veya /run/media altına takılmış cihazlar
+    is_usb_tran || rm || hotplug || is_media_mount || (name.starts_with("sd") && tran_lower.is_empty())
 }
 
 // ---- Tauri commands ----

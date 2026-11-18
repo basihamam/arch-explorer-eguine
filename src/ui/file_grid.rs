@@ -1692,10 +1692,8 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             let req = egui::Id::new(format!("lstreq_{}", entry.path));
                             let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
                             if !loading {
-                                ui.ctx().data_mut(|d| d.insert_temp(req, true));
                                 let p = entry.path.clone(); let ctx2 = ui.ctx().clone();
-                                let tid = th_id;
-                                std::thread::spawn(move || {
+                                let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
                                     if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
                                         if let Some(ci) = jpeg_to_color_image(&j) {
                                             ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
@@ -1703,6 +1701,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                         }
                                     }
                                 });
+                                if spawned {
+                                    ui.ctx().data_mut(|d| d.insert_temp(req, true));
+                                }
                             }
                             let raw: Option<(egui::ColorImage, String)> =
                                 ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));
@@ -2477,10 +2478,9 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                     let req = egui::Id::new(format!("lstreq_{}", entry.path));
                                     let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
                                     if !loading {
-                                        ui.ctx().data_mut(|d| d.insert_temp(req, true));
                                         let p = entry.path.clone();
                                         let ctx2 = ui.ctx().clone();
-                                        std::thread::spawn(move || {
+                                        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
                                             if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
                                                 if let Some(ci) = jpeg_to_color_image(&j) {
                                                     ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
@@ -2488,6 +2488,9 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                                 }
                                             }
                                         });
+                                        if spawned {
+                                            ui.ctx().data_mut(|d| d.insert_temp(req, true));
+                                        }
                                     }
                                     let raw: Option<(egui::ColorImage, String)> =
                                         ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));
@@ -3492,11 +3495,10 @@ fn draw_grid_thumbnail(
     let req_id = egui::Id::new(format!("treq_{}_{}", entry.path, thumb_q.suffix()));
     let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
     if !loading {
-        ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
         let path_c = entry.path.clone();
         let ctx_c  = ui.ctx().clone();
         let key    = cache_key.clone();
-        std::thread::spawn(move || {
+        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
             if let Some(jpeg) = get_thumbnail(&path_c, thumb_q) {
                 if let Some(ci) = jpeg_to_color_image(&jpeg) {
                     ctx_c.data_mut(|d| {
@@ -3507,6 +3509,9 @@ fn draw_grid_thumbnail(
                 }
             }
         });
+        if spawned {
+            ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+        }
     }
     // Upload raw if ready
     let raw: Option<(egui::ColorImage, String)> =
@@ -3744,10 +3749,9 @@ pub fn render_snapshot_tagged(
                                     let req = egui::Id::new(format!("lstreq_{}", entry.path));
                                     let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
                                     if !loading {
-                                        ui.ctx().data_mut(|d| d.insert_temp(req, true));
                                         let p = entry.path.clone();
                                         let ctx2 = ui.ctx().clone();
-                                        std::thread::spawn(move || {
+                                        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
                                             if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
                                                 if let Some(ci) = jpeg_to_color_image(&j) {
                                                     ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
@@ -3755,6 +3759,9 @@ pub fn render_snapshot_tagged(
                                                 }
                                             }
                                         });
+                                        if spawned {
+                                            ui.ctx().data_mut(|d| d.insert_temp(req, true));
+                                        }
                                     }
                                     let raw: Option<(egui::ColorImage, String)> =
                                         ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));

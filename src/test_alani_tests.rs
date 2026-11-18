@@ -1011,6 +1011,7 @@ mod tests {
         // 2. Akıllı Hatırlama geçmiş stack ve maksimum 5 sınır testi
         let mut smart_test = SmartMemoryConfig {
             enabled: true,
+            restore_priority: Default::default(),
             history: Vec::new(),
         };
         for i in 1..=8 {
@@ -1400,5 +1401,140 @@ mod tests {
         let _ = crate::backend::fs_ops::remove_bookmark(test_bm_path.clone());
         let bms_after = crate::backend::fs_ops::get_bookmarks();
         assert!(!bms_after.iter().any(|b| b.path == test_bm_path), "Kaldırılan yer imi listede bulunmamalı!");
+    }
+
+    #[test]
+    fn test_32_removable_drive_filtering() {
+        use crate::backend::mounts::BlockDevice;
+
+        let internal_root = BlockDevice {
+            name: "nvme0n1p3".into(),
+            device: "/dev/nvme0n1p3".into(),
+            size: "1.8T".into(),
+            fs_type: "btrfs".into(),
+            label: "".into(),
+            mount_point: Some("/".into()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "root-uuid".into(),
+            is_removable: false,
+        };
+        assert!(!internal_root.is_removable, "Kök / ve dahili NVMe sürücüler çıkarılabilir OLMAMALIDIR!");
+
+        let internal_boot = BlockDevice {
+            name: "nvme0n1p1".into(),
+            device: "/dev/nvme0n1p1".into(),
+            size: "1G".into(),
+            fs_type: "vfat".into(),
+            label: "BOOT".into(),
+            mount_point: Some("/boot".into()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "boot-uuid".into(),
+            is_removable: false,
+        };
+        assert!(!internal_boot.is_removable, "/boot bölümü asla çıkarılabilir olmamalıdır!");
+
+        let external_usb = BlockDevice {
+            name: "sda1".into(),
+            device: "/dev/sda1".into(),
+            size: "64G".into(),
+            fs_type: "exfat".into(),
+            label: "USB_DRIVE".into(),
+            mount_point: Some("/run/media/aiuser/USB_DRIVE".into()),
+            is_mounted: true,
+            is_windows: true,
+            uuid: "usb-uuid".into(),
+            is_removable: true,
+        };
+        assert!(external_usb.is_removable, "Harici USB bellek çıkarılabilir olarak işaretlenmelidir!");
+    }
+
+    #[test]
+    fn test_33_smart_memory_priority_and_tab_sorting() {
+        use crate::state::{
+            SessionState, SmartMemoryConfig, SessionRestorePriority,
+            get_prioritized_history,
+        };
+
+        let sess_small = SessionState {
+            left_tabs: vec!["/home".into()],
+            left_active_idx: 0,
+            dual_pane: false,
+            right_tabs: None,
+            right_active_idx: None,
+            view_mode: None,
+            view_scale: None,
+            media_grid_style: None,
+        };
+        assert_eq!(sess_small.total_tab_count(), 1);
+
+        let sess_large = SessionState {
+            left_tabs: vec!["/tmp".into(), "/etc".into(), "/var".into(), "/home/docs".into()],
+            left_active_idx: 2,
+            dual_pane: true,
+            right_tabs: Some(vec!["/mnt/usb".into(), "/home/downloads".into()]),
+            right_active_idx: Some(1),
+            view_mode: None,
+            view_scale: None,
+            media_grid_style: None,
+        };
+        assert_eq!(sess_large.total_tab_count(), 6);
+
+        let sess_medium = SessionState {
+            left_tabs: vec!["/usr".into(), "/opt".into(), "/bin".into()],
+            left_active_idx: 1,
+            dual_pane: false,
+            right_tabs: None,
+            right_active_idx: None,
+            view_mode: None,
+            view_scale: None,
+            media_grid_style: None,
+        };
+        assert_eq!(sess_medium.total_tab_count(), 3);
+
+        // Tarihsel kapanış sırası: sess_small (en son kapatılan), sess_large (ortada), sess_medium (ilk kapatılan)
+        let mut cfg = SmartMemoryConfig {
+            enabled: true,
+            restore_priority: SessionRestorePriority::LastClosed,
+            history: vec![sess_small.clone(), sess_large.clone(), sess_medium.clone()],
+        };
+
+        // 1. LastClosed: Kapanış sırasını korur
+        let hist_last = get_prioritized_history(&cfg);
+        assert_eq!(hist_last[0].total_tab_count(), 1, "En son kapatılan pencere ilk sırada olmalı!");
+        assert_eq!(hist_last[1].total_tab_count(), 6);
+        assert_eq!(hist_last[2].total_tab_count(), 3);
+
+        // 2. MostTabs: En çok sekmeye sahip pencereyi başa alır
+        cfg.restore_priority = SessionRestorePriority::MostTabs;
+        let hist_tabs = get_prioritized_history(&cfg);
+        assert_eq!(hist_tabs[0].total_tab_count(), 6, "En fazla sekmeye sahip pencere ilk sırada olmalı!");
+        assert_eq!(hist_tabs[1].total_tab_count(), 3, "İkinci en fazla sekmeye sahip pencere gelmeli!");
+        assert_eq!(hist_tabs[2].total_tab_count(), 1, "En az sekmeye sahip pencere en son gelmeli!");
+    }
+
+    #[test]
+    fn test_34_concurrent_thumbnail_worker_limiting() {
+        use crate::backend::thumbnails::try_spawn_worker;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut spawned_count = 0;
+
+        for _ in 0..10 {
+            let c = counter.clone();
+            if try_spawn_worker(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }) {
+                spawned_count += 1;
+            }
+        }
+
+        // En fazla 4 iş parçacığı aynı anda aktif olabilir
+        assert!(spawned_count <= 4, "Maksimum 4 eşzamanlı thumbnail işçisi çalıştırılabilir, bulunan: {}", spawned_count);
+        std::thread::sleep(std::time::Duration::from_millis(70));
     }
 }

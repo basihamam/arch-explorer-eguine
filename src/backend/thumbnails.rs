@@ -7,6 +7,33 @@
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_WORKERS: usize = 4;
+
+/// Arka plan thumbnail ve resim işleme görevleri için iş parçacığı sınırlayıcı.
+/// Çok fazla thread açıp UI döngüsünü dondurmayı (CPU starvation) önler.
+pub fn try_spawn_worker<F>(f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    if ACTIVE_WORKERS.load(Ordering::Relaxed) >= MAX_CONCURRENT_WORKERS {
+        return false;
+    }
+    ACTIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ACTIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _g = Guard;
+        f();
+    });
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThumbQuality { Low, Mid, High }

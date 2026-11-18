@@ -367,9 +367,26 @@ pub struct SessionState {
     pub media_grid_style: Option<MediaGridStyle>,
 }
 
+impl SessionState {
+    pub fn total_tab_count(&self) -> usize {
+        let left = self.left_tabs.len();
+        let right = self.right_tabs.as_ref().map(|v| v.len()).unwrap_or(0);
+        left + right
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum SessionRestorePriority {
+    #[default]
+    LastClosed,
+    MostTabs,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct SmartMemoryConfig {
     pub enabled: bool, // Varsayılan kapalı (false)
+    #[serde(default)]
+    pub restore_priority: SessionRestorePriority,
     #[serde(default)]
     pub history: Vec<SessionState>, // Maksimum 5 pencere
 }
@@ -398,6 +415,23 @@ pub fn save_smart_memory_config(cfg: &SmartMemoryConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(p, json);
     }
+}
+
+pub fn get_prioritized_history(smart_cfg: &SmartMemoryConfig) -> Vec<SessionState> {
+    let mut hist = smart_cfg.history.clone();
+    if hist.is_empty() {
+        if let Some(sess) = load_session_state() {
+            hist.push(sess);
+        }
+    } else if let Some(last) = load_session_state() {
+        if !hist.contains(&last) {
+            hist.push(last);
+        }
+    }
+    if smart_cfg.restore_priority == SessionRestorePriority::MostTabs {
+        hist.sort_by(|a, b| b.total_tab_count().cmp(&a.total_tab_count()));
+    }
+    hist
 }
 
 pub fn record_window_closed(state: &AppState) {
@@ -1673,10 +1707,15 @@ impl AppState {
             .unwrap_or_else(|| "/".to_string());
 
         let smart_cfg = load_smart_memory_config();
-        let session = if smart_cfg.enabled && !smart_cfg.history.is_empty() {
-            Some(smart_cfg.history[0].clone())
-        } else {
-            load_session_state()
+        let session = {
+            let prioritized = get_prioritized_history(&smart_cfg);
+            if smart_cfg.enabled {
+                prioritized.first().cloned()
+            } else if smart_cfg.restore_priority == SessionRestorePriority::MostTabs {
+                prioritized.first().cloned().or_else(load_session_state)
+            } else {
+                load_session_state().or_else(|| prioritized.first().cloned())
+            }
         };
 
         let mut initial_nav = NavigationState::new();
