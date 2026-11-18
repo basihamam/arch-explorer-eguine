@@ -3211,6 +3211,21 @@ impl TabState {
         if idx < self.tabs.len() { self.active_idx = idx; }
     }
 
+    pub fn reorder_tab(&mut self, from_idx: usize, to_idx: usize) {
+        if from_idx >= self.tabs.len() || to_idx >= self.tabs.len() || from_idx == to_idx {
+            return;
+        }
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, tab);
+        if self.active_idx == from_idx {
+            self.active_idx = to_idx;
+        } else if from_idx < self.active_idx && to_idx >= self.active_idx {
+            self.active_idx -= 1;
+        } else if from_idx > self.active_idx && to_idx <= self.active_idx {
+            self.active_idx += 1;
+        }
+    }
+
     pub fn next_tab(&mut self) {
         self.active_idx = (self.active_idx + 1) % self.tabs.len();
     }

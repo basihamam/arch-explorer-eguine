@@ -11,10 +11,19 @@ pub enum TabBarAction {
     FocusPane { pane_is_left: bool },
     DropFiles { dest_path: String },
     OpenFoldersInNewTabs { pane_is_left: bool, paths: Vec<String> },
+    ReorderTab { pane_is_left: bool, from_idx: usize, to_idx: usize },
 }
 
 pub fn apply_tab_action(state: &mut AppState, action: TabBarAction) {
     match action {
+        TabBarAction::ReorderTab { pane_is_left, from_idx, to_idx } => {
+            let left_active = state.active_pane == PaneId::Left;
+            if pane_is_left == left_active {
+                state.tabs.reorder_tab(from_idx, to_idx);
+            } else if let Some(ref mut right) = state.right_pane {
+                right.tabs.reorder_tab(from_idx, to_idx);
+            }
+        }
         TabBarAction::DropFiles { dest_path } => {
             // Taba bırakıldığında dosya aktarımı yapılmaz, yeni sekme olarak EN SAĞDA açılır!
             let sources = state.drag.sources.clone();
@@ -332,6 +341,13 @@ pub fn render_tab_half(
         }
     }
 
+    let tab_drag_id = Id::new("tab_reorder_source");
+    let mut tab_drag_source: Option<(bool, usize)> = ui.ctx().data_mut(|d| d.get_temp(tab_drag_id));
+    if ui.input(|i| i.pointer.any_released()) {
+        tab_drag_source = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<(bool, usize)>(tab_drag_id));
+    }
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -340,8 +356,30 @@ pub fn render_tab_half(
             let is_active_tab = i == active_idx;
             let tab_w = desired_widths.get(i).copied().unwrap_or(100.0);
 
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click_and_drag());
             if !ui.is_rect_visible(rect) { continue; }
+
+            // Tab Drag & Drop Reordering (dosya sürüklenmiyorken)
+            let is_this_tab_drag_source = tab_drag_source == Some((is_left, i));
+            if !is_dragging {
+                if resp.drag_started() {
+                    tab_drag_source = Some((is_left, i));
+                    ui.ctx().data_mut(|d| d.insert_temp(tab_drag_id, (is_left, i)));
+                } else if let Some((drag_left, drag_idx)) = tab_drag_source {
+                    if drag_left == is_left && drag_idx != i {
+                        if pointer_pos.map_or(false, |p| rect.contains(p)) && action.is_none() {
+                            *action = Some(TabBarAction::ReorderTab {
+                                pane_is_left: is_left,
+                                from_idx: drag_idx,
+                                to_idx: i,
+                            });
+                            tab_drag_source = Some((is_left, i));
+                            ui.ctx().data_mut(|d| d.insert_temp(tab_drag_id, (is_left, i)));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
 
             // Drag & Drop onto Tab: Highlight and Drop
             let is_pointer_in_tab = pointer_pos.map_or(false, |p| rect.contains(p));
@@ -349,7 +387,9 @@ pub fn render_tab_half(
             let is_drag_over = is_dragging && is_pointer_in_tab;
 
             // 1. Tab Background
-            let bg = if is_drag_over {
+            let bg = if is_this_tab_drag_source {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 110)
+            } else if is_drag_over {
                 Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 80)
             } else if is_active_tab && is_pane_active {
                 c.bg_surface0()
@@ -360,7 +400,9 @@ pub fn render_tab_half(
             };
             ui.painter().rect_filled(rect, Rounding::ZERO, bg);
 
-            if is_drag_over {
+            if is_this_tab_drag_source {
+                ui.painter().rect_stroke(rect, Rounding::ZERO, Stroke::new(2.0, c.accent()));
+            } else if is_drag_over {
                 ui.painter().rect_stroke(rect, Rounding::ZERO, Stroke::new(1.5, c.accent()));
             }
 
@@ -500,7 +542,7 @@ pub fn render_tab_half(
             }
 
             // 7. Click interactions
-            if resp.clicked() && action.is_none() {
+            if resp.clicked() && action.is_none() && tab_drag_source.is_none() {
                 *action = Some(TabBarAction::SwitchTab { pane_is_left: is_left, tab_idx: i });
             }
             if resp.middle_clicked() && action.is_none() {

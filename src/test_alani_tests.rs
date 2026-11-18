@@ -1318,4 +1318,87 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[test]
+    fn test_30_ntfsfix_fallback_and_usb_drive_discovery() {
+        // 1. Sürücü keşif fonksiyonu (get_drives) findmnt + libc::statvfs ile doğru çalışmalı
+        let drives = crate::backend::fs_ops::get_drives();
+        assert!(!drives.is_empty(), "get_drives en az bir kök sürücü döndürmeli!");
+        assert!(drives.iter().any(|d| d.mount_point == "/" || d.device.starts_with("/dev/")),
+            "Sistem sürücüsü /dev/... altında bulunmalı!");
+        for d in &drives {
+            assert!(!d.device.is_empty());
+            assert!(!d.mount_point.is_empty());
+            assert!(!d.fs_type.is_empty());
+        }
+
+        // 2. Blok cihazları listesi (list_block_devices)
+        let block_devs = crate::backend::mounts::list_block_devices();
+        assert!(!block_devs.is_empty(), "list_block_devices en az bir blok cihaz döndürmeli!");
+
+        // 3. Oturum şifre kasası doğrulaması
+        let test_pass = "TestSudoPass123!".to_string();
+        crate::backend::fs_ops::set_root_password(test_pass.clone());
+        assert_eq!(crate::backend::fs_ops::get_root_password(), Some(test_pass));
+        crate::backend::fs_ops::clear_root_password();
+        assert_eq!(crate::backend::fs_ops::get_root_password(), None);
+    }
+
+    #[test]
+    fn test_31_tab_drag_reordering_and_bookmark_eject_actions() {
+        use crate::state::AppState;
+        use crate::ui::tab_bar::{TabBarAction, apply_tab_action};
+
+        // 1. TabState::reorder_tab matematiksel sıra ve aktif sekme güncelleme doğrulaması
+        let mut state = AppState::new();
+        state.tabs.tabs.clear();
+        state.tabs.tabs.push(crate::state::TabEntry::new("/home".into()));
+        state.tabs.tabs.push(crate::state::TabEntry::new("/tmp".into()));
+        state.tabs.tabs.push(crate::state::TabEntry::new("/etc".into()));
+        state.tabs.tabs.push(crate::state::TabEntry::new("/var".into()));
+        state.tabs.active_idx = 1; // Aktif olan /tmp
+
+        // 0. indeksteki /home'u 2. indekse taşı
+        state.tabs.reorder_tab(0, 2);
+        // Yeni dizi: [/tmp, /etc, /home, /var]
+        assert_eq!(state.tabs.tabs[0].path, "/tmp");
+        assert_eq!(state.tabs.tabs[1].path, "/etc");
+        assert_eq!(state.tabs.tabs[2].path, "/home");
+        assert_eq!(state.tabs.tabs[3].path, "/var");
+        assert_eq!(state.tabs.active_idx, 0, "Aktif sekme /tmp 0. indekse kaymalı!");
+
+        // 3. indeksteki /var'ı 0. indekse taşı
+        state.tabs.reorder_tab(3, 0);
+        // Yeni dizi: [/var, /tmp, /etc, /home]
+        assert_eq!(state.tabs.tabs[0].path, "/var");
+        assert_eq!(state.tabs.tabs[1].path, "/tmp");
+        assert_eq!(state.tabs.tabs[2].path, "/etc");
+        assert_eq!(state.tabs.tabs[3].path, "/home");
+        assert_eq!(state.tabs.active_idx, 1, "Aktif sekme /tmp 1. indekse kaymalı!");
+
+        // Aktif olan sekmenin kendisini (1. indeks /tmp) en sona (3) taşı
+        state.tabs.reorder_tab(1, 3);
+        // Yeni dizi: [/var, /etc, /home, /tmp]
+        assert_eq!(state.tabs.tabs[3].path, "/tmp");
+        assert_eq!(state.tabs.active_idx, 3, "Aktif sekme kendisi taşındığında active_idx yeni indeksi almalı!");
+
+        // 2. TabBarAction::ReorderTab üzerinden çalıştırma
+        apply_tab_action(&mut state, TabBarAction::ReorderTab {
+            pane_is_left: true,
+            from_idx: 3,
+            to_idx: 1,
+        });
+        assert_eq!(state.tabs.tabs[1].path, "/tmp");
+        assert_eq!(state.tabs.active_idx, 1);
+
+        // 3. Yer imi ekleme ve kaldırma
+        let test_bm_path = "/tmp/aex_test_bookmark_dir".to_string();
+        let _ = crate::backend::fs_ops::add_bookmark("Test BM".to_string(), test_bm_path.clone());
+        let bms = crate::backend::fs_ops::get_bookmarks();
+        assert!(bms.iter().any(|b| b.path == test_bm_path), "Eklenen yer imi listede olmalı!");
+
+        let _ = crate::backend::fs_ops::remove_bookmark(test_bm_path.clone());
+        let bms_after = crate::backend::fs_ops::get_bookmarks();
+        assert!(!bms_after.iter().any(|b| b.path == test_bm_path), "Kaldırılan yer imi listede bulunmamalı!");
+    }
 }

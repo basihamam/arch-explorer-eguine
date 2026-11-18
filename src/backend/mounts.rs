@@ -18,7 +18,7 @@ use zbus::proxy;
 use zbus::zvariant::Value;
 use zbus::Connection;
 
-const ZBUS_TIMEOUT: u64 = 5;
+const ZBUS_TIMEOUT: u64 = 20;
 
 // ---- Log ----
 
@@ -207,7 +207,7 @@ trait UDisks2Filesystem {
 
 pub fn list_block_devices() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,UUID"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,UUID,MODEL,TRAN,TYPE"])
         .output();
     let out = match out {
         Ok(o) => o,
@@ -228,7 +228,7 @@ pub fn list_block_devices() -> Vec<BlockDevice> {
 
 fn list_block_devices_fallback() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,UUID"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,TRAN,TYPE"])
         .output();
     let out = match out { Ok(o) => o, Err(_) => return vec![] };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -243,26 +243,60 @@ fn list_block_devices_fallback() -> Vec<BlockDevice> {
 }
 
 fn parse_lsblk_device(dev: &serde_json::Value, out: &mut Vec<BlockDevice>) {
+    let mut children_count = 0;
     if let Some(children) = dev["children"].as_array() {
+        children_count = children.len();
         for child in children { parse_lsblk_device(child, out); }
     }
     let fs_type = dev["fstype"].as_str().unwrap_or("").to_string();
     let name    = dev["name"].as_str().unwrap_or("").to_string();
-    if name.is_empty() || fs_type.is_empty() { return; }
+    if name.is_empty() { return; }
+
     let mount_point = extract_mount_point(dev);
-    let is_windows  = matches!(fs_type.as_str(), "ntfs" | "ntfs-3g" | "exfat");
+
+    // loop cihazlarını snap/squashfs için filtrele, eğer kullanıcı tarafından mount edilmemişse
+    if name.starts_with("loop") && mount_point.as_deref().map(|mp| mp.starts_with("/var/lib/snapd")).unwrap_or(true) {
+        return;
+    }
+
+    // Çocuk partisyonları olan disklerin kendisini sadece doğrudan mount edilmişse ekle;
+    // Eğer mount edilmemişse ve alt partisyonları varsa çocukları eklemek yeterlidir.
+    // Ancak alt partisyonu yoksa (tek parça USB disk örn /dev/sda, /dev/sdc), o zaman ekle!
+    if children_count > 0 && mount_point.is_none() {
+        return;
+    }
+
+    let dev_path = format!("/dev/{}", name);
+    let final_mount = mount_point.or_else(|| get_mount_status(dev_path.clone()));
+
+    let is_windows  = matches!(fs_type.to_lowercase().as_str(), "ntfs" | "ntfs-3g" | "exfat" | "vfat" | "fat32" | "fat");
     let label_raw   = dev["label"].as_str().unwrap_or("").to_string();
-    let label       = if label_raw.is_empty() { name.clone() } else { label_raw };
+    let label       = if !label_raw.is_empty() && label_raw != "." {
+        label_raw
+    } else if let Some(model) = dev["model"].as_str().filter(|m| !m.trim().is_empty()) {
+        model.trim().to_string()
+    } else {
+        name.clone()
+    };
+
+    let final_fs = if !fs_type.is_empty() {
+        fs_type
+    } else if final_mount.is_some() {
+        "mounted".to_string()
+    } else {
+        "disk".to_string()
+    };
+
     out.push(BlockDevice {
-        device: format!("/dev/{}", name),
+        device: dev_path,
         name: name.clone(),
         size: dev["size"].as_str().unwrap_or("?").to_string(),
         label,
         uuid: dev["uuid"].as_str().unwrap_or("").to_string(),
-        is_mounted: mount_point.is_some(),
-        mount_point,
+        is_mounted: final_mount.is_some(),
+        mount_point: final_mount,
         is_windows,
-        fs_type,
+        fs_type: final_fs,
     })
 }
 
@@ -300,17 +334,32 @@ pub async fn mount_ntfs_windows_disk(device: String, label: Option<String>, _mou
 }
 
 pub async fn mount_ntfs_force_fix(device: String, label: Option<String>) -> Result<MountResult, String> {
-    mlog("NTFSFIX", &format!("Hiberfil temizleniyor: {}", device));
-    match run_cmd(&["ntfsfix", "-d", &device]) {
-        Ok(o) => {
-            mlog("NTFSFIX", &format!("OK: {}", o.trim()));
-            full_mount_chain(device, label.unwrap_or_default()).await
+    mlog("NTFSFIX", &format!("Hiberfil ve dirty flag temizleniyor: {}", device));
+    
+    // 1. Önce oturumda kayıtlı şifre varsa sudo ile dene
+    let fix_ok = if let Some(pw) = crate::backend::fs_ops::get_root_password() {
+        match sudo_ntfsfix(&device, &pw) {
+            Ok(o) => { mlog("NTFSFIX", &format!("sudo ntfsfix OK: {}", o.trim())); true }
+            Err(e) => { mlog("NTFSFIX", &format!("sudo ntfsfix HATA: {}", e.trim())); false }
         }
-        Err(e) => {
-            mlog("NTFSFIX", &format!("HATA: {}", e.trim()));
-            Err(format!("ntfsfix başarısız: {}", e))
+    } else {
+        false
+    };
+
+    // 2. Sudo olmadıysa pkexec ile veya doğrudan ntfsfix dene
+    if !fix_ok {
+        match run_cmd(&["pkexec", "ntfsfix", "-d", &device]).or_else(|_| run_cmd(&["ntfsfix", "-d", &device])) {
+            Ok(o) => {
+                mlog("NTFSFIX", &format!("pkexec/plain ntfsfix OK: {}", o.trim()));
+            }
+            Err(e) => {
+                mlog("NTFSFIX", &format!("ntfsfix HATA: {}", e.trim()));
+                return Err(format!("ntfsfix başarısız: {}", e));
+            }
         }
     }
+
+    full_mount_chain(device, label.unwrap_or_default()).await
 }
 
 pub async fn mount_ntfs_with_password(
@@ -368,6 +417,31 @@ pub async fn mount_ntfs_with_password(
             return Ok(MountResult { success: false, mount_point: String::new(), message: "WRONG_PASSWORD".into() });
         }
         Err(e) => mlog("SUDO_MOUNT", &format!("ntfs-3g HATA: {}", e)),
+    }
+
+    // ntfsfix -d fallback (dirty volume, $MFTMirr mismatch, or unclean shutdown recovery)
+    mlog("SUDO_MOUNT", "NTFS disk tutarsızlığı / dirty flag onarımı deneniyor: sudo ntfsfix -d");
+    match sudo_ntfsfix(&device, &password) {
+        Ok(fix_out) => {
+            mlog("SUDO_MOUNT", &format!("ntfsfix -d tamamlandı: {} → ntfs-3g ile tekrar deneniyor", fix_out.trim()));
+            match sudo_mount(&device, &mp, "ntfs-3g", &password) {
+                Ok(true) => {
+                    mlog("SUDO_MOUNT", "BAŞARILI: ntfsfix sonrası ntfs-3g");
+                    return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("sudo+ntfsfix+ntfs-3g: {}", mp) });
+                }
+                Ok(false) => mlog("SUDO_MOUNT", "ntfsfix sonrası ntfs-3g başarısız (false)"),
+                Err(e) if e == "WRONG_PASSWORD" => {
+                    return Ok(MountResult { success: false, mount_point: String::new(), message: "WRONG_PASSWORD".into() });
+                }
+                Err(e) => mlog("SUDO_MOUNT", &format!("ntfsfix sonrası ntfs-3g HATA: {}", e)),
+            }
+        }
+        Err(e) if e == "WRONG_PASSWORD" => {
+            return Ok(MountResult { success: false, mount_point: String::new(), message: "WRONG_PASSWORD".into() });
+        }
+        Err(e) => {
+            mlog("SUDO_MOUNT", &format!("sudo ntfsfix başarısız: {}", e));
+        }
     }
 
     // ext4 / vfat / auto (Windows olmayan diskler için)
@@ -689,6 +763,39 @@ fn sudo_mount(device: &str, mp: &str, fs: &str, password: &str) -> Result<bool, 
 
     if is_wrong_password(&stderr) { Err("WRONG_PASSWORD".into()) }
     else { Ok(out.status.success()) }
+}
+
+pub fn sudo_ntfsfix(device: &str, password: &str) -> Result<String, String> {
+    mlog("SUDO", &format!("sudo ntfsfix -d {} başlatılıyor", device));
+    let mut child = Command::new("sudo")
+        .args(["-S", "ntfsfix", "-d", device])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+    }
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let combined = format!("{}{}", stdout, stderr);
+
+    mlog("SUDO", &format!(
+        "sudo ntfsfix -d {} → exit:{} stdout:'{}' stderr:'{}'",
+        device, out.status.code().unwrap_or(-1), stdout.trim(), stderr.trim()
+    ));
+
+    if is_wrong_password(&stderr) {
+        Err("WRONG_PASSWORD".into())
+    } else if out.status.success() {
+        Ok(combined)
+    } else {
+        Err(combined)
+    }
 }
 
 // ---- helpers ----

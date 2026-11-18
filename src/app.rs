@@ -900,6 +900,7 @@ impl ArchExplorer {
                             step: 1,
                         });
                         self.state.pending_root_wrong = false;
+                        self.state.root_auth_password.clear();
                     }
                 }
                 BackendMsg::BookmarksLoaded(bms) => {
@@ -1218,6 +1219,7 @@ impl ArchExplorer {
                         step: 1,
                     });
                     sw.state.pending_root_wrong = false;
+                    sw.state.root_auth_password.clear();
                 }
             }
             BackendMsg::BookmarksLoaded(bms) => {
@@ -4313,6 +4315,7 @@ fn render_delete_error_dialog(
             step: 1,
         });
         state.pending_root_wrong = false;
+        state.root_auth_password.clear();
     } else if action_skip {
         let remaining = err_diag.remaining_paths.clone();
         let perm = err_diag.permanent;

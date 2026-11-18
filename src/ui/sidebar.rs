@@ -146,7 +146,7 @@ pub fn render(
                 }
 
                 for dev in &visible_devices {
-                    device_sidebar_item(ui, t, state, dev);
+                    device_sidebar_item(ui, t, state, dev, tx);
                 }
 
                 if all_devices.len() > 5 {
@@ -288,7 +288,44 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
         ui.painter().rect_stroke(item_rect, Rounding::same(s.radius_sm), Stroke::new(1.5_f32, c.accent()));
     }
 
-    // Icon
+    // Sol çıkarma / yer imini silme butonu
+    let remove_btn_rect = Rect::from_center_size(
+        Pos2::new(item_rect.min.x + sp.sm + 4.0, item_rect.center().y),
+        Vec2::splat(16.0),
+    );
+    let remove_resp = ui.interact(
+        remove_btn_rect,
+        ui.id().with(format!("bm_rm_btn_{}", bm.path)),
+        Sense::click(),
+    ).on_hover_text("Yer İmlerinden Kaldır / Remove Bookmark");
+
+    let is_bm_hovered = resp.hovered() || remove_resp.hovered();
+    let rm_color = if remove_resp.hovered() {
+        ui.painter().rect_filled(remove_btn_rect, Rounding::same(3.0), c.danger().linear_multiply(0.25));
+        c.danger()
+    } else if is_bm_hovered {
+        c.text_hint()
+    } else {
+        Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 80)
+    };
+
+    ui.painter().text(
+        remove_btn_rect.center(),
+        Align2::CENTER_CENTER,
+        "✕",
+        FontId::new(9.5, FontFamily::Proportional),
+        rm_color,
+    );
+
+    if remove_resp.clicked() {
+        let p_del = bm.path.clone();
+        crate::backend::fs_ops::remove_bookmark(p_del).ok();
+        state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
+        state.notify.info("Yer imi kaldırıldı".into());
+        return;
+    }
+
+    // Icon (sol butondan sonra)
     let icon_str = sidebar_icon(t, &bm_icon);
     let icon_color = if bm_color.is_empty() {
         if is_active || is_drag_over { c.accent() } else { c.text_secondary() }
@@ -297,7 +334,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     };
 
     ui.painter().text(
-        item_rect.min + Vec2::new(sp.md + 2.0, item_rect.height() / 2.0),
+        item_rect.min + Vec2::new(sp.md + 14.0, item_rect.height() / 2.0),
         Align2::LEFT_CENTER,
         icon_str,
         FontId::new(t.icons.size_sm, FontFamily::Monospace),
@@ -307,7 +344,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     // Label
     let text_color = if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() };
     ui.painter().text(
-        item_rect.min + Vec2::new(sp.md + 22.0, item_rect.height() / 2.0),
+        item_rect.min + Vec2::new(sp.md + 34.0, item_rect.height() / 2.0),
         Align2::LEFT_CENTER,
         &bm_name,
         FontId::new(t.typography.size_sm, FontFamily::Proportional),
@@ -340,15 +377,16 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
             state.open_in_new_tab(bm_path.clone());
             ui.close_menu();
         }
-        if ui.button("Open").clicked() {
+        if ui.button("Aç / Open").clicked() {
             state.panels.close();
             state.navigate(bm_path.clone());
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Remove Bookmark").clicked() {
+        if ui.button(format!("{} Yer İmlerinden Kaldır / Remove Bookmark", icon(t, "trash"))).clicked() {
             crate::backend::fs_ops::remove_bookmark(bm_path).ok();
             state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
+            state.notify.info("Yer imi kaldırıldı".into());
             ui.close_menu();
         }
     });
@@ -361,6 +399,7 @@ fn device_sidebar_item(
     t: &AexTheme,
     state: &mut AppState,
     dev: &crate::backend::mounts::BlockDevice,
+    tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
 ) {
     let c  = &t.colors;
     let sp = &t.spacing;
@@ -468,7 +507,7 @@ fn device_sidebar_item(
         // Usage bar (eğer mounted ise ve drive_info varsa)
         if let Some(d) = drive_info {
             let bar_y = rect.min.y + 32.0;
-            let bar_w = (rect.width() - (sp.md + 24.0)).max(30.0);
+            let bar_w = (rect.width() - (sp.md + 48.0)).max(30.0);
             let bar_rect = Rect::from_min_size(
                 Pos2::new(rect.min.x + sp.md + 22.0, bar_y),
                 Vec2::new(bar_w, 2.5),
@@ -492,6 +531,49 @@ fn device_sidebar_item(
                 );
             }
         }
+
+        // Eject / Çıkar butonu (mounted ve kök dizin olmayan cihazlar için)
+        if dev.is_mounted && dev.mount_point.as_deref() != Some("/") {
+            let eject_btn_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - sp.md - 6.0, rect.min.y + 16.0),
+                Vec2::splat(20.0),
+            );
+            let eject_resp = ui.interact(
+                eject_btn_rect,
+                ui.id().with(format!("dev_eject_{}", dev.device)),
+                Sense::click(),
+            ).on_hover_text("Sürücüyü Çıkar / Unmount");
+
+            let eject_color = if eject_resp.hovered() {
+                ui.painter().rect_filled(eject_btn_rect, Rounding::same(4.0), c.warning().linear_multiply(0.25));
+                c.warning()
+            } else if resp.hovered() {
+                c.text_secondary()
+            } else {
+                Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 120)
+            };
+
+            ui.painter().text(
+                eject_btn_rect.center(),
+                Align2::CENTER_CENTER,
+                "⏏",
+                FontId::new(12.0, FontFamily::Proportional),
+                eject_color,
+            );
+
+            if eject_resp.clicked() {
+                let dev_target = dev.device.clone();
+                let tx2 = tx.clone();
+                std::thread::spawn(move || {
+                    let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                        .block_on(crate::backend::mounts::unmount_device(dev_target.clone()));
+                    match r {
+                        Ok(m) => { tx2.send(crate::app::BackendMsg::UnmountDone { success: true, message: m, target: dev_target }).ok(); }
+                        Err(e) => { tx2.send(crate::app::BackendMsg::UnmountDone { success: false, message: e, target: dev_target }).ok(); }
+                    }
+                });
+            }
+        }
     }
 
     if resp.clicked() {
@@ -508,19 +590,59 @@ fn device_sidebar_item(
     if dev.is_mounted {
         if let Some(ref mp) = dev.mount_point {
             let mp_path = mp.clone();
+            let dev_path = dev.device.clone();
+            let tx2 = tx.clone();
             resp.context_menu(|ui| {
                 if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
                     state.panels.close();
                     state.open_in_new_tab(mp_path.clone());
                     ui.close_menu();
                 }
-                if ui.button("Open").clicked() {
+                if ui.button("Aç / Open").clicked() {
                     state.panels.close();
                     state.navigate(mp_path.clone());
                     ui.close_menu();
                 }
+                if dev_path != "/" && mp_path != "/" {
+                    ui.separator();
+                    if ui.button(format!("{} Sürücüyü Çıkar / Unmount", icon(t, "drive"))).clicked() {
+                        let dev_clone = dev_path.clone();
+                        let tx_thread = tx2.clone();
+                        std::thread::spawn(move || {
+                            let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                                .block_on(crate::backend::mounts::unmount_device(dev_clone.clone()));
+                            match r {
+                                Ok(m) => { tx_thread.send(crate::app::BackendMsg::UnmountDone { success: true, message: m, target: dev_clone }).ok(); }
+                                Err(e) => { tx_thread.send(crate::app::BackendMsg::UnmountDone { success: false, message: e, target: dev_clone }).ok(); }
+                            }
+                        });
+                        ui.close_menu();
+                    }
+                }
             });
         }
+    } else {
+        let dev_path = dev.device.clone();
+        let label = dev.label.clone();
+        let tx2 = tx.clone();
+        resp.context_menu(|ui| {
+            if ui.button(format!("{} Sürücüyü Bağla / Mount", icon(t, "mount"))).clicked() {
+                let d = dev_path.clone();
+                let l = label.clone();
+                let tx_thread = tx2.clone();
+                std::thread::spawn(move || {
+                    let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                        .block_on(crate::backend::mounts::mount_device(d.clone(), if l.is_empty() { None } else { Some(l.clone()) }));
+                    match r {
+                        Ok(mr) if mr.success => { tx_thread.send(crate::app::BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok(); }
+                        Ok(mr) if mr.message.starts_with("PASSWORD_REQUIRED") => { tx_thread.send(crate::app::BackendMsg::MountNeedsPassword { device: d, label: l, error: mr.message }).ok(); }
+                        Ok(mr) => { tx_thread.send(crate::app::BackendMsg::MountDone { success: false, message: mr.message, mount_point: String::new() }).ok(); }
+                        Err(e) => { tx_thread.send(crate::app::BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok(); }
+                    }
+                });
+                ui.close_menu();
+            }
+        });
     }
 
     // Drop files onto mounted block device

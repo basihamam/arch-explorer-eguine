@@ -1394,6 +1394,91 @@ pub fn read_text_file(path: String) -> Result<String, String> {
 }
 
 pub fn get_drives() -> Vec<DriveInfo> {
+    if let Ok(drives) = get_drives_via_findmnt() {
+        if !drives.is_empty() {
+            return drives;
+        }
+    }
+    get_drives_fallback_df()
+}
+
+fn get_drives_via_findmnt() -> Result<Vec<DriveInfo>, String> {
+    let out = Command::new("findmnt")
+        .args(["-J", "-l"])
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !out.status.success() {
+        return Err("findmnt failed".to_string());
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| e.to_string())?;
+
+    let filesystems = val["filesystems"].as_array()
+        .ok_or_else(|| "missing filesystems array".to_string())?;
+
+    let mut drives = Vec::new();
+    let mut seen_mounts = std::collections::HashSet::new();
+
+    for fs in filesystems {
+        let source = fs["source"].as_str().unwrap_or("");
+        let target = fs["target"].as_str().unwrap_or("");
+        let fstype = fs["fstype"].as_str().unwrap_or("");
+
+        if target.is_empty() || !source.starts_with("/dev/") {
+            continue;
+        }
+
+        // Clean subvolume or bracketed source: "/dev/nvme0n1p3[/@]" -> "/dev/nvme0n1p3"
+        let clean_dev = source.split('[').next().unwrap_or(source).to_string();
+
+        // Snap loop filtrele
+        if clean_dev.starts_with("/dev/loop") && target.starts_with("/var/lib/snapd") {
+            continue;
+        }
+
+        if seen_mounts.contains(target) {
+            continue;
+        }
+        seen_mounts.insert(target.to_string());
+
+        let (total, used, available) = get_fs_statvfs(target).unwrap_or((0, 0, 0));
+        let name = target.split('/').filter(|s| !s.is_empty()).last().unwrap_or(&clean_dev).to_string();
+
+        drives.push(DriveInfo {
+            device: clean_dev,
+            mount_point: target.to_string(),
+            total,
+            used,
+            available,
+            fs_type: fstype.to_string(),
+            name,
+        });
+    }
+
+    Ok(drives)
+}
+
+fn get_fs_statvfs(path: &str) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    let c_path = CString::new(path).ok()?;
+    let mut stat: MaybeUninit<libc::statvfs> = MaybeUninit::uninit();
+    if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } == 0 {
+        let stat = unsafe { stat.assume_init() };
+        let block_size = stat.f_frsize as u64;
+        let total = stat.f_blocks as u64 * block_size;
+        let available = stat.f_bavail as u64 * block_size;
+        let free = stat.f_bfree as u64 * block_size;
+        let used = total.saturating_sub(free);
+        Some((total, used, available))
+    } else {
+        None
+    }
+}
+
+fn get_drives_fallback_df() -> Vec<DriveInfo> {
     let output = Command::new("df")
         .args(["-h", "--output=source,target,size,used,avail,fstype"])
         .output();
