@@ -205,6 +205,9 @@ pub struct ListViewColumns {
     pub show_modified: bool,
     #[serde(default = "default_col_order")]
     pub order: Vec<String>,
+    /// Ad sütununun minimum genişliği (sürükleyerek ayarlanır)
+    #[serde(default = "default_name_col_min_w")]
+    pub name_col_min_w: f32,
 }
 
 fn default_type_w() -> f32 { 90.0 }
@@ -216,6 +219,7 @@ fn default_show_perm() -> bool { true }
 fn default_show_created() -> bool { false }
 fn default_show_accessed() -> bool { false }
 fn default_show_modified() -> bool { true }
+fn default_name_col_min_w() -> f32 { 140.0 }
 
 impl Default for ListViewColumns {
     fn default() -> Self {
@@ -233,6 +237,7 @@ impl Default for ListViewColumns {
             show_accessed: false,
             show_modified: true,
             order: default_col_order(),
+            name_col_min_w: 140.0,
         }
     }
 }

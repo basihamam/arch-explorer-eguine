@@ -1859,6 +1859,19 @@ impl eframe::App for ArchExplorer {
             || self.state.pending_root_auth.is_some()
             || self.state.delete_error_dialog.is_some();
 
+        // 9. Otomatik sonraki medya — video/ses bitince dosya sıralamasındaki sıradaki öğeye geç
+        if self.state.media_player.is_playing
+            && !self.state.media_player.is_paused
+            && self.state.media_player.total_duration > 0.0
+        {
+            let elapsed = self.state.media_player.elapsed_secs();
+            let total   = self.state.media_player.total_duration;
+            // Sürenin 0.3s içine geldiyse sonraki medyaya otomatik geç
+            if elapsed >= total - 0.3 {
+                self.state.navigate_media_sibling(true);
+            }
+        }
+
         if is_active {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }

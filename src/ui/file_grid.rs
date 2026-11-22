@@ -165,9 +165,11 @@ impl ListTableLayout {
 
         let sum_cols_w: f32 = columns.iter().map(|c| c.width).sum();
         let right_pad = 24.0;
-        let min_w = prefix_w + 140.0 + sum_cols_w + right_pad;
+        // name_col_min_w: kullanıcının Ad sütununu sürükleyerek ayarladığı minimum genişlik
+        let name_col_min = state.list_columns.name_col_min_w.clamp(80.0, 1200.0);
+        let min_w = prefix_w + name_col_min + sum_cols_w + right_pad;
         let total_w = avail_w.max(min_w);
-        let name_w = total_w - prefix_w - sum_cols_w - right_pad;
+        let name_w = (total_w - prefix_w - sum_cols_w - right_pad).max(name_col_min);
         let name_x_start = prefix_w;
         let name_x_end = prefix_w + name_w;
 
@@ -2109,6 +2111,46 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
     let mut changed = false;
     let mut is_resizing_any = false;
 
+    // ── Sütun sürükleme (reorder) state ──────────────────────────────────────
+    // Kullanıcı sütun ORTASINI (kenar değil) basılı tutup sürüklerse sütunu taşır
+    let drag_col_id   = Id::new(format!("col_drag_key_{}", pane_tag));
+    let drag_col_orig = Id::new(format!("col_drag_orig_{}", pane_tag)); // sürüklemenin başladığı x
+    let drag_col_key: Option<String> = ui.ctx().data_mut(|d| d.get_temp(drag_col_id));
+    let is_col_drag_active = drag_col_key.is_some();
+
+    // Sürükleme bitti mi?
+    if is_col_drag_active && ui.input(|i| !i.pointer.primary_down()) {
+        // Drop: imlecin olduğu konuma göre sıraya koy
+        if let (Some(drag_key), Some(ptr)) = (
+            drag_col_key.clone(),
+            ui.input(|i| i.pointer.interact_pos()),
+        ) {
+            // Hangi sütunun üzerine bırakıldı?
+            for col in &layout.columns {
+                let col_center_x = head_rect.min.x + (col.x_start + col.x_end) / 2.0;
+                if ptr.x < col_center_x + col.width / 2.0 && &col.key != &drag_key {
+                    // drag_key'i col.key'in soluna taşı
+                    state.list_columns.ensure_all_columns();
+                    let order = &mut state.list_columns.order;
+                    if let Some(from) = order.iter().position(|k| k == &drag_key) {
+                        order.remove(from);
+                        if let Some(to) = order.iter().position(|k| k == &col.key) {
+                            order.insert(to, drag_key.clone());
+                        } else {
+                            order.push(drag_key.clone());
+                        }
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            d.remove::<String>(drag_col_id);
+            d.remove::<f32>(drag_col_orig);
+        });
+    }
+
     // 1. Name column header
     let name_header_rect = Rect::from_min_max(
         Pos2::new(head_rect.min.x + layout.name_x_start, head_rect.min.y),
@@ -2140,32 +2182,29 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
         if state.dir.sort_by == crate::state::SortBy::Name { c.accent() } else { c.text_hint() },
     );
 
-    // Divider between Name and first column
-    if let Some(first_col) = layout.columns.first() {
-        let div_x = head_rect.min.x + layout.name_x_end;
-        let div_rect = Rect::from_min_max(Pos2::new(div_x - 4.0, head_rect.min.y), Pos2::new(div_x + 4.0, head_rect.max.y));
-        let div_resp = ui.interact(div_rect, Id::new(format!("div_hdr_name_{}", pane_tag)), Sense::click_and_drag());
-        if div_resp.hovered() || div_resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        }
-        if div_resp.dragged() {
-            is_resizing_any = true;
-            let delta = div_resp.drag_delta().x;
-            match first_col.key.as_str() {
-                "type" => state.list_columns.type_w = (state.list_columns.type_w - delta).clamp(50.0, 300.0),
-                "size" => state.list_columns.size_w = (state.list_columns.size_w - delta).clamp(60.0, 300.0),
-                "perm" => state.list_columns.perm_w = (state.list_columns.perm_w - delta).clamp(60.0, 300.0),
-                "created" => state.list_columns.created_w = (state.list_columns.created_w - delta).clamp(80.0, 400.0),
-                "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w - delta).clamp(80.0, 400.0),
-                "modified" => state.list_columns.modified_w = (state.list_columns.modified_w - delta).clamp(80.0, 400.0),
-                _ => {}
-            }
-            changed = true;
-        }
-        let is_active = div_resp.hovered() || div_resp.dragged();
-        let stroke_col = if is_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
-        ui.painter().vline(div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if is_active { 2.0 } else { 1.0 }, stroke_col));
+    // Ad sütunu sağ kenara resize handle (name_col_min_w ayarlar)
+    let name_div_x = head_rect.min.x + layout.name_x_end;
+    let name_div_rect = Rect::from_min_max(
+        Pos2::new(name_div_x - 4.0, head_rect.min.y),
+        Pos2::new(name_div_x + 4.0, head_rect.max.y),
+    );
+    let name_div_resp = ui.interact(
+        name_div_rect,
+        Id::new(format!("div_hdr_name_{}", pane_tag)),
+        Sense::click_and_drag(),
+    );
+    if name_div_resp.hovered() || name_div_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
     }
+    if name_div_resp.dragged() {
+        is_resizing_any = true;
+        let delta = name_div_resp.drag_delta().x;
+        state.list_columns.name_col_min_w = (state.list_columns.name_col_min_w + delta).clamp(80.0, 1200.0);
+        changed = true;
+    }
+    let name_div_active = name_div_resp.hovered() || name_div_resp.dragged();
+    let name_div_col = if name_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
+    ui.painter().vline(name_div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if name_div_active { 2.0 } else { 1.0 }, name_div_col));
 
     // 2. Each column header & divider
     for col in &layout.columns {
@@ -2173,42 +2212,68 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
             Pos2::new(head_rect.min.x + col.x_start + 4.0, head_rect.min.y),
             Pos2::new(head_rect.min.x + col.x_end - 4.0, head_rect.max.y),
         );
-        let resp = ui.interact(col_rect, Id::new(format!("hdr_{}_{}", col.key, pane_tag)), Sense::click());
+        // Sütun header'ı: kenar bölgesini (son/ilk 6px) HARIÇ tut, orta kısım drag ile taşıma
+        let edge_zone = 6.0;
+        let col_mid_rect = Rect::from_min_max(
+            Pos2::new(col_rect.min.x + edge_zone, col_rect.min.y),
+            Pos2::new(col_rect.max.x - edge_zone, col_rect.max.y),
+        );
+
+        // Click+drag — ama yalnızca orta bölgede sürüklemeye izin ver
+        let resp = ui.interact(col_rect, Id::new(format!("hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
         if resp.hovered() {
             ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
         }
 
-        // Left/Right reorder buttons on hover
-        let mut reordered = false;
-        if resp.hovered() && col_rect.width() > 50.0 {
-            let btn_size = Vec2::new(14.0, 14.0);
-            let btn_left_rect = Rect::from_center_size(Pos2::new(col_rect.min.x + 8.0, col_rect.center().y), btn_size);
-            let btn_right_rect = Rect::from_center_size(Pos2::new(col_rect.min.x + 22.0, col_rect.center().y), btn_size);
-
-            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                if btn_left_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
-                    state.list_columns.move_col_left(&col.key);
-                    reordered = true;
-                    changed = true;
-                } else if btn_right_rect.contains(ptr) && ui.input(|i| i.pointer.primary_clicked()) {
-                    state.list_columns.move_col_right(&col.key);
-                    reordered = true;
-                    changed = true;
-                }
-            }
-
-            ui.painter().text(btn_left_rect.center(), Align2::CENTER_CENTER, "◀", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
-            ui.painter().text(btn_right_rect.center(), Align2::CENTER_CENTER, "▶", FontId::new(9.0, FontFamily::Proportional), c.text_secondary());
+        // Sütun taşıma: orta kısımda drag başladıysa ve kenar değilse
+        let drag_started_mid = resp.drag_started() && ui.input(|i| {
+            i.pointer.press_origin().map(|o| col_mid_rect.contains(o)).unwrap_or(false)
+        });
+        if drag_started_mid && !is_col_drag_active && !name_div_resp.dragged() {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_col_id, col.key.clone()));
         }
 
-        if resp.clicked() && !reordered {
-            let (new_by, new_asc) = if state.dir.sort_by == col.sort {
-                (col.sort, !state.dir.sort_asc)
-            } else {
-                (col.sort, true)
-            };
-            state.set_sort_for_current_dir(new_by, new_asc);
-            changed = true;
+        // Aktif drag ghost: bu sütun sürükleniyorsa opaklık düşür
+        let this_is_dragged = drag_col_key.as_deref() == Some(&col.key);
+
+        // Sürükleme devam ediyorsa ghost çiz
+        if this_is_dragged {
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                // Orijinal header pozisyonuna yarı-şeffaf ghost
+                ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 30));
+                ui.painter().rect_stroke(col_rect, Rounding::same(3.0), Stroke::new(1.0, c.accent()));
+                // Drop indicator: imleç hangi sütunun üzerindeyse orayı işaretle
+                for other in &layout.columns {
+                    let other_center_x = head_rect.min.x + (other.x_start + other.x_end) / 2.0;
+                    if &other.key != &col.key && (ptr.x - other_center_x).abs() < other.width / 2.0 {
+                        let ind_x = head_rect.min.x + other.x_start;
+                        ui.painter().vline(ind_x, head_rect.min.y..=head_rect.max.y, Stroke::new(2.0, c.accent()));
+                        break;
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // Sütun üst ortasında sürükleme imleci (edge olmayan yerde)
+        if resp.hovered() && !name_div_resp.dragged() {
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                if col_mid_rect.contains(ptr) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+        }
+
+        if !this_is_dragged {
+            if resp.clicked() {
+                let (new_by, new_asc) = if state.dir.sort_by == col.sort {
+                    (col.sort, !state.dir.sort_asc)
+                } else {
+                    (col.sort, true)
+                };
+                state.set_sort_for_current_dir(new_by, new_asc);
+                changed = true;
+            }
         }
 
         let is_active_sort = state.dir.sort_by == col.sort;
@@ -2225,7 +2290,7 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
             if is_active_sort { c.accent() } else { c.text_hint() },
         );
 
-        // Divider on right edge of column
+        // Divider on right edge of column (resize)
         let div_x = head_rect.min.x + col.x_end;
         let div_rect = Rect::from_min_max(Pos2::new(div_x - 4.0, head_rect.min.y), Pos2::new(div_x + 4.0, head_rect.max.y));
         let div_resp = ui.interact(div_rect, Id::new(format!("div_hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
@@ -2236,10 +2301,10 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
             is_resizing_any = true;
             let delta = div_resp.drag_delta().x;
             match col.key.as_str() {
-                "type" => state.list_columns.type_w = (state.list_columns.type_w + delta).clamp(50.0, 300.0),
-                "size" => state.list_columns.size_w = (state.list_columns.size_w + delta).clamp(60.0, 300.0),
-                "perm" => state.list_columns.perm_w = (state.list_columns.perm_w + delta).clamp(60.0, 300.0),
-                "created" => state.list_columns.created_w = (state.list_columns.created_w + delta).clamp(80.0, 400.0),
+                "type"     => state.list_columns.type_w     = (state.list_columns.type_w     + delta).clamp(50.0, 300.0),
+                "size"     => state.list_columns.size_w     = (state.list_columns.size_w     + delta).clamp(60.0, 300.0),
+                "perm"     => state.list_columns.perm_w     = (state.list_columns.perm_w     + delta).clamp(60.0, 300.0),
+                "created"  => state.list_columns.created_w  = (state.list_columns.created_w  + delta).clamp(80.0, 400.0),
                 "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
                 "modified" => state.list_columns.modified_w = (state.list_columns.modified_w + delta).clamp(80.0, 400.0),
                 _ => {}

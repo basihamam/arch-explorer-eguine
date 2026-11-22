@@ -198,6 +198,22 @@ pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
                 }
                 let _ = child.wait();
             }
+
+            // x-special/gnome-copied-files: cut/copy satırını Nautilus/Dolphin/Nemo uyumlu olarak yaz
+            // Bu olmadan diğer dosya yöneticileri kesilmiş dosyayı kopyalama olarak işler!
+            if let Ok(mut child) = std::process::Command::new("wl-copy")
+                .args(["-t", "x-special/gnome-copied-files"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(gnome_copied.as_bytes());
+                }
+                let _ = child.wait();
+            }
         }
 
         // 2. X11 ortamında xclip ile yaz
