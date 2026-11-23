@@ -1025,8 +1025,20 @@ impl ArchExplorer {
                         }
                     }
 
-                    // Du cache'i invalidate et
+                    // Du cache ve preview cache'i invalidate et
                     crate::backend::du_cache::invalidate(&changed_dir);
+                    self.state.du_sizes.remove(&changed_dir);
+                    self.state.preview_cache.remove(&changed_dir);
+                    if let Some(parent) = std::path::Path::new(&changed_dir).parent() {
+                        let p_str = parent.to_string_lossy().to_string();
+                        crate::backend::du_cache::invalidate(&p_str);
+                        self.state.du_sizes.remove(&p_str);
+                        self.state.preview_cache.remove(&p_str);
+                    }
+                    for sw in &mut self.sub_windows {
+                        sw.state.du_sizes.remove(&changed_dir);
+                        sw.state.preview_cache.remove(&changed_dir);
+                    }
                 }
                 BackendMsg::ChecksumDone { md5, sha256, path } => {
                     self.state.pending_checksum = Some((path, md5, sha256));
@@ -1142,6 +1154,17 @@ impl ArchExplorer {
                             if selected_paths.contains(loading) {
                                 self.state.preview_loading = None;
                             }
+                        }
+
+                        // Hedef klasörün ve ebeveyninin önbelleklerini temizle (öğe sayısı ve boyutu anında güncellensin!)
+                        crate::backend::du_cache::invalidate(&target_dir);
+                        self.state.du_sizes.remove(&target_dir);
+                        self.state.preview_cache.remove(&target_dir);
+                        if let Some(parent) = std::path::Path::new(&target_dir).parent() {
+                            let p_str = parent.to_string_lossy().to_string();
+                            crate::backend::du_cache::invalidate(&p_str);
+                            self.state.du_sizes.remove(&p_str);
+                            self.state.preview_cache.remove(&p_str);
                         }
 
                         // Sekmelerin önbelleklenmiş girdi listesini geçersiz kıl (her sekme taze disk listesini okusun)
@@ -1422,6 +1445,15 @@ impl ArchExplorer {
                         if selected_paths.contains(loading) {
                             sw.state.preview_loading = None;
                         }
+                    }
+                    crate::backend::du_cache::invalidate(&target_dir);
+                    sw.state.du_sizes.remove(&target_dir);
+                    sw.state.preview_cache.remove(&target_dir);
+                    if let Some(parent) = std::path::Path::new(&target_dir).parent() {
+                        let p_str = parent.to_string_lossy().to_string();
+                        crate::backend::du_cache::invalidate(&p_str);
+                        sw.state.du_sizes.remove(&p_str);
+                        sw.state.preview_cache.remove(&p_str);
                     }
                     for tab in &mut sw.state.tabs.tabs {
                         tab.entries = None;

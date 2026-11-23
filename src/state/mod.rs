@@ -2605,19 +2605,17 @@ impl AppState {
             return 0;
         }
         let mut sum = 0u64;
-        for &(lo, hi) in &self.selection.ranges {
-            let max_idx = hi.min(self.dir.entries.len().saturating_sub(1));
-            for i in lo..=max_idx {
-                let e = &self.dir.entries[i];
-                if !e.is_dir {
-                    sum += e.size;
-                }
-            }
-        }
-        for p in &self.selection.selected {
+        let paths = self.selection.all_paths(&self.dir.entries);
+        for p in &paths {
             if let Some(e) = self.dir.entries.iter().find(|e| &e.path == p) {
                 if !e.is_dir {
                     sum += e.size;
+                } else if let Some(&sz) = self.du_sizes.get(&e.path) {
+                    sum += sz;
+                } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&e.path) {
+                    sum += sz;
+                } else if let Some(sz) = crate::backend::du_cache::get_dir_shallow_size(&e.path) {
+                    sum += sz;
                 }
             }
         }
@@ -3365,19 +3363,17 @@ impl PaneSnapshot {
             return 0;
         }
         let mut sum = 0u64;
-        for &(lo, hi) in &self.selection.ranges {
-            let max_idx = hi.min(self.dir.entries.len().saturating_sub(1));
-            for i in lo..=max_idx {
-                let e = &self.dir.entries[i];
-                if !e.is_dir {
-                    sum += e.size;
-                }
-            }
-        }
-        for p in &self.selection.selected {
+        let paths = self.selection.all_paths(&self.dir.entries);
+        for p in &paths {
             if let Some(e) = self.dir.entries.iter().find(|e| &e.path == p) {
                 if !e.is_dir {
                     sum += e.size;
+                } else if let Some(&sz) = self.du_sizes.get(&e.path) {
+                    sum += sz;
+                } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&e.path) {
+                    sum += sz;
+                } else if let Some(sz) = crate::backend::du_cache::get_dir_shallow_size(&e.path) {
+                    sum += sz;
                 }
             }
         }

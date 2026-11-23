@@ -116,21 +116,69 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 .color(c.accent()).size(t.typography.size_xs));
         } else {
             // Item count & Selected count clearly shown at bottom-left
-            if sel_count > 0 {
+            if sel_count == 1 {
+                let paths = state.selected_paths();
+                let mut rendered = false;
+                if let Some(p) = paths.first() {
+                    if let Some(e) = state.dir.entries.iter().find(|e| &e.path == p) {
+                        if e.is_dir {
+                            let dir_info = crate::backend::du_cache::get_dir_info(p);
+                            let du_sz = state.du_sizes.get(p).copied()
+                                .or_else(|| crate::backend::du_cache::get_cached_size(p));
+
+                            let extra = if let Some((cnt, sz)) = dir_info {
+                                if let Some(real_sz) = du_sz {
+                                    format!("  •  {} öğe  •  {}", cnt, human_size(real_sz))
+                                } else if sz > 0 {
+                                    format!("  •  {} öğe  •  {}", cnt, human_size(sz))
+                                } else {
+                                    format!("  •  {} öğe", cnt)
+                                }
+                            } else if let Some(real_sz) = du_sz {
+                                format!("  •  {}", human_size(real_sz))
+                            } else {
+                                crate::backend::du_cache::request_dir_info(p, ui.ctx().clone());
+                                String::new()
+                            };
+
+                            ui.label(RichText::new(format!("1 / {} seçildi (Klasör{})", total, extra))
+                                .color(c.accent())
+                                .size(t.typography.size_xs)
+                                .strong());
+                            rendered = true;
+                        }
+                    }
+                }
+                if !rendered {
+                    ui.label(RichText::new(format!("1 / {} seçildi", total))
+                        .color(c.accent())
+                        .size(t.typography.size_xs)
+                        .strong());
+                    if sel_size > 0 {
+                        ui.label(RichText::new(format!("  •  {}", human_size(sel_size)))
+                            .color(c.text_hint()).size(t.typography.size_xs));
+                    }
+                }
+            } else if sel_count > 1 {
                 ui.label(RichText::new(format!("{} / {} seçildi", sel_count, total))
                     .color(c.accent())
                     .size(t.typography.size_xs)
                     .strong());
+                if sel_size > 0 {
+                    ui.label(RichText::new(format!("  •  {}", human_size(sel_size)))
+                        .color(c.text_hint()).size(t.typography.size_xs));
+                }
             } else {
-                ui.label(RichText::new(format!("{} öğe", total))
-                    .color(c.text_hint())
-                    .size(t.typography.size_xs));
-            }
-
-            // Selected size
-            if sel_count > 0 && sel_size > 0 {
-                ui.label(RichText::new(format!("  •  {}", human_size(sel_size)))
-                    .color(c.text_hint()).size(t.typography.size_xs));
+                let total_size: u64 = state.dir.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+                if total_size > 0 {
+                    ui.label(RichText::new(format!("{} öğe  •  {}", total, human_size(total_size)))
+                        .color(c.text_hint())
+                        .size(t.typography.size_xs));
+                } else {
+                    ui.label(RichText::new(format!("{} öğe", total))
+                        .color(c.text_hint())
+                        .size(t.typography.size_xs));
+                }
             }
 
             // Git status (eğer repo içindeyse)

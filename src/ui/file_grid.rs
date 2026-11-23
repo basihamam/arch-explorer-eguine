@@ -858,7 +858,14 @@ fn masonry_grid_item(
                     format_nemo_size(sz)
                 } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
                     format_nemo_size(sz)
+                } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
+                    if sz > 0 {
+                        format!("{} öğe · {}", cnt, format_nemo_size(sz))
+                    } else {
+                        format!("{} öğe", cnt)
+                    }
                 } else {
+                    crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
                     "klasör".into()
                 }
             } else {
@@ -1278,10 +1285,14 @@ fn grid_item(
                 format_nemo_size(sz)
             } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
                 format_nemo_size(sz)
-            } else if let Some(cnt) = crate::backend::du_cache::get_dir_item_count(&entry.path) {
-                format!("{} öğe", cnt)
+            } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
+                if sz > 0 {
+                    format!("{} öğe · {}", cnt, format_nemo_size(sz))
+                } else {
+                    format!("{} öğe", cnt)
+                }
             } else {
-                crate::backend::du_cache::request_dir_item_count(&entry.path, ui.ctx().clone());
+                crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
                 "Klasör".to_string()
             }
         } else {
@@ -1879,10 +1890,14 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                         human_size(sz)
                                     } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
                                         human_size(sz)
-                                    } else if let Some(cnt) = crate::backend::du_cache::get_dir_item_count(&entry.path) {
-                                        format!("{} öğe", cnt)
+                                    } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
+                                        if sz > 0 {
+                                            format!("{} öğe ({})", cnt, human_size(sz))
+                                        } else {
+                                            format!("{} öğe", cnt)
+                                        }
                                     } else {
-                                        crate::backend::du_cache::request_dir_item_count(&entry.path, ui.ctx().clone());
+                                        crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
                                         "…".into()
                                     }
                                 } else {
@@ -2610,7 +2625,14 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                     format_nemo_size(sz)
                                 } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
                                     format_nemo_size(sz)
+                                } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
+                                    if sz > 0 {
+                                        format_nemo_size(sz)
+                                    } else {
+                                        format!("{} öğe", cnt)
+                                    }
                                 } else {
+                                    crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
                                     String::new()
                                 }
                             } else {

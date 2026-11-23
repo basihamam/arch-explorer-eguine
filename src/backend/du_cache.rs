@@ -22,7 +22,7 @@ fn cache_path() -> std::path::PathBuf {
 use std::sync::{OnceLock, RwLock};
 
 static MEM_CACHE: OnceLock<RwLock<HashMap<String, DuEntry>>> = OnceLock::new();
-static DIR_COUNTS: OnceLock<RwLock<HashMap<String, usize>>> = OnceLock::new();
+static DIR_COUNTS: OnceLock<RwLock<HashMap<String, (usize, u64)>>> = OnceLock::new();
 static PENDING_DIR_COUNTS: OnceLock<RwLock<std::collections::HashSet<String>>> = OnceLock::new();
 
 fn load_cache() -> HashMap<String, DuEntry> {
@@ -69,7 +69,7 @@ fn get_mem_cache() -> &'static RwLock<HashMap<String, DuEntry>> {
     MEM_CACHE.get_or_init(|| RwLock::new(load_cache()))
 }
 
-fn get_dir_counts() -> &'static RwLock<HashMap<String, usize>> {
+fn get_dir_counts() -> &'static RwLock<HashMap<String, (usize, u64)>> {
     DIR_COUNTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -77,31 +77,36 @@ fn get_pending_counts() -> &'static RwLock<std::collections::HashSet<String>> {
     PENDING_DIR_COUNTS.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
 }
 
-/// Önbellekten boyut döner — bellekten anında, yoksa None
+/// Önbellekten boyut döner — bellekten anında, yoksa None (ASLA UI thread'i dondurmaz!)
 pub fn get_cached_size(path: &str) -> Option<u64> {
     let cache_lock = get_mem_cache().read().ok()?;
     let entry = cache_lock.get(path)?;
-    let age   = now_secs().saturating_sub(entry.timestamp);
+    let age = now_secs().saturating_sub(entry.timestamp);
     if age < stale_secs(path) {
-        if let Some(mount_used) = get_mount_used_bytes(path) {
-            if mount_used > 0 && entry.size_bytes > mount_used {
-                return Some(mount_used);
-            }
-        }
         Some(entry.size_bytes)
     } else {
         None
     }
 }
 
-/// Klasör içindeki öğe sayısını önbellekten döner
-pub fn get_dir_item_count(path: &str) -> Option<usize> {
+/// Klasör içindeki öğe sayısını ve dosya boyutunu (count, bytes) önbellekten döner
+pub fn get_dir_info(path: &str) -> Option<(usize, u64)> {
     get_dir_counts().read().ok().and_then(|c| c.get(path).copied())
 }
 
-/// Klasör öğe sayısını arka planda tek seferlik hesaplatır (flood engellemeli)
-pub fn request_dir_item_count(path: &str, ctx: egui::Context) {
-    if get_dir_item_count(path).is_some() {
+/// Klasör içindeki öğe sayısını önbellekten döner
+pub fn get_dir_item_count(path: &str) -> Option<usize> {
+    get_dir_info(path).map(|(cnt, _)| cnt)
+}
+
+/// Klasör içindeki doğrudan dosyaların toplam boyutunu önbellekten döner
+pub fn get_dir_shallow_size(path: &str) -> Option<u64> {
+    get_dir_info(path).map(|(_, sz)| sz)
+}
+
+/// Klasör öğe sayısını ve boyutunu arka planda tek seferlik hesaplatır (flood engellemeli)
+pub fn request_dir_info(path: &str, ctx: egui::Context) {
+    if get_dir_info(path).is_some() {
         return;
     }
     let is_already_pending = {
@@ -120,18 +125,29 @@ pub fn request_dir_item_count(path: &str, ctx: egui::Context) {
     if !is_already_pending {
         let p = path.to_string();
         std::thread::spawn(move || {
-            let count = match std::fs::read_dir(&p) {
-                Ok(rd) => rd.count(),
-                Err(_) => {
-                    if let Some(pw) = crate::backend::fs_ops::get_root_password() {
-                        crate::backend::fs_ops::count_directory_items_with_sudo(&p, &pw).unwrap_or(0)
-                    } else {
-                        0
+            let mut count = 0usize;
+            let mut total_size = 0u64;
+
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    for entry in rd.flatten() {
+                        count += 1;
+                        if let Ok(m) = entry.metadata() {
+                            if !m.is_dir() {
+                                total_size += m.len();
+                            }
+                        }
                     }
                 }
-            };
+                Err(_) => {
+                    if let Some(pw) = crate::backend::fs_ops::get_root_password() {
+                        count = crate::backend::fs_ops::count_directory_items_with_sudo(&p, &pw).unwrap_or(0);
+                    }
+                }
+            }
+
             if let Ok(mut map) = get_dir_counts().write() {
-                map.insert(p.clone(), count);
+                map.insert(p.clone(), (count, total_size));
             }
             if let Ok(mut pending) = get_pending_counts().write() {
                 pending.remove(&p);
@@ -139,6 +155,10 @@ pub fn request_dir_item_count(path: &str, ctx: egui::Context) {
             ctx.request_repaint();
         });
     }
+}
+
+pub fn request_dir_item_count(path: &str, ctx: egui::Context) {
+    request_dir_info(path, ctx);
 }
 
 /// du ve btrfs ile gerçek disk kullanımını hesapla ve cache'e yaz
@@ -198,23 +218,75 @@ pub fn compute_and_cache(path: String) -> u64 {
     size
 }
 
-/// Önbellekten invalidate et (inotify değişikliğinde)
+/// Önbellekten anında ve gecikmesiz invalidate et (inotify ve dosya aktarımlarında)
 pub fn invalidate(path: &str) {
-    let mut cache = load_cache();
-    cache.remove(path);
-    // Üst dizini de invalidate et
-    if let Some(parent) = Path::new(path).parent() {
-        cache.remove(&parent.to_string_lossy().to_string());
+    let p_owned = path.to_string();
+    let parent_owned = Path::new(path).parent().map(|p| p.to_string_lossy().to_string());
+
+    if let Ok(mut mem) = get_mem_cache().write() {
+        mem.remove(&p_owned);
+        if let Some(ref parent) = parent_owned {
+            mem.remove(parent);
+        }
     }
-    save_cache(&cache);
+    if let Ok(mut dc) = get_dir_counts().write() {
+        dc.remove(&p_owned);
+        if let Some(ref parent) = parent_owned {
+            dc.remove(parent);
+        }
+    }
+    if let Ok(mut pending) = get_pending_counts().write() {
+        pending.remove(&p_owned);
+        if let Some(ref parent) = parent_owned {
+            pending.remove(parent);
+        }
+    }
 }
 
 /// Tüm cache'i temizle
 pub fn clear_all() {
+    if let Ok(mut mem) = get_mem_cache().write() {
+        mem.clear();
+    }
+    if let Ok(mut dc) = get_dir_counts().write() {
+        dc.clear();
+    }
+    if let Ok(mut pending) = get_pending_counts().write() {
+        pending.clear();
+    }
     let p = cache_path();
     std::fs::remove_file(p).ok();
 }
 
 pub fn cache_entry_count() -> usize {
     load_cache().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_du_cache_and_dir_info_invalidation() {
+        let temp_dir = std::env::temp_dir().join(format!("aex_test_du_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let sub_file = temp_dir.join("test.txt");
+        std::fs::write(&sub_file, "hello world").unwrap();
+
+        let dir_str = temp_dir.to_string_lossy().to_string();
+
+        // 1. Manually insert info into DIR_COUNTS
+        if let Ok(mut dc) = get_dir_counts().write() {
+            dc.insert(dir_str.clone(), (1, 11));
+        }
+        assert_eq!(get_dir_item_count(&dir_str), Some(1));
+        assert_eq!(get_dir_shallow_size(&dir_str), Some(11));
+
+        // 2. Invalidate should remove it from memory immediately
+        invalidate(&dir_str);
+        assert_eq!(get_dir_info(&dir_str), None);
+
+        // Cleanup
+        std::fs::remove_dir_all(temp_dir).ok();
+    }
 }
