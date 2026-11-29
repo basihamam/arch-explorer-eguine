@@ -92,7 +92,7 @@ pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
     } else {
         // Normal p.exists() false dönebilir (root klasörlerinin altındaki dosyalar için)
         // Root şifresi varsa stat ile boyut ve tipini hızlıca al
-        if let Some(bytes) = crate::backend::fs_ops::run_elevated_command_with_output("stat", &["-c", "%s %F", &path]) {
+        if let Some(bytes) = crate::backend::fs_ops::run_elevated_command_with_output_for(&path, "stat", &["-c", "%s %F", &path]) {
             let s = String::from_utf8_lossy(&bytes).trim().to_string();
             let mut parts = s.split_whitespace();
             let sz = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -130,14 +130,14 @@ pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
                     break;
                 }
             }
-        } else if let Some(pw) = crate::backend::fs_ops::get_root_password() {
-            // Sudo ile klasör içeriğini tara
-            let py_dir = format!(r#"
-import os, stat, json
+        } else if let Some(pw) = crate::backend::fs_ops::get_root_password_for_path(&path) {
+            // Sudo ile klasör içeriğini tara (sys.argv[1] ile güvenli yol aktarımı)
+            let py_dir = r#"
+import os, stat, json, sys
 entries = []
 count = 0
 try:
-    with os.scandir("{path}") as it:
+    with os.scandir(sys.argv[1]) as it:
         for entry in it:
             count += 1
             if len(entries) < 10:
@@ -148,12 +148,12 @@ try:
                     continue
             if count > 1000:
                 break
-    print(json.dumps({{"status": "ok", "count": count, "entries": entries}}))
+    print(json.dumps({"status": "ok", "count": count, "entries": entries}))
 except Exception as e:
-    print(json.dumps({{"status": "error", "message": str(e)}}))
-"#);
+    print(json.dumps({"status": "error", "message": str(e)}))
+"#;
             let mut child = Command::new("sudo")
-                .args(["-S", "python3", "-c", &py_dir])
+                .args(["-S", "-p", "", "python3", "-c", py_dir, &path])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -231,18 +231,24 @@ except Exception as e:
             (rgba.into_raw(), nw, nh)
         });
 
-        // Eğer Rust `image` kütüphanesi formatı çözemediyse ffmpeg ile dene
-        if image_rgba.is_none() && std::fs::File::open(&path).is_ok() {
-            if let Ok(out) = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-i", &path, "-vf", "scale='min(2560,iw)':-1:flags=lanczos", "-vframes", "1", "-f", "image2", "-vcodec", "png", "pipe:1"])
-                .output()
-            {
-                if out.status.success() && !out.stdout.is_empty() {
-                    if let Ok(img) = image::load_from_memory(&out.stdout) {
-                        let rgba = img.to_rgba8();
-                        let (nw, nh) = rgba.dimensions();
-                        image_rgba = Some((rgba.into_raw(), nw, nh));
-                    }
+        // Eğer Rust `image` kütüphanesi formatı çözemediyse ffmpeg ile dene (normal veya elevated)
+        if image_rgba.is_none() {
+            let ff_bytes = if std::fs::File::open(&path).is_ok() {
+                std::process::Command::new("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-i", &path, "-vf", "scale='min(2560,iw)':-1:flags=lanczos", "-vframes", "1", "-f", "image2", "-vcodec", "png", "pipe:1"])
+                    .output()
+                    .ok()
+                    .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+            } else {
+                crate::backend::fs_ops::run_elevated_command_with_output_for(&path, "ffmpeg", &[
+                    "-nostdin", "-v", "error", "-i", &path, "-vf", "scale='min(2560,iw)':-1:flags=lanczos", "-vframes", "1", "-f", "image2", "-vcodec", "png", "pipe:1",
+                ])
+            };
+            if let Some(out_stdout) = ff_bytes {
+                if let Ok(img) = image::load_from_memory(&out_stdout) {
+                    let rgba = img.to_rgba8();
+                    let (nw, nh) = rgba.dimensions();
+                    image_rgba = Some((rgba.into_raw(), nw, nh));
                 }
             }
         }
@@ -427,7 +433,7 @@ fn detect_language(p: &PathBuf) -> Option<String> {
 /// ffprobe ile media metadata al — max 1.5 saniye zaman aşımı ile
 fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
     let is_readable = std::fs::File::open(path).is_ok();
-    let root_pw = crate::backend::fs_ops::get_root_password();
+    let root_pw = crate::backend::fs_ops::get_root_password_for_path(path);
 
     if !is_readable && root_pw.is_none() {
         return None;
@@ -468,7 +474,7 @@ fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
             }
         }
     } else {
-        let bytes = crate::backend::fs_ops::run_elevated_command_with_output("ffprobe", &[
+        let bytes = crate::backend::fs_ops::run_elevated_command_with_output_for(path, "ffprobe", &[
             "-v", "quiet",
             "-print_format", "json",
             "-show_format",
@@ -559,7 +565,7 @@ fn try_ffprobe(path: &str) -> Option<serde_json::Value> {
 /// Video'dan ilk saniyeden kare çıkar
 fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
     let is_readable = std::fs::File::open(path).is_ok();
-    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
         return None;
     }
 
@@ -567,6 +573,7 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
         let out_bytes = if is_readable {
             Command::new("ffmpeg")
                 .args([
+                    "-nostdin",
                     "-y",
                     "-ss", ss,
                     "-i", path,
@@ -579,7 +586,8 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
                 .ok()
                 .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
         } else {
-            crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
+            crate::backend::fs_ops::run_elevated_command_with_output_for(path, "ffmpeg", &[
+                "-nostdin",
                 "-y",
                 "-ss", ss,
                 "-i", path,
@@ -588,6 +596,23 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
                 "-vcodec", "mjpeg",
                 "pipe:1",
             ])
+            .or_else(|| {
+                let readable = crate::backend::fs_ops::make_file_readable_for_user(path, None).ok()?;
+                Command::new("ffmpeg")
+                    .args([
+                        "-nostdin",
+                        "-y",
+                        "-ss", ss,
+                        "-i", &readable,
+                        "-vframes", "1",
+                        "-f", "image2",
+                        "-vcodec", "mjpeg",
+                        "pipe:1",
+                    ])
+                    .output()
+                    .ok()
+                    .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+            })
         };
 
         if let Some(bytes) = out_bytes {
@@ -600,13 +625,14 @@ fn extract_video_frame(path: &str) -> Option<Vec<u8>> {
 /// Ses dosyasından gömülü albüm kapağını çıkar
 fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
     let is_readable = std::fs::File::open(path).is_ok();
-    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
         return None;
     }
 
     if is_readable {
         let out = Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-y",
                 "-i", path,
                 "-an",
@@ -623,7 +649,8 @@ fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
         }
         None
     } else {
-        crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
+        crate::backend::fs_ops::run_elevated_command_with_output_for(path, "ffmpeg", &[
+            "-nostdin",
             "-y",
             "-i", path,
             "-an",

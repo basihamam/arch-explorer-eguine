@@ -76,23 +76,55 @@ fn thumb_mtime(thumb: &Path) -> Option<SystemTime> {
     thumb.metadata().ok()?.modified().ok()
 }
 
+static ELEVATED_THUMB_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn record_elevated_thumb(dst: &Path) {
+    if let Ok(mut list) = ELEVATED_THUMB_FILES.lock() {
+        list.push(dst.to_path_buf());
+    }
+}
+
+/// Root süresi dolduğunda veya yetki bırakıldığında korumalı dosyalar için üretilmiş thumbnail önbelleklerini temizler.
+pub fn clear_elevated_cache_files() {
+    if let Ok(mut list) = ELEVATED_THUMB_FILES.lock() {
+        for p in list.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Thumbnail'i döner. Önce cache'i kontrol eder, stale ise yeniden üretir.
+/// Korumalı (root) dosyalar yalnızca yetki süresi (5 dk) dolmamışken önbellekten veya sudo ile servis edilir.
 /// `None` → üretilemedi (desteklenmeyen format vb.)
 pub fn get_thumbnail(src_path: &str, quality: ThumbQuality) -> Option<Vec<u8>> {
-    let src  = Path::new(src_path);
-    let dst  = thumb_path(src, quality);
+    let src = Path::new(src_path);
+    let dst = thumb_path(src, quality);
+    let is_readable = std::fs::File::open(src).is_ok();
+
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(src_path).is_none() {
+        return None;
+    }
 
     // Cache geçerli mi?
     if dst.exists() {
-        if let (Some(src_t), Some(dst_t)) = (src_mtime(src), thumb_mtime(&dst)) {
-            if dst_t >= src_t {
-                return std::fs::read(&dst).ok();
+        if is_readable {
+            if let (Some(src_t), Some(dst_t)) = (src_mtime(src), thumb_mtime(&dst)) {
+                if dst_t >= src_t {
+                    return std::fs::read(&dst).ok();
+                }
             }
+        } else {
+            // Root klasörlerindeki dosyalarda mtime okunamayabilir; yetki aktifken cache'i kullan
+            return std::fs::read(&dst).ok();
         }
     }
 
     // Üret + kaydet
-    generate_and_save(src, &dst, quality)
+    let out = generate_and_save(src, &dst, quality);
+    if out.is_some() && !is_readable {
+        record_elevated_thumb(&dst);
+    }
+    out
 }
 
 fn generate_and_save(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
@@ -143,7 +175,7 @@ fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
     let src_str = src.to_str()?;
     let is_readable = std::fs::File::open(src).is_ok();
 
-    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(src_str).is_none() {
         return None;
     }
 
@@ -151,6 +183,7 @@ fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
         let out_bytes = if is_readable {
             std::process::Command::new("ffmpeg")
                 .args([
+                    "-nostdin",
                     "-y",
                     "-ss", ss,
                     "-i", src_str,
@@ -163,7 +196,8 @@ fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
                 .ok()
                 .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
         } else {
-            crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
+            crate::backend::fs_ops::run_elevated_command_with_output_for(src_str, "ffmpeg", &[
+                "-nostdin",
                 "-y",
                 "-ss", ss,
                 "-i", src_str,
@@ -172,6 +206,23 @@ fn generate_video_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
                 "-vcodec", "mjpeg",
                 "pipe:1",
             ])
+            .or_else(|| {
+                let readable = crate::backend::fs_ops::make_file_readable_for_user(src_str, None).ok()?;
+                std::process::Command::new("ffmpeg")
+                    .args([
+                        "-nostdin",
+                        "-y",
+                        "-ss", ss,
+                        "-i", &readable,
+                        "-vframes", "1",
+                        "-f", "image2",
+                        "-vcodec", "mjpeg",
+                        "pipe:1",
+                    ])
+                    .output()
+                    .ok()
+                    .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
+            })
         };
 
         if let Some(bytes) = out_bytes {
@@ -194,13 +245,14 @@ fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
     let src_str = src.to_str()?;
     let is_readable = std::fs::File::open(src).is_ok();
 
-    if !is_readable && crate::backend::fs_ops::get_root_password().is_none() {
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(src_str).is_none() {
         return None;
     }
 
     let out_bytes = if is_readable {
         std::process::Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-y",
                 "-i", src_str,
                 "-an",
@@ -213,7 +265,8 @@ fn generate_audio_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option
             .ok()
             .and_then(|o| if o.status.success() && !o.stdout.is_empty() { Some(o.stdout) } else { None })
     } else {
-        crate::backend::fs_ops::run_elevated_command_with_output("ffmpeg", &[
+        crate::backend::fs_ops::run_elevated_command_with_output_for(src_str, "ffmpeg", &[
+            "-nostdin",
             "-y",
             "-i", src_str,
             "-an",
@@ -291,16 +344,32 @@ fn generate_gif_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<V
 
 fn generate_svg_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<Vec<u8>> {
     let px = quality.px();
+    let src_str = src.to_str()?;
+    let mut temp_svg: Option<PathBuf> = None;
+    let effective_src: PathBuf = if std::fs::File::open(src).is_ok() {
+        src.to_path_buf()
+    } else {
+        let bytes = crate::backend::fs_ops::read_file_bytes_elevated(src_str).ok()?;
+        let t_svg = dst.with_extension("_tmp_elevated.svg");
+        std::fs::create_dir_all(dst.parent()?).ok()?;
+        std::fs::write(&t_svg, &bytes).ok()?;
+        temp_svg = Some(t_svg.clone());
+        t_svg
+    };
+    let eff_str = effective_src.to_str()?;
+
     // rsvg-convert dene (librsvg) — -a flag preserves aspect ratio
     let tmp = dst.with_extension("_tmp.png");
     let ok = std::process::Command::new("rsvg-convert")
         .args(["-a", "-w", &px.to_string(), "-h", &px.to_string(),
-               "-o", tmp.to_str()?, src.to_str()?])
-        .status().ok()?.success();
+               "-o", tmp.to_str()?, eff_str])
+        .status().map(|s| s.success()).unwrap_or(false);
 
     if ok && tmp.exists() {
-        let img  = image::open(&tmp).ok()?;
+        let img = image::open(&tmp).ok();
         let _ = std::fs::remove_file(&tmp);
+        if let Some(ref ts) = temp_svg { let _ = std::fs::remove_file(ts); }
+        let img = img?;
         let resized = resize_preserving_aspect(img, px);
         std::fs::create_dir_all(dst.parent()?).ok()?;
         let mut buf = Vec::new();
@@ -315,8 +384,9 @@ fn generate_svg_thumb(src: &Path, dst: &Path, quality: ThumbQuality) -> Option<V
         .args(["--export-type=png",
                &format!("--export-width={}", px),
                &format!("--export-filename={}", dst.with_extension("_tmp2.png").display()),
-               src.to_str()?])
-        .status().ok()?.success();
+               eff_str])
+        .status().map(|s| s.success()).unwrap_or(false);
+    if let Some(ref ts) = temp_svg { let _ = std::fs::remove_file(ts); }
     let tmp2 = dst.with_extension("_tmp2.png");
     if ok2 && tmp2.exists() {
         let img = image::open(&tmp2).ok()?;
@@ -354,6 +424,10 @@ pub fn cache_entry_count() -> usize {
 
 /// Önceden önbelleğe alınmış veya <=2MB küçük görselden hızlıca thumbnail okur (UI thread'ini bloklamaz).
 pub fn load_cached_or_small_thumb(path: &Path, tw: u32, th: u32) -> Option<image::RgbaImage> {
+    let is_readable = std::fs::File::open(path).is_ok();
+    if !is_readable && crate::backend::fs_ops::get_root_password_for_path(&path.to_string_lossy()).is_none() {
+        return None;
+    }
     let cached_dst = thumb_path(path, ThumbQuality::Low);
     if cached_dst.exists() {
         if let Ok(jpeg) = std::fs::read(&cached_dst) {

@@ -684,10 +684,12 @@ fn render_gif(ui: &mut Ui, t: &AexTheme, path: &str) {
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    let gif_id     = egui::Id::new(format!("gif_cache_{}", path));
-    let time_id    = egui::Id::new(format!("gif_start_{}", path));
-    let req_id     = egui::Id::new(format!("gif_req_loading_{}", path));
-    let pending_id = egui::Id::new(format!("gif_pending_{}", path));
+    let root_epoch = crate::backend::fs_ops::root_vault_epoch();
+    let gif_key    = format!("{}_{}", path, root_epoch);
+    let gif_id     = egui::Id::new(format!("gif_cache_{}", gif_key));
+    let time_id    = egui::Id::new(format!("gif_start_{}", gif_key));
+    let req_id     = egui::Id::new(format!("gif_req_loading_{}", gif_key));
+    let pending_id = egui::Id::new(format!("gif_pending_{}", gif_key));
 
     // Arka plandaki decode thread'i tamamlandıysa kareleri dokuya dönüştür
     let pending: Option<Vec<DecodedGifFrame>> = ui.ctx().data_mut(|d| d.get_temp(pending_id));
@@ -1155,7 +1157,7 @@ fn render_video_sorcerer(
         );
 
         if card_resp.clicked() {
-            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
                 let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
                 state.pending_root_auth = Some(crate::state::RootAuthRequest {
                     title: format!("Medyayı Oynat: {}", fname),
@@ -1211,7 +1213,7 @@ fn render_video_sorcerer(
     let fs_rect = Rect::from_min_size(pos2(card_rect.max.x - 8.0 - fs_w, card_rect.min.y + 8.0), Vec2::new(fs_w, 26.0));
     if ui.put(fs_rect, fs_btn).on_hover_text("Tam Ekran").clicked() {
         if !is_playing {
-            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+            if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
                 let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
                 state.pending_root_auth = Some(crate::state::RootAuthRequest {
                     title: format!("Medyayı Oynat: {}", fname),
@@ -1374,7 +1376,7 @@ fn render_video_sorcerer(
             .rounding(Rounding::same(4.0));
         if ui.add_sized(Vec2::new(34.0, 24.0), play_btn).on_hover_text(if is_running { "Duraklat (Boşluk)" } else { "Oynat (Boşluk)" }).clicked() {
             if !state.media_player.is_playing && !state.media_player.is_paused {
-                if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
                     let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
                     state.pending_root_auth = Some(crate::state::RootAuthRequest {
                         title: format!("Medyayı Oynat: {}", fname),
@@ -1685,7 +1687,7 @@ fn render_audio_sorcerer(
                 .rounding(Rounding::same(4.0));
             if ui.add_sized(Vec2::new(36.0, 24.0), play_btn).on_hover_text(if is_running { "Duraklat (Boşluk)" } else { "Oynat (Boşluk)" }).clicked() {
                 if !state.media_player.is_playing && !state.media_player.is_paused {
-                    if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                    if std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
                         let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
                         state.pending_root_auth = Some(crate::state::RootAuthRequest {
                             title: format!("Sesi Oynat: {}", fname),

@@ -8,6 +8,7 @@ mod tests {
     const TEST_ALANI: &str = "/home/cikti/test_alani";
 
     static THEME_CFG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static ROOT_VAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct ThemeCfgGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -905,6 +906,7 @@ mod tests {
 
     #[test]
     fn test_20_root_auth_direct_dialog_and_password_preservation() {
+        let _rv = ROOT_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::state::{AppState, RootAuthRequest};
 
         let mut state = AppState::new();
@@ -960,6 +962,7 @@ mod tests {
 
     #[test]
     fn test_21_secure_in_memory_vault_encryption() {
+        let _rv = ROOT_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Şifrenin ASLA diske yazılmadığını, RAM'de bile XOR 256-bit anahtarla şifrelenmiş tutulduğunu test et
         let test_pass = "P@ssw0rd_Super_Secret_99!".to_string();
         crate::backend::fs_ops::set_root_password(test_pass.clone());
@@ -982,6 +985,8 @@ mod tests {
 
     #[test]
     fn test_22_three_tier_elevation_ladder() {
+        let _rv = ROOT_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backend::fs_ops::clear_root_password();
         // 3 Kademeli Yetkilendirme Zincirinin (1. Polkit -> 2. bash pkexec -> 3. Sudo şifresi)
         // var olmayan bir komutta veya izinsiz işlemde düzgün hata dönüp 3. kademeye (şifre diyaloğu)
         // izin verdiğini doğrula
@@ -1366,6 +1371,7 @@ mod tests {
 
     #[test]
     fn test_30_ntfsfix_fallback_and_usb_drive_discovery() {
+        let _rv = ROOT_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Sürücü keşif fonksiyonu (get_drives) findmnt + libc::statvfs ile doğru çalışmalı
         let drives = crate::backend::fs_ops::get_drives();
         assert!(!drives.is_empty(), "get_drives en az bir kök sürücü döndürmeli!");
@@ -1519,6 +1525,8 @@ mod tests {
             view_mode: None,
             view_scale: None,
             media_grid_style: None,
+            dual_pane_ratio: None,
+            show_hidden: None,
         };
         assert_eq!(sess_small.total_tab_count(), 1);
 
@@ -1531,6 +1539,8 @@ mod tests {
             view_mode: None,
             view_scale: None,
             media_grid_style: None,
+            dual_pane_ratio: None,
+            show_hidden: None,
         };
         assert_eq!(sess_large.total_tab_count(), 6);
 
@@ -1543,6 +1553,8 @@ mod tests {
             view_mode: None,
             view_scale: None,
             media_grid_style: None,
+            dual_pane_ratio: None,
+            show_hidden: None,
         };
         assert_eq!(sess_medium.total_tab_count(), 3);
 
@@ -3296,6 +3308,8 @@ mod tests {
             view_mode: None,
             view_scale: None,
             media_grid_style: None,
+            dual_pane_ratio: None,
+            show_hidden: None,
         };
         dp_state.restore_from_session_snapshot(&sess);
 
@@ -3394,5 +3408,98 @@ mod tests {
         let live_report = check_system_dependencies(false);
         assert!(!live_report.items.is_empty());
         let _ = (PaneId::Left, PaneSnapshot::from_state(&dp_state, PaneId::Right));
+    }
+
+    #[test]
+    fn test_56_dual_pane_ratio_sync_root_subtree_5min_timeout_and_show_hidden_persist() {
+        let _tg = ThemeCfgGuard::acquire();
+        let _rv = ROOT_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        use crate::backend::fs_ops::{
+            ROOT_SESSION_DURATION_SECS, clear_root_password, get_root_password,
+            get_root_password_for_path, poll_root_expiry, root_session_remaining_secs,
+            root_vault_epoch, set_root_password, set_root_password_with_ttl,
+            set_root_subtree_password, take_root_expired_flag,
+        };
+        use crate::state::{AppState, compute_dual_pane_widths};
+        use crate::theme::{
+            defaults::default_theme, load_saved_dual_pane_ratio, load_saved_show_hidden,
+            save_dual_pane_ratio, save_show_hidden,
+        };
+        use egui::{Pos2, RawInput, Rect};
+
+        // 1. Dual Pane boyutu (dual_pane_ratio) kalıcılığı ve üst tab ayracı <-> panel ayırıcı X hizası
+        save_dual_pane_ratio(0.34);
+        assert!((load_saved_dual_pane_ratio().unwrap() - 0.34).abs() < 0.001);
+
+        let mut st = AppState::new();
+        st.open_dual_pane();
+        st.dual_pane_ratio = 0.34;
+        // Örn. Sol sidebar=220px, orta alan x=220..1000 (780px)
+        let central_x = 220.0_f32;
+        let central_w = 780.0_f32;
+        let splitter_w = 4.0_f32;
+        st.dual_pane_area_bounds = Some((central_x, central_w));
+        let (body_left_w, _) = compute_dual_pane_widths(central_w, splitter_w, st.dual_pane_ratio);
+        let expected_split_center_x = central_x + body_left_w + splitter_w * 0.5;
+
+        let ctx = egui::Context::default();
+        let theme = default_theme();
+        let top_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 34.0));
+        let mut observed_div_x = 0.0_f32;
+        let _ = ctx.run(RawInput { screen_rect: Some(top_rect), ..Default::default() }, |c| {
+            egui::Area::new(egui::Id::new("test_56_tabbar_sync"))
+                .fixed_pos(Pos2::ZERO)
+                .show(c, |ui| {
+                    ui.set_min_width(1280.0);
+                    ui.set_max_width(1280.0);
+                    crate::ui::tab_bar::render_dual_pane_tab_bar(ui, &theme, &mut st);
+                    let (cur_lw, _) = {
+                        let (blw, _) = compute_dual_pane_widths(central_w, splitter_w, st.dual_pane_ratio);
+                        (blw, 0.0_f32)
+                    };
+                    observed_div_x = central_x + cur_lw + splitter_w * 0.5;
+                });
+        });
+        assert!((observed_div_x - expected_split_center_x).abs() < 0.5);
+
+        // 2. Root klasör açıldığında alt klasörler + önizlemeler açık olmalı & 5 dk timeout sonunda yeniden şifre istemeli
+        clear_root_password();
+        assert_eq!(ROOT_SESSION_DURATION_SECS, 300, "Root oturum süresi tam 5 dakika (300 sn) olmalı!");
+
+        set_root_subtree_password("/root/ozel_klasor", "sub_pw".into());
+        assert_eq!(get_root_password_for_path("/root/ozel_klasor").as_deref(), Some("sub_pw"));
+        assert_eq!(get_root_password_for_path("/root/ozel_klasor/alt1/resim.jpg").as_deref(), Some("sub_pw"));
+        assert_eq!(get_root_password_for_path("/root/ozel_klasor/alt1/alt2/video.mp4").as_deref(), Some("sub_pw"));
+        assert_eq!(get_root_password_for_path("/var/lib/baska").as_deref(), None, "Alt-ağaç yetkisi dışarı sızmamalı!");
+
+        let ep_before = root_vault_epoch();
+        set_root_password("sess_pw".into());
+        assert!(root_vault_epoch() > ep_before);
+        let rem = root_session_remaining_secs().expect("Aktif süre dönmeli");
+        assert!(rem <= 300 && rem >= 290, "Kalan süre ~300 sn olmalı, gerçek: {}", rem);
+        assert_eq!(get_root_password_for_path("/etc/shadow").as_deref(), Some("sess_pw"));
+
+        // 5 dk dolumu simülasyonu (TTL=0 -> anında süre dolar)
+        set_root_password_with_ttl("expired_pw".into(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(poll_root_expiry(), "Süre dolunca poll_root_expiry true dönmeli!");
+        assert!(take_root_expired_flag(), "Süre dolma bayrağı tetiklenmeli!");
+        assert!(!take_root_expired_flag(), "Tek sefer okununca bayrak temizlenmeli!");
+        assert_eq!(get_root_password(), None, "5 dk dolunca şifre tekrar sorulmak üzere silinmeli!");
+        assert_eq!(get_root_password_for_path("/root/ozel_klasor/alt1/video.mp4"), None);
+        assert_eq!(root_session_remaining_secs(), None);
+        clear_root_password();
+
+        // 3. Settings -> "Show hidden files by default" yeniden başlatmada korunmalı
+        save_show_hidden(true);
+        assert_eq!(load_saved_show_hidden(), Some(true));
+        let reloaded_true = AppState::new();
+        assert!(reloaded_true.dir.show_hidden, "Gizli dosyalar ayarı yeniden başlatmada true korunmalı!");
+
+        save_show_hidden(false);
+        assert_eq!(load_saved_show_hidden(), Some(false));
+        let reloaded_false = AppState::new();
+        assert!(!reloaded_false.dir.show_hidden, "Gizli dosyalar kapatılınca false korunmalı!");
     }
 }

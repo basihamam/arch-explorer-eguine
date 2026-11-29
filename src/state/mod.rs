@@ -388,6 +388,21 @@ pub struct SessionState {
     pub view_scale: Option<f32>,
     #[serde(default)]
     pub media_grid_style: Option<MediaGridStyle>,
+    #[serde(default)]
+    pub dual_pane_ratio: Option<f32>,
+    #[serde(default)]
+    pub show_hidden: Option<bool>,
+}
+
+/// Çift panel genişliklerini ortak hesapla (üst sekme ayracı ile gövde ayırıcısı birebir senkron kalır).
+pub fn compute_dual_pane_widths(avail_w: f32, splitter_w: f32, ratio: f32) -> (f32, f32) {
+    let usable = (avail_w - splitter_w).max(160.0);
+    let min_pane = (usable * 0.20).max(120.0).min(usable * 0.45);
+    let left_w = (usable * ratio.clamp(0.20, 0.80))
+        .round()
+        .clamp(min_pane, usable - min_pane);
+    let right_w = (usable - left_w).max(min_pane);
+    (left_w, right_w)
 }
 
 impl SessionState {
@@ -1645,6 +1660,8 @@ pub struct AppState {
     pub dual_pane:   bool,
     pub active_pane: PaneId,
     pub right_pane:  Option<PaneSnapshot>,
+    pub dual_pane_ratio: f32,
+    pub dual_pane_area_bounds: Option<(f32, f32)>,
 
     // Mount panel flow sıfırlama sinyali
     pub mount_flow_reset: bool,
@@ -1854,6 +1871,8 @@ impl AppState {
             dual_pane:   false,
             active_pane: PaneId::Left,
             right_pane:  None,
+            dual_pane_ratio: crate::theme::load_saved_dual_pane_ratio().unwrap_or(0.5).clamp(0.20, 0.80),
+            dual_pane_area_bounds: None,
 
             mount_flow_reset: false,
             rename_target: None,
@@ -1933,10 +1952,16 @@ impl AppState {
             show_sys_deps_modal:      false,
         };
 
+        app_state.dir.show_hidden = crate::theme::load_saved_show_hidden().unwrap_or(false);
         let init_path = app_state.nav.current_path.clone();
         app_state.apply_dir_view_settings(&init_path);
 
         if let Some(ref sess) = session {
+            if let Some(sh) = sess.show_hidden {
+                if crate::theme::load_saved_show_hidden().is_none() {
+                    app_state.dir.show_hidden = sh;
+                }
+            }
             if let Some(vm) = sess.view_mode {
                 app_state.view_mode = vm;
             }
@@ -1945,6 +1970,9 @@ impl AppState {
             }
             if let Some(mgs) = sess.media_grid_style {
                 app_state.media_grid_style = mgs;
+            }
+            if let Some(dpr) = sess.dual_pane_ratio {
+                app_state.dual_pane_ratio = dpr.clamp(0.20, 0.80);
             }
 
             if sess.dual_pane {
@@ -1988,6 +2016,8 @@ impl AppState {
             view_mode: Some(self.view_mode),
             view_scale: Some(self.view_scale),
             media_grid_style: Some(self.media_grid_style),
+            dual_pane_ratio: Some(self.dual_pane_ratio),
+            show_hidden: Some(self.dir.show_hidden),
         }
     }
 
@@ -2025,6 +2055,11 @@ impl AppState {
             self.navigate(active_path);
         }
 
+        if let Some(sh) = sess.show_hidden {
+            if crate::theme::load_saved_show_hidden().is_none() {
+                self.dir.show_hidden = sh;
+            }
+        }
         if let Some(vm) = sess.view_mode {
             self.view_mode = vm;
         }
@@ -2033,6 +2068,9 @@ impl AppState {
         }
         if let Some(mgs) = sess.media_grid_style {
             self.media_grid_style = mgs;
+        }
+        if let Some(dpr) = sess.dual_pane_ratio {
+            self.dual_pane_ratio = dpr.clamp(0.20, 0.80);
         }
 
         if sess.dual_pane {

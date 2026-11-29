@@ -374,7 +374,21 @@ impl ArchExplorer {
                     Err("Geçersiz ADB yolu".into())
                 }
             } else {
-                list_directory(path.clone(), hidden)
+                match list_directory(path.clone(), hidden) {
+                    Ok(l) => Ok(l),
+                    Err(e) => {
+                        let lower = e.to_lowercase();
+                        let is_perm = lower.contains("permission denied")
+                            || lower.contains("erişim engellendi")
+                            || lower.contains("yetki")
+                            || lower.contains("os { code: 13");
+                        if is_perm {
+                            crate::backend::fs_ops::list_directory_elevated_3tier(&path, hidden)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
             };
             match res {
                 Ok(listing) => {
@@ -387,16 +401,20 @@ impl ArchExplorer {
         });
     }
 
-    fn apply_right_pane_listing(state: &mut AppState, listing: crate::backend::fs_ops::DirectoryListing) {
-        let Some(ref mut rp) = state.right_pane else { return; };
-        let rp_norm = rp.nav.current_path.trim_end_matches('/');
-        let list_norm = listing.path.trim_end_matches('/');
-        let matches = rp_norm == list_norm
-            || (rp.nav.current_path.starts_with("trash:") && (listing.path.contains("/.local/share/Trash") || listing.path.starts_with("trash:")))
-            || match (std::fs::canonicalize(&rp.nav.current_path), std::fs::canonicalize(&listing.path)) {
+    fn listing_matches_path(requested_path: &str, listing_path: &str) -> bool {
+        let cur_norm = requested_path.trim_end_matches('/');
+        let list_norm = listing_path.trim_end_matches('/');
+        cur_norm == list_norm
+            || (requested_path.starts_with("trash:") && (listing_path.contains("/.local/share/Trash") || listing_path.starts_with("trash:")))
+            || match (std::fs::canonicalize(requested_path), std::fs::canonicalize(listing_path)) {
                 (Ok(c1), Ok(c2)) => c1 == c2,
                 _ => false,
-            };
+            }
+    }
+
+    fn apply_right_pane_listing(state: &mut AppState, listing: crate::backend::fs_ops::DirectoryListing) {
+        let Some(ref mut rp) = state.right_pane else { return; };
+        let matches = Self::listing_matches_path(&rp.nav.current_path, &listing.path);
         if matches {
             let path_clean = listing.path.trim_end_matches('/');
             let key = if path_clean.is_empty() { "/" } else { path_clean };
@@ -426,7 +444,51 @@ impl ArchExplorer {
         let Some(ref mut rp) = state.right_pane else { return; };
         rp.dir.is_loading = false;
         rp.needs_reload = false;
-        rp.dir.load_error = Some(err);
+        if err == "NEED_PASSWORD" {
+            let rpath = rp.nav.current_path.clone();
+            rp.dir.load_error = Some("Yetki gerekiyor (Root / Sudo şifresi)".into());
+            if state.pending_root_auth.is_none() {
+                state.pending_root_auth = Some(crate::state::RootAuthRequest {
+                    title: format!("\"{}\" dizinine erişmek için Root (Sudo) yetkisi gerekiyor", rpath),
+                    cmd: "ls".to_string(),
+                    args: vec![rpath.clone()],
+                    reload: true,
+                    auth_type: Some(format!("dir_access:{}", rpath)),
+                    step: 1,
+                });
+                state.pending_root_wrong = false;
+                state.root_auth_password.clear();
+            }
+        } else {
+            rp.dir.load_error = Some(err);
+        }
+    }
+
+    fn handle_root_session_expired(state: &mut AppState, ctx: &egui::Context) {
+        crate::backend::thumbnails::clear_elevated_cache_files();
+        crate::ui::file_grid::invalidate_elevated_ui_caches(ctx);
+        state.is_root_active = false;
+        state.preview_cache.clear();
+        state.preview_loading = None;
+        if state.media_player.is_playing {
+            if let Some(ref cp) = state.media_player.current_path {
+                if std::fs::File::open(cp).is_err() {
+                    state.media_player.stop();
+                }
+            }
+        }
+        state.notify.warning("🔐 5 dakikalık Root yetki süresi doldu — izin gerektiren klasörlerde tekrar şifre istenecek".into());
+        let cur = state.nav.current_path.clone();
+        if !cur.starts_with("adb://") && !cur.starts_with("trash:") && std::fs::read_dir(&cur).is_err() {
+            state.refresh();
+        }
+        if let Some(ref mut rp) = state.right_pane {
+            let rcur = rp.nav.current_path.clone();
+            if !rcur.starts_with("adb://") && !rcur.starts_with("trash:") && std::fs::read_dir(&rcur).is_err() {
+                rp.needs_reload = true;
+            }
+        }
+        ctx.request_repaint();
     }
 
     // ── inotify watcher ──────────────────────────────────────────────────────
@@ -970,16 +1032,7 @@ impl ArchExplorer {
                 BackendMsg::DirectoryLoaded(listing) => {
                     // Sekme sıçramasını (tab jumping) önleme:
                     // Yüklenen dizin sonucu ancak şu anki aktif gezinme yoluna veya aktif sekmenin yoluna aitse uygulanır!
-                    let cur_norm = self.state.nav.current_path.trim_end_matches('/');
-                    let list_norm = listing.path.trim_end_matches('/');
-                    let matches_current = cur_norm == list_norm 
-                        || (self.state.nav.current_path.starts_with("trash:") && (listing.path.contains("/.local/share/Trash") || listing.path.starts_with("trash:")))
-                        || match (std::fs::canonicalize(&self.state.nav.current_path), std::fs::canonicalize(&listing.path)) {
-                            (Ok(c1), Ok(c2)) => c1 == c2,
-                            _ => false,
-                        };
-
-                    if matches_current {
+                    if Self::listing_matches_path(&self.state.nav.current_path, &listing.path) {
                         self.state.pending_listing = Some(listing);
                     }
                     self.state.dir.is_loading = false;
@@ -1019,8 +1072,8 @@ impl ArchExplorer {
                 }
                 BackendMsg::DirectoryPermissionDenied(path) => {
                     self.state.dir.is_loading = false;
-                    // Eğer root şifresi zaten önceden girildiyse (cache'de varsa) kullanıcıya tekrar sorma!
-                    if let Some(cached_pw) = crate::backend::fs_ops::get_root_password() {
+                    // Eğer geçerli (5 dk dolmamış) oturum/alt-ağaç şifresi varsa kullanıcıya tekrar sorma!
+                    if let Some(cached_pw) = crate::backend::fs_ops::get_root_password_for_path(&path) {
                         let tx = self.tx.clone();
                         let show_hidden = self.state.dir.show_hidden;
                         let path_c = path.clone();
@@ -1363,16 +1416,7 @@ impl ArchExplorer {
     fn handle_subwindow_message(sw: &mut SubWindow, msg: BackendMsg) {
         match msg {
             BackendMsg::DirectoryLoaded(listing) => {
-                let cur_norm = sw.state.nav.current_path.trim_end_matches('/');
-                let list_norm = listing.path.trim_end_matches('/');
-                let matches_current = cur_norm == list_norm 
-                    || (sw.state.nav.current_path.starts_with("trash:") && (listing.path.contains("/.local/share/Trash") || listing.path.starts_with("trash:")))
-                    || match (std::fs::canonicalize(&sw.state.nav.current_path), std::fs::canonicalize(&listing.path)) {
-                        (Ok(c1), Ok(c2)) => c1 == c2,
-                        _ => false,
-                    };
-
-                if matches_current {
+                if Self::listing_matches_path(&sw.state.nav.current_path, &listing.path) {
                     sw.state.pending_listing = Some(listing);
                 }
                 sw.state.dir.is_loading = false;
@@ -1412,7 +1456,7 @@ impl ArchExplorer {
             }
             BackendMsg::DirectoryPermissionDenied(path) => {
                 sw.state.dir.is_loading = false;
-                if let Some(cached_pw) = crate::backend::fs_ops::get_root_password() {
+                if let Some(cached_pw) = crate::backend::fs_ops::get_root_password_for_path(&path) {
                     let tx = sw.tx.clone();
                     let show_hidden = sw.state.dir.show_hidden;
                     let path_c = path.clone();
@@ -1711,6 +1755,14 @@ impl eframe::App for ArchExplorer {
                 i.smooth_scroll_delta *= 2.5;
             }
         });
+
+        // 0. 5 dakikalık Root yetki süresini denetle (dolduğunda önbelleği sıfırla ve korumalı alanı tekrar kilitle)
+        if crate::backend::fs_ops::take_root_expired_flag() {
+            Self::handle_root_session_expired(&mut self.state, ctx);
+            for sw in &mut self.sub_windows {
+                Self::handle_root_session_expired(&mut sw.state, ctx);
+            }
+        }
 
         // 1. Gelen backend mesajlarını işle
         self.process_messages();
@@ -2125,6 +2177,9 @@ impl eframe::App for ArchExplorer {
         if is_active {
             let interval_ms = if win_focused { 33 } else { 180 };
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
+        } else if let Some(rem_secs) = crate::backend::fs_ops::root_session_remaining_secs() {
+            // 5 dakikalık root süresi dolduğunda pencere boşta beklese bile otomatik kilitle
+            ctx.request_repaint_after(std::time::Duration::from_secs(rem_secs.min(5).max(1)));
         }
     }
 
@@ -2891,8 +2946,8 @@ impl ArchExplorer {
                 if state.dual_pane {
                     // ── Dual Pane layout ─────────────────────────────────────
                     let avail_w  = ui.available_width();
-                    let splitter = 6.0_f32;
-                    let pane_w   = ((avail_w - splitter) / 2.0).max(80.0);
+                    let splitter = 4.0_f32;
+                    let (left_pane_w, right_pane_w) = crate::state::compute_dual_pane_widths(avail_w, splitter, state.dual_pane_ratio);
 
                     // Shared toolbar
                     crate::ui::toolbar::render(ui, t, state);
@@ -2901,8 +2956,14 @@ impl ArchExplorer {
 
                     // Check pointer interaction BEFORE rendering either pane so active pane switch happens immediately
                     let cursor_pos = ui.cursor().min;
-                    let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(pane_w, body_h));
-                    let right_rect = egui::Rect::from_min_size(egui::pos2(cursor_pos.x + pane_w + splitter, cursor_pos.y), egui::Vec2::new(pane_w, body_h));
+                    let prev_bounds = state.dual_pane_area_bounds;
+                    state.dual_pane_area_bounds = Some((cursor_pos.x, avail_w));
+                    if prev_bounds != state.dual_pane_area_bounds {
+                        ui.ctx().request_repaint();
+                    }
+
+                    let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(left_pane_w, body_h));
+                    let right_rect = egui::Rect::from_min_size(egui::pos2(cursor_pos.x + left_pane_w + splitter, cursor_pos.y), egui::Vec2::new(right_pane_w, body_h));
 
                     let modal_blocking = !matches!(
                         state.panels.active,
@@ -2942,7 +3003,7 @@ impl ArchExplorer {
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
                         // ── Sol pane body ──────────────────────────────────────
-                        let (left_body_rect, left_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
+                        let (left_body_rect, left_body_resp) = ui.allocate_exact_size(egui::Vec2::new(left_pane_w, body_h), egui::Sense::hover());
 
                         let ptr_pos = ui.ctx().pointer_interact_pos()
                             .or_else(|| ui.ctx().pointer_latest_pos())
@@ -2964,42 +3025,44 @@ impl ArchExplorer {
                         let left_tag = format!("{}_left", window_tag);
                         let mut left_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         if left_active {
-                            ui.painter().hline(
-                                left_body_rect.left()..=left_body_rect.right(),
-                                left_body_rect.top(),
-                                egui::Stroke::new(2.0_f32, t.colors.accent()),
-                            );
                             render_active_pane(&mut left_body_ui, t, state, &left_tag, tx);
                         } else {
-                            let dim_tint = Color32::from_rgba_unmultiplied(
-                                t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 36,
-                            );
-                            ui.painter().rect_filled(left_body_rect, egui::Rounding::ZERO, dim_tint);
                             if let Some(ref snap) = snap_clone {
                                 render_inactive_pane(&mut left_body_ui, t, snap, &left_tag, state, tx);
                             }
                         }
 
-                        // Splitter — body (tab bar ayracıyla 1:1 hizalı modern cam kanal + kavrama çubuğu)
-                        let (sp_rect, _) = ui.allocate_exact_size(egui::Vec2::new(splitter, body_h), egui::Sense::hover());
-                        let gutter_col = Color32::from_rgba_unmultiplied(
-                            t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 110,
-                        );
-                        ui.painter().rect_filled(sp_rect, egui::Rounding::ZERO, gutter_col);
+                        // Splitter — sade klasik ayırıcı (sürüklenebilir; üst sekme ayracıyla birebir aynı hizada hareket eder)
+                        let (sp_rect, sp_resp) = ui.allocate_exact_size(egui::Vec2::new(splitter, body_h), egui::Sense::click_and_drag());
+                        if sp_resp.hovered() || sp_resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if sp_resp.dragged() && !state.drag.dragging {
+                            let pointer_x = ui.ctx().pointer_interact_pos().map(|p| p.x).unwrap_or(sp_rect.center().x);
+                            let usable = (avail_w - splitter).max(160.0);
+                            state.dual_pane_ratio = ((pointer_x - cursor_pos.x - splitter * 0.5) / usable).clamp(0.20, 0.80);
+                            ui.ctx().request_repaint();
+                        }
+                        if sp_resp.drag_stopped() {
+                            crate::theme::save_dual_pane_ratio(state.dual_pane_ratio);
+                        }
+                        if sp_resp.double_clicked() {
+                            state.dual_pane_ratio = 0.5;
+                            crate::theme::save_dual_pane_ratio(0.5);
+                        }
+                        let line_col = if sp_resp.hovered() || sp_resp.dragged() {
+                            t.colors.accent()
+                        } else {
+                            t.colors.border()
+                        };
                         ui.painter().vline(
                             sp_rect.center().x,
                             sp_rect.top()..=sp_rect.bottom(),
-                            egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(t.colors.border().r(), t.colors.border().g(), t.colors.border().b(), 170)),
-                        );
-                        let grip_col = Color32::from_rgba_unmultiplied(t.colors.accent().r(), t.colors.accent().g(), t.colors.accent().b(), 125);
-                        ui.painter().rect_filled(
-                            egui::Rect::from_center_size(sp_rect.center(), egui::Vec2::new(2.5, 48.0)),
-                            egui::Rounding::same(1.5),
-                            grip_col,
+                            egui::Stroke::new(1.0_f32, line_col),
                         );
 
                         // ── Sağ pane body ──────────────────────────────────────
-                        let (right_body_rect, right_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
+                        let (right_body_rect, right_body_resp) = ui.allocate_exact_size(egui::Vec2::new(right_pane_w, body_h), egui::Sense::hover());
                         let right_hovered = right_body_resp.hovered() || ptr_pos.map_or(false, |p| right_body_rect.contains(p));
 
                         // Drag & Drop onto inactive right pane (evaluated before children run)
@@ -3016,17 +3079,8 @@ impl ArchExplorer {
                         let right_tag = format!("{}_right", window_tag);
                         let mut right_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         if !left_active {
-                            ui.painter().hline(
-                                right_body_rect.left()..=right_body_rect.right(),
-                                right_body_rect.top(),
-                                egui::Stroke::new(2.0_f32, t.colors.accent()),
-                            );
                             render_active_pane(&mut right_body_ui, t, state, &right_tag, tx);
                         } else {
-                            let dim_tint = Color32::from_rgba_unmultiplied(
-                                t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 36,
-                            );
-                            ui.painter().rect_filled(right_body_rect, egui::Rounding::ZERO, dim_tint);
                             if let Some(ref snap) = snap_clone {
                                 render_inactive_pane(&mut right_body_ui, t, snap, &right_tag, state, tx);
                             }
@@ -3034,6 +3088,7 @@ impl ArchExplorer {
                     });
 
                 } else {
+                    state.dual_pane_area_bounds = None;
                     // ── Single Pane (normal) ─────────────────────────────────
                     crate::ui::toolbar::render(ui, t, state);
                     ui.add_space(t.spacing.sm);
@@ -3954,7 +4009,7 @@ fn render_root_auth_dialog(
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut show_pw, RichText::new("Şifreyi göster").color(c.text_hint()).size(t.typography.size_xs));
                     ui.add_space(sp.md);
-                    ui.checkbox(&mut state.root_auth_remember_session, RichText::new("Bu oturum boyunca yetkiyi hatırla").color(c.text_secondary()).size(t.typography.size_xs));
+                    ui.checkbox(&mut state.root_auth_remember_session, RichText::new("Bu oturum boyunca yetkiyi hatırla (5 dk)").color(c.text_secondary()).size(t.typography.size_xs));
                 });
 
                 ui.add_space(sp.lg);
@@ -4038,12 +4093,10 @@ fn render_root_auth_dialog(
                     }
                     if let Ok(out) = test_child.wait_with_output() {
                         if out.status.success() {
-                            if remember {
-                                crate::backend::fs_ops::set_root_password(pw_clone.clone());
-                            }
+                            crate::backend::fs_ops::set_root_password(pw_clone.clone());
                             tx_clone.send(BackendMsg::RootAuthDone {
                                 success: true,
-                                message: "Root yetkileri oturum için aktif edildi".to_string(),
+                                message: "Root yetkileri 5 dakika süreyle aktif edildi".to_string(),
                                 reload: req_clone.reload,
                             }).ok();
                         } else {
@@ -4068,11 +4121,17 @@ fn render_root_auth_dialog(
                         Ok(listing) => {
                             if remember {
                                 crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                            } else {
+                                crate::backend::fs_ops::set_root_subtree_password(target_dir, pw_clone.clone());
                             }
                             tx_clone.send(BackendMsg::DirectoryLoaded(listing)).ok();
                             tx_clone.send(BackendMsg::RootAuthDone {
                                 success: true,
-                                message: format!("Yetki sağlandı: {}", target_dir),
+                                message: if remember {
+                                    format!("Yetki sağlandı (5 dk): {}", target_dir)
+                                } else {
+                                    format!("Klasör ve alt klasörler açıldı (5 dk): {}", target_dir)
+                                },
                                 reload: false,
                             }).ok();
                             return;
@@ -4095,6 +4154,8 @@ fn render_root_auth_dialog(
                         Ok(dst_str) => {
                             if remember {
                                 crate::backend::fs_ops::set_root_password(pw_clone.clone());
+                            } else if let Some(parent) = std::path::Path::new(target_file).parent() {
+                                crate::backend::fs_ops::set_root_subtree_password(&parent.to_string_lossy(), pw_clone.clone());
                             }
                             tx_clone.send(BackendMsg::FileMadeReadableAndOpen {
                                 path: target_file.to_string(),

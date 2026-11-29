@@ -1728,7 +1728,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     let mut drew_thumb = false;
 
                     if is_media && show_thumb {
-                        let th_id  = egui::Id::new(format!("thumb_{}_lo", entry.path));
+                        let root_epoch = crate::backend::fs_ops::root_vault_epoch();
+                        let th_key_cur = format!("thumb_{}_lo_{}", entry.path, root_epoch);
+                        let th_id  = egui::Id::new(&th_key_cur);
                         let handle: Option<egui::TextureHandle> =
                             ui.ctx().data_mut(|d| d.get_temp(th_id));
                         if let Some(ref h) = handle {
@@ -1747,14 +1749,17 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         } else {
                             // Load low-quality thumb
                             use crate::backend::thumbnails::{get_thumbnail, jpeg_to_color_image, ThumbQuality};
-                            let req = egui::Id::new(format!("lstreq_{}", entry.path));
+                            let req_key = format!("lstreq_{}_{}", entry.path, root_epoch);
+                            let raw_key = format!("lstraw_{}_{}", entry.path, root_epoch);
+                            let req = egui::Id::new(&req_key);
                             let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
                             if !loading {
                                 let p = entry.path.clone(); let ctx2 = ui.ctx().clone();
+                                let rk = raw_key.clone();
                                 let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
                                     if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
                                         if let Some(ci) = jpeg_to_color_image(&j) {
-                                            ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
+                                            ctx2.data_mut(|d| d.insert_temp(egui::Id::new(&rk), (ci, p.clone())));
                                             ctx2.request_repaint();
                                         }
                                     }
@@ -1764,17 +1769,16 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                 }
                             }
                             let raw: Option<(egui::ColorImage, String)> =
-                                ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));
+                                ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(&raw_key)));
                             if let Some((ci, p)) = raw {
-                                let h = ui.ctx().load_texture(format!("lthumb_{}", p), ci, egui::TextureOptions::LINEAR);
+                                let h = ui.ctx().load_texture(format!("lthumb_{}_{}", p, root_epoch), ci, egui::TextureOptions::LINEAR);
                                 ui.ctx().data_mut(|d| {
-                                    let th_key = format!("thumb_{}_lo", p);
-                                    d.insert_temp(egui::Id::new(&th_key), h);
-                                    d.remove::<(egui::ColorImage, String)>(egui::Id::new(format!("lstraw_{}", p)));
+                                    d.insert_temp(egui::Id::new(&th_key_cur), h);
+                                    d.remove::<(egui::ColorImage, String)>(egui::Id::new(&raw_key));
 
                                     let lru_id = egui::Id::new("list_thumb_lru_keys");
                                     let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
-                                    lru.push_back(th_key);
+                                    lru.push_back(th_key_cur.clone());
                                     while lru.len() > 120 {
                                         if let Some(old_key) = lru.pop_front() {
                                             d.remove::<egui::TextureHandle>(egui::Id::new(&old_key));
@@ -3310,7 +3314,7 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
 
         if !entry.path.starts_with("adb://") && std::fs::File::open(&entry.path).is_err() {
             // Root korumalı veya erişim engelli dosya
-            if crate::backend::fs_ops::get_root_password().is_some() {
+            if crate::backend::fs_ops::get_root_password_for_path(&entry.path).is_some() {
                 if let Ok(readable_path) = crate::backend::fs_ops::make_file_readable_for_user(&entry.path, None) {
                     let _ = crate::backend::open_with::open_file_smart(&readable_path);
                     return;
@@ -3837,9 +3841,11 @@ fn draw_grid_thumbnail(
     let animate_gifs: bool = ui.ctx().data_mut(|d| {
         d.get_temp(egui::Id::new("perf_animate_grid_gifs")).unwrap_or(true)
     });
+    let root_epoch = crate::backend::fs_ops::root_vault_epoch();
     if is_gif && animate_gifs {
-        let gif_id  = egui::Id::new(format!("gif_cache_{}", entry.path));
-        let time_id = egui::Id::new(format!("gif_time_{}", entry.path));
+        let gif_key = format!("{}_{}", entry.path, root_epoch);
+        let gif_id  = egui::Id::new(format!("gif_cache_{}", gif_key));
+        let time_id = egui::Id::new(format!("gif_time_{}", gif_key));
 
         let frames: Option<Vec<egui::TextureHandle>> =
             ui.ctx().data_mut(|d| d.get_temp(gif_id));
@@ -3847,7 +3853,7 @@ fn draw_grid_thumbnail(
         if let Some(ref flist) = frames {
             if flist.is_empty() { return false; }
             let delays: Vec<u64> = ui.ctx().data_mut(|d|
-                d.get_temp(egui::Id::new(format!("gif_delays_{}", entry.path)))
+                d.get_temp(egui::Id::new(format!("gif_delays_{}", gif_key)))
                 .unwrap_or_else(|| vec![100u64; flist.len()]));
             let total_ms = delays.iter().sum::<u64>().max(1);
             let start: std::time::Instant = ui.ctx().data_mut(|d|
@@ -3881,11 +3887,12 @@ fn draw_grid_thumbnail(
             return true;
         } else {
             // Load GIF frames in background
-            let req_id = egui::Id::new(format!("gif_req_{}", entry.path));
+            let req_id = egui::Id::new(format!("gif_req_{}", gif_key));
             let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
             if !loading {
                 ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
                 let path_c = entry.path.clone();
+                let key_c = gif_key.clone();
                 let ctx_c  = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let frames = crate::ui::preview_panel::load_gif_frames(&path_c);
@@ -3901,8 +3908,8 @@ fn draw_grid_thumbnail(
                         }
                         ctx_c.data_mut(|d| {
                             d.insert_temp(
-                                egui::Id::new(format!("gif_raw_{}", path_c)),
-                                (raw, delays, path_c.clone()),
+                                egui::Id::new(format!("gif_raw_{}", key_c)),
+                                (raw, delays, key_c),
                             );
                         });
                         ctx_c.request_repaint();
@@ -3912,21 +3919,21 @@ fn draw_grid_thumbnail(
             // Upload if ready
             type RawGif = (Vec<egui::ColorImage>, Vec<u64>, String);
             let raw: Option<RawGif> = ui.ctx().data_mut(|d|
-                d.get_temp(egui::Id::new(format!("gif_raw_{}", entry.path))));
-            if let Some((images, delays, p)) = raw {
+                d.get_temp(egui::Id::new(format!("gif_raw_{}", gif_key))));
+            if let Some((images, delays, k)) = raw {
                 let handles: Vec<egui::TextureHandle> = images.into_iter().enumerate()
                     .map(|(i, ci)| ui.ctx().load_texture(
-                        format!("gif_frame_{}_{}", p, i), ci, egui::TextureOptions::LINEAR))
+                        format!("gif_frame_{}_{}", k, i), ci, egui::TextureOptions::LINEAR))
                     .collect();
                 ui.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::new(format!("gif_cache_{}", p)), handles);
-                    d.insert_temp(egui::Id::new(format!("gif_delays_{}", p)), delays);
-                    d.remove::<RawGif>(egui::Id::new(format!("gif_raw_{}", p)));
+                    d.insert_temp(egui::Id::new(format!("gif_cache_{}", k)), handles);
+                    d.insert_temp(egui::Id::new(format!("gif_delays_{}", k)), delays);
+                    d.remove::<RawGif>(egui::Id::new(format!("gif_raw_{}", k)));
 
-                    // Track loaded GIF paths so manual "Clear RAM" in Settings can purge them on demand
+                    // Track loaded GIF keys so manual "Clear RAM" or root expiry can purge them
                     let keys_id = egui::Id::new("grid_gif_keys");
                     let mut keys: std::collections::HashSet<String> = d.get_temp(keys_id).unwrap_or_default();
-                    keys.insert(p);
+                    keys.insert(k);
                     d.insert_temp(keys_id, keys);
                 });
                 ui.ctx().request_repaint();
@@ -3936,7 +3943,7 @@ fn draw_grid_thumbnail(
     }
 
     // ── Static image: disk-cached thumbnail ──────────────────────────────
-    let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
+    let cache_key = format!("thumb_{}_{}_{}", entry.path, thumb_q.suffix(), root_epoch);
     let thumb_id  = egui::Id::new(&cache_key);
     let handle: Option<egui::TextureHandle> =
         ui.ctx().data_mut(|d| d.get_temp(thumb_id));
@@ -3958,7 +3965,7 @@ fn draw_grid_thumbnail(
     }
 
     // Load from disk or generate in background
-    let req_id = egui::Id::new(format!("treq_{}_{}", entry.path, thumb_q.suffix()));
+    let req_id = egui::Id::new(format!("treq_{}_{}_{}", entry.path, thumb_q.suffix(), root_epoch));
     let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
     if !loading {
         let path_c = entry.path.clone();
@@ -4004,6 +4011,34 @@ fn draw_grid_thumbnail(
         ui.ctx().request_repaint();
     }
     false // Still loading
+}
+
+/// Root yetkisi sona erdiğinde önbellekteki korumalı küçük resim ve GIF dokularını bellekten düşürür.
+pub fn invalidate_elevated_ui_caches(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        let grid_lru = egui::Id::new("grid_thumb_lru_keys");
+        if let Some(mut keys) = d.get_temp::<std::collections::VecDeque<String>>(grid_lru) {
+            for k in keys.drain(..) {
+                d.remove::<egui::TextureHandle>(egui::Id::new(&k));
+            }
+            d.insert_temp(grid_lru, keys);
+        }
+        let list_lru = egui::Id::new("list_thumb_lru_keys");
+        if let Some(mut keys) = d.get_temp::<std::collections::VecDeque<String>>(list_lru) {
+            for k in keys.drain(..) {
+                d.remove::<egui::TextureHandle>(egui::Id::new(&k));
+            }
+            d.insert_temp(list_lru, keys);
+        }
+        let gif_keys = egui::Id::new("grid_gif_keys");
+        if let Some(keys) = d.get_temp::<std::collections::HashSet<String>>(gif_keys) {
+            for k in keys {
+                d.remove::<Vec<egui::TextureHandle>>(egui::Id::new(format!("gif_cache_{}", k)));
+                d.remove::<Vec<u64>>(egui::Id::new(format!("gif_delays_{}", k)));
+            }
+            d.insert_temp(gif_keys, std::collections::HashSet::<String>::new());
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

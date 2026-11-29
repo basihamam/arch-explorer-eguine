@@ -598,6 +598,11 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
     let mut show_hidden = state.dir.show_hidden;
     if ui.checkbox(&mut show_hidden, RichText::new("Show hidden files by default").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
         state.dir.show_hidden = show_hidden;
+        if let Some(ref mut rp) = state.right_pane {
+            rp.dir.show_hidden = show_hidden;
+            rp.needs_reload = true;
+        }
+        crate::theme::save_show_hidden(show_hidden);
         state.refresh();
     }
 
@@ -792,20 +797,28 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
 
     ui.add_space(sp.xs);
     ui.horizontal(|ui| {
-        let is_elevated = state.is_root_active || crate::backend::fs_ops::get_root_password().is_some();
+        let rem_secs = crate::backend::fs_ops::root_session_remaining_secs();
+        let is_elevated = state.is_root_active || rem_secs.is_some();
         if is_elevated {
-            ui.label(RichText::new("🔐 Root Yetkisi Aktif (Geçici)").color(c.accent()).size(t.typography.size_sm).strong());
+            let status_txt = if let Some(secs) = rem_secs {
+                format!("🔐 Root Yetkisi Aktif ({:02}:{:02} kaldı)", secs / 60, secs % 60)
+            } else {
+                "🔐 Root Yetkisi Aktif (Geçici · maks 5 dk)".to_string()
+            };
+            ui.label(RichText::new(status_txt).color(c.accent()).size(t.typography.size_sm).strong());
             ui.add_space(sp.sm);
             if ui.add(egui::Button::new(RichText::new("Yetkiyi Bırak").size(t.typography.size_xs))
                 .fill(c.bg_surface1())
                 .stroke(Stroke::new(1.0, c.border()))).clicked() {
                 crate::backend::fs_ops::clear_root_password();
+                crate::backend::thumbnails::clear_elevated_cache_files();
+                state.preview_cache.clear();
                 state.is_root_active = false;
                 state.notify.info("Root yetkisi kaldırıldı".into());
                 state.refresh();
             }
         } else {
-            if ui.add(egui::Button::new(RichText::new("🔑 Root Ol (Bu Oturum İçin)").color(Color32::WHITE).size(t.typography.size_sm).strong())
+            if ui.add(egui::Button::new(RichText::new("🔑 Root Ol (Bu Oturum İçin · 5 dk)").color(Color32::WHITE).size(t.typography.size_sm).strong())
                 .fill(c.accent())
                 .stroke(Stroke::NONE)
                 .rounding(Rounding::same(t.shape.radius_sm))).clicked() {
@@ -821,7 +834,7 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             }
         }
     });
-    ui.label(RichText::new("Geçici root yetkisi uygulama kapatılınca kendiliğinden sonlanır")
+    ui.label(RichText::new("Geçici root yetkisi 5 dakika sonra (veya uygulama kapatıldığında) kendiliğinden sonlanır; ardından yeniden şifre ister")
         .color(c.text_disabled()).size(t.typography.size_xs).italics());
 
     ui.add_space(sp.md);
@@ -945,6 +958,8 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             state.view_scale = 1.0;
             state.media_grid_style = crate::state::MediaGridStyle::NemoGrid;
             state.preview_mode = crate::state::PreviewBehaviorMode::AutoOnSelect;
+            state.dir.show_hidden = false;
+            state.dual_pane_ratio = 0.5;
             state.always_root = false;
             state.perf_settings = crate::state::PerfSettings::default();
             state.list_columns = crate::state::ListViewColumns::default();

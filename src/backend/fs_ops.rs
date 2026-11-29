@@ -337,13 +337,25 @@ pub fn list_directory(path: String, show_hidden: bool) -> Result<DirectoryListin
 // Parola ASLA diske veya herhangi bir .txt dosyasına YAZILMAZ.
 // Bellekte (RAM) bile düz metin (plain-text) olarak saklanmaz; rastgele üretilen
 // 256-bit oturum anahtarı (one-time pad) ile XOR şifrelemesi yapılarak tutulur.
-// Temizlendiğinde veya oturum kapandığında bellek sıfırlanır (zeroize).
+// En fazla 5 dakika (ROOT_SESSION_DURATION_SECS) geçerli kalır; süre dolduğunda
+// veya oturum kapatıldığında bellek sıfırlanır (zeroize).
+pub const ROOT_SESSION_DURATION_SECS: u64 = 300;
+
 struct SecurePasswordVault {
     cipher_bytes: Vec<u8>,
     session_key: [u8; 32],
+    expires_at: std::time::Instant,
+}
+
+struct SubtreePasswordVault {
+    allowed_prefix: String,
+    vault: SecurePasswordVault,
 }
 
 static ROOT_VAULT: std::sync::Mutex<Option<SecurePasswordVault>> = std::sync::Mutex::new(None);
+static SUBTREE_VAULT: std::sync::Mutex<Option<SubtreePasswordVault>> = std::sync::Mutex::new(None);
+static ROOT_VAULT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROOT_EXPIRED_EVENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn generate_ephemeral_key() -> [u8; 32] {
     let mut key = [0u8; 32];
@@ -360,28 +372,27 @@ fn generate_ephemeral_key() -> [u8; 32] {
     key
 }
 
-pub fn set_root_password(mut pw: String) {
-    if let Ok(mut l) = ROOT_VAULT.lock() {
-        let key = generate_ephemeral_key();
-        let bytes = pw.as_bytes();
-        let mut cipher_bytes = Vec::with_capacity(bytes.len());
-        for (i, &b) in bytes.iter().enumerate() {
-            cipher_bytes.push(b ^ key[i % key.len()]);
+fn build_vault(mut pw: String, ttl_secs: u64) -> SecurePasswordVault {
+    let key = generate_ephemeral_key();
+    let bytes = pw.as_bytes();
+    let mut cipher_bytes = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        cipher_bytes.push(b ^ key[i % key.len()]);
+    }
+    unsafe {
+        let vec_bytes = pw.as_mut_vec();
+        for b in vec_bytes.iter_mut() {
+            *b = 0;
         }
-        // Gelen düz metin tamponunu RAM'de sıfırla (zeroize)
-        unsafe {
-            let vec_bytes = pw.as_mut_vec();
-            for b in vec_bytes.iter_mut() {
-                *b = 0;
-            }
-        }
-        *l = Some(SecurePasswordVault { cipher_bytes, session_key: key });
+    }
+    SecurePasswordVault {
+        cipher_bytes,
+        session_key: key,
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
     }
 }
 
-pub fn get_root_password() -> Option<String> {
-    let l = ROOT_VAULT.lock().ok()?;
-    let vault = l.as_ref()?;
+fn decrypt_vault(vault: &SecurePasswordVault) -> Option<String> {
     let mut plain_bytes = Vec::with_capacity(vault.cipher_bytes.len());
     for (i, &b) in vault.cipher_bytes.iter().enumerate() {
         plain_bytes.push(b ^ vault.session_key[i % vault.session_key.len()]);
@@ -389,12 +400,181 @@ pub fn get_root_password() -> Option<String> {
     String::from_utf8(plain_bytes).ok()
 }
 
+fn zeroize_vault(vault: &mut SecurePasswordVault) {
+    for b in vault.cipher_bytes.iter_mut() { *b = 0; }
+    for b in vault.session_key.iter_mut() { *b = 0; }
+}
+
+fn normalize_path_prefix(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let np = normalize_path_prefix(path);
+    if prefix == "/" {
+        return true;
+    }
+    np == prefix || np.starts_with(&format!("{}/", prefix))
+}
+
+pub fn elevated_temp_dir() -> PathBuf {
+    std::path::PathBuf::from("/tmp/arch-explorer-readable")
+}
+
+pub fn clear_elevated_temp_dir() {
+    let _ = fs::remove_dir_all(elevated_temp_dir());
+}
+
+fn invalidate_sudo_timestamp_async() {
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("sudo").arg("-k").status();
+    });
+}
+
+pub fn root_vault_epoch() -> u64 {
+    ROOT_VAULT_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_root_password_with_ttl(pw: String, ttl_secs: u64) {
+    let vault = build_vault(pw, ttl_secs);
+    if let Ok(mut l) = ROOT_VAULT.lock() {
+        if let Some(mut old) = l.take() {
+            zeroize_vault(&mut old);
+        }
+        *l = Some(vault);
+    }
+    if let Ok(mut sl) = SUBTREE_VAULT.lock() {
+        if let Some(mut old) = sl.take() {
+            zeroize_vault(&mut old.vault);
+        }
+    }
+    ROOT_EXPIRED_EVENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    ROOT_VAULT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_root_password(pw: String) {
+    set_root_password_with_ttl(pw, ROOT_SESSION_DURATION_SECS);
+}
+
+/// Oturum geneli işaretli olmasa bile açılan klasör ve tüm alt klasörleri / önizlemeleri için 5 dakikalık kapsamlı yetki sakla.
+pub fn set_root_subtree_password(root_dir: &str, pw: String) {
+    let prefix = normalize_path_prefix(root_dir);
+    let vault = build_vault(pw, ROOT_SESSION_DURATION_SECS);
+    if let Ok(mut sl) = SUBTREE_VAULT.lock() {
+        if let Some(mut old) = sl.take() {
+            zeroize_vault(&mut old.vault);
+        }
+        *sl = Some(SubtreePasswordVault {
+            allowed_prefix: prefix,
+            vault,
+        });
+    }
+    ROOT_EXPIRED_EVENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    ROOT_VAULT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 5 dakikalık root oturum süresi dolduysa kasaları sıfırlar, geçici okunabilir dosyaları ve sudo biletini temizler.
+pub fn poll_root_expiry() -> bool {
+    let now = std::time::Instant::now();
+    let mut expired_any = false;
+
+    if let Ok(mut l) = ROOT_VAULT.lock() {
+        if let Some(ref v) = *l {
+            if now >= v.expires_at {
+                if let Some(mut old) = l.take() {
+                    zeroize_vault(&mut old);
+                }
+                expired_any = true;
+            }
+        }
+    }
+    if let Ok(mut sl) = SUBTREE_VAULT.lock() {
+        if let Some(ref sv) = *sl {
+            if now >= sv.vault.expires_at {
+                if let Some(mut old) = sl.take() {
+                    zeroize_vault(&mut old.vault);
+                }
+                expired_any = true;
+            }
+        }
+    }
+
+    if expired_any {
+        ROOT_EXPIRED_EVENT.store(true, std::sync::atomic::Ordering::Relaxed);
+        ROOT_VAULT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        clear_elevated_temp_dir();
+        invalidate_sudo_timestamp_async();
+    }
+    expired_any
+}
+
+pub fn take_root_expired_flag() -> bool {
+    poll_root_expiry();
+    ROOT_EXPIRED_EVENT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn get_root_password() -> Option<String> {
+    poll_root_expiry();
+    let l = ROOT_VAULT.lock().ok()?;
+    let vault = l.as_ref()?;
+    decrypt_vault(vault)
+}
+
+/// Verilen dosya veya klasör yolu için geçerli root şifresini döner (önce oturum kasası, sonra kapsamlı alt-ağaç kasası).
+pub fn get_root_password_for_path(path: &str) -> Option<String> {
+    if let Some(pw) = get_root_password() {
+        return Some(pw);
+    }
+    let sl = SUBTREE_VAULT.lock().ok()?;
+    let sv = sl.as_ref()?;
+    if path_matches_prefix(path, &sv.allowed_prefix) {
+        decrypt_vault(&sv.vault)
+    } else {
+        None
+    }
+}
+
+pub fn root_session_remaining_secs() -> Option<u64> {
+    poll_root_expiry();
+    let now = std::time::Instant::now();
+    if let Ok(l) = ROOT_VAULT.lock() {
+        if let Some(ref v) = *l {
+            let rem = v.expires_at.saturating_duration_since(now).as_secs();
+            return Some(rem.max(1));
+        }
+    }
+    if let Ok(sl) = SUBTREE_VAULT.lock() {
+        if let Some(ref sv) = *sl {
+            let rem = sv.vault.expires_at.saturating_duration_since(now).as_secs();
+            return Some(rem.max(1));
+        }
+    }
+    None
+}
+
 pub fn clear_root_password() {
+    let mut cleared = false;
     if let Ok(mut l) = ROOT_VAULT.lock() {
         if let Some(mut v) = l.take() {
-            for b in v.cipher_bytes.iter_mut() { *b = 0; }
-            for b in v.session_key.iter_mut() { *b = 0; }
+            zeroize_vault(&mut v);
+            cleared = true;
         }
+    }
+    if let Ok(mut sl) = SUBTREE_VAULT.lock() {
+        if let Some(mut sv) = sl.take() {
+            zeroize_vault(&mut sv.vault);
+            cleared = true;
+        }
+    }
+    if cleared {
+        ROOT_VAULT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        clear_elevated_temp_dir();
+        invalidate_sudo_timestamp_async();
     }
 }
 
@@ -403,10 +583,10 @@ pub fn read_file_bytes_elevated(path: &str) -> Result<Vec<u8>, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let pw = get_root_password().ok_or_else(|| "Root password not cached".to_string())?;
+    let pw = get_root_password_for_path(path).ok_or_else(|| "Root password not cached".to_string())?;
 
     let mut child = Command::new("sudo")
-        .args(["-S", "cat", path])
+        .args(["-S", "-p", "", "cat", "--", path])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -455,7 +635,7 @@ fn sudo_run_elevated_single(cmd: &str, args: &[&str], pw: &str) -> Result<(), St
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut full_args = vec!["-S", cmd];
+    let mut full_args = vec!["-S", "-p", "", cmd];
     full_args.extend_from_slice(args);
 
     let mut child = Command::new("sudo")
@@ -487,11 +667,16 @@ pub fn make_file_readable_for_user(file_path: &str, password: Option<&str>) -> R
 
     let pw = password
         .map(|s| s.to_string())
-        .or_else(get_root_password)
+        .or_else(|| get_root_password_for_path(file_path))
         .ok_or_else(|| "ROOT_PW_REQUIRED".to_string())?;
 
-    let temp_dir = std::path::PathBuf::from("/tmp/arch-explorer-readable");
+    let temp_dir = elevated_temp_dir();
     let _ = std::fs::create_dir_all(&temp_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -504,8 +689,11 @@ pub fn make_file_readable_for_user(file_path: &str, password: Option<&str>) -> R
     let dst = temp_dir.join(format!("{:x}_{}", hash, fname));
     let dst_str = dst.to_string_lossy().to_string();
 
-    let cmd_str = format!("cp -f \"{}\" \"{}\" && chmod 666 \"{}\"", file_path, dst_str, dst_str);
-    sudo_run_elevated_single("sh", &["-c", &cmd_str], &pw)?;
+    sudo_run_elevated_single(
+        "sh",
+        &["-c", "cp -f -- \"$1\" \"$2\" && chmod 0644 -- \"$2\"", "ae_cp", file_path, &dst_str],
+        &pw,
+    )?;
 
     Ok(dst_str)
 }
@@ -590,7 +778,15 @@ pub fn parse_python_listing_output(out: &std::process::Output) -> Result<Directo
 /// Böylece kullanıcıya 'python3' uyarısı yerine 'Arch Explorer' yetkilendirmesi görünür.
 pub fn run_internal_elevated_list(path: &str, show_hidden: bool) {
     match list_directory(path.to_string(), show_hidden) {
-        Ok(listing) => {
+        Ok(mut listing) => {
+            // İstenen sanal/symlink yol kök korumalıysa breadcrumb/matches_current uyumu için mantıksal yolu koru.
+            let norm_req = normalize_path_prefix(path);
+            if !norm_req.is_empty() && listing.path != norm_req {
+                if let Some(parent) = std::path::Path::new(&norm_req).parent() {
+                    listing.parent = Some(parent.to_string_lossy().to_string());
+                }
+                listing.path = norm_req;
+            }
             let json = serde_json::to_string(&serde_json::json!({
                 "status": "ok",
                 "listing": listing
@@ -663,7 +859,7 @@ pub fn list_directory_with_bash_pkexec(path: &str, show_hidden: bool) -> Result<
     parse_python_listing_output(&out)
 }
 
-/// Root yetkisiyle dizin listele (sudo ile)
+/// Root yetkisiyle dizin listele (sudo ile; kendini çalıştıramazsa python3 yedek betiği ile dener)
 pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str) -> Result<DirectoryListing, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -672,40 +868,40 @@ pub fn list_directory_with_sudo(path: String, show_hidden: bool, password: &str)
         .unwrap_or_else(|_| "arch-explorer".to_string());
     let hidden_str = if show_hidden { "1" } else { "0" };
 
-    let child_res = Command::new("sudo")
-        .args(["-S", &current_exe, "--internal-elevated-list", &path, hidden_str])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .or_else(|_| {
-            Command::new("sudo")
-                .args(["-S", "python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, &path, hidden_str])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-        });
+    let run_sudo_cmd = |args: &[&str]| -> Result<DirectoryListing, String> {
+        let mut child = Command::new("sudo")
+            .arg("-S")
+            .arg("-p")
+            .arg("")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("sudo spawn hatası: {}", e))?;
 
-    let mut child = child_res.map_err(|e| format!("sudo spawn hatası: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        parse_python_listing_output(&out)
+    };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+    match run_sudo_cmd(&[&current_exe, "--internal-elevated-list", &path, hidden_str]) {
+        Ok(listing) => Ok(listing),
+        Err(err) if err == "WRONG_PASSWORD" => Err(err),
+        Err(_) => run_sudo_cmd(&["python3", "-c", DIRECTORY_SCAN_PY_SCRIPT, &path, hidden_str]),
     }
-
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    parse_python_listing_output(&out)
 }
 
-/// Root yetkisiyle ffmpeg, ffprobe, stat vb. komutları stdin'e şifre vererek çalıştır ve stdout çıktısını al
-pub fn run_elevated_command_with_output(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+fn run_sudo_output_with_pw(pw: &str, cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let pw = get_root_password()?;
-
     let mut child = Command::new("sudo")
         .arg("-S")
+        .arg("-p")
+        .arg("")
         .arg(cmd)
         .args(args)
         .stdin(Stdio::piped())
@@ -726,13 +922,24 @@ pub fn run_elevated_command_with_output(cmd: &str, args: &[&str]) -> Option<Vec<
     }
 }
 
+/// Root yetkisiyle ffmpeg, ffprobe, stat vb. komutları stdin'e şifre vererek çalıştır ve stdout çıktısını al
+pub fn run_elevated_command_with_output_for(target_path: &str, cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let pw = get_root_password_for_path(target_path)?;
+    run_sudo_output_with_pw(&pw, cmd, args)
+}
+
+pub fn run_elevated_command_with_output(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let pw = get_root_password()?;
+    run_sudo_output_with_pw(&pw, cmd, args)
+}
+
 /// Root yetkisiyle bir klasörün içindeki öğe sayısını hızlıca al
 pub fn count_directory_items_with_sudo(path: &str, password: &str) -> Option<usize> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let mut child = Command::new("sudo")
-        .args(["-S", "sh", "-c", "ls -1A \"$1\" 2>/dev/null | wc -l", "ae_count", path])
+        .args(["-S", "-p", "", "sh", "-c", "ls -1A \"$1\" 2>/dev/null | wc -l", "ae_count", path])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -753,20 +960,19 @@ pub fn count_directory_items_with_sudo(path: &str, password: &str) -> Option<usi
 }
 
 /// Yetkilendirme Zinciri:
-/// 0. Bellekteki oturum şifresi (varsa kesintisiz açılır)
-/// 1. Dahili modern şifre diyaloğumuz (NEED_PASSWORD) — oturum boyunca hafızada saklar
-///    böylece thumbnail'lar, video önizlemeleri ve klasör öğe sayıları eksiksiz çalışır!
+/// 0. Bellekteki geçerli oturum/alt-ağaç şifresi (5 dk süreli; varsa kesintisiz açılır)
+/// 1. Dahili modern şifre diyaloğumuz (NEED_PASSWORD)
 pub fn list_directory_elevated_3tier(path: &str, show_hidden: bool) -> Result<DirectoryListing, String> {
-    // 0. Önceden hafızada güvenle saklanan oturum şifresi varsa
-    if let Some(pw) = get_root_password() {
-        if let Ok(l) = list_directory_with_sudo(path.to_string(), show_hidden, &pw) {
-            return Ok(l);
-        } else {
-            clear_root_password();
+    if let Some(pw) = get_root_password_for_path(path) {
+        match list_directory_with_sudo(path.to_string(), show_hidden, &pw) {
+            Ok(l) => return Ok(l),
+            Err(err) if err == "WRONG_PASSWORD" => {
+                clear_root_password();
+            }
+            Err(other) => return Err(other),
         }
     }
 
-    // Dahili güvenli şifre diyaloğu için sinyal ver (oturum boyunca yetki saklamalı)
     Err("NEED_PASSWORD".to_string())
 }
 

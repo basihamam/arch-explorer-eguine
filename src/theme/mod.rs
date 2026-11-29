@@ -611,9 +611,25 @@ fn save_theme_name(name: &str) {
     }
 }
 
+fn read_settings_table() -> toml::Table {
+    fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|c| toml::from_str(&c).ok())
+        .unwrap_or_default()
+}
+
+fn write_settings_table(table: &toml::Table) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    if let Ok(serialized) = toml::to_string_pretty(table) {
+        fs::write(&path, serialized).ok();
+    }
+}
+
 pub fn load_saved_view_scale() -> Option<f32> {
-    let content = fs::read_to_string(settings_path()).ok()?;
-    let table: toml::Table = toml::from_str(&content).ok()?;
+    let table = read_settings_table();
     let val = table.get("view_scale")?;
     if let Some(f) = val.as_float() {
         Some(f as f32)
@@ -625,21 +641,42 @@ pub fn load_saved_view_scale() -> Option<f32> {
 }
 
 pub fn save_view_scale(scale: f32) {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).ok();
-    }
-
-    let mut table: toml::Table = fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| toml::from_str(&c).ok())
-        .unwrap_or_default();
-
+    let mut table = read_settings_table();
     table.insert("view_scale".to_string(), toml::Value::Float(scale as f64));
+    write_settings_table(&table);
+}
 
-    if let Ok(serialized) = toml::to_string_pretty(&table) {
-        fs::write(&path, serialized).ok();
-    }
+pub fn load_saved_dual_pane_ratio() -> Option<f32> {
+    let table = read_settings_table();
+    let val = table.get("dual_pane_ratio")?;
+    let r = if let Some(f) = val.as_float() {
+        f as f32
+    } else if let Some(i) = val.as_integer() {
+        i as f32
+    } else {
+        return None;
+    };
+    Some(r.clamp(0.20, 0.80))
+}
+
+pub fn save_dual_pane_ratio(ratio: f32) {
+    let mut table = read_settings_table();
+    table.insert(
+        "dual_pane_ratio".to_string(),
+        toml::Value::Float(ratio.clamp(0.20, 0.80) as f64),
+    );
+    write_settings_table(&table);
+}
+
+pub fn load_saved_show_hidden() -> Option<bool> {
+    let table = read_settings_table();
+    table.get("show_hidden")?.as_bool()
+}
+
+pub fn save_show_hidden(show_hidden: bool) {
+    let mut table = read_settings_table();
+    table.insert("show_hidden".to_string(), toml::Value::Boolean(show_hidden));
+    write_settings_table(&table);
 }
 
 pub fn load_dir_view_modes() -> std::collections::HashMap<String, String> {

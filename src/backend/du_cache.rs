@@ -168,7 +168,7 @@ pub fn request_dir_info(path: &str, ctx: egui::Context) {
                     }
                 }
                 Err(_) => {
-                    if let Some(pw) = crate::backend::fs_ops::get_root_password() {
+                    if let Some(pw) = crate::backend::fs_ops::get_root_password_for_path(&p) {
                         count = crate::backend::fs_ops::count_directory_items_with_sudo(&p, &pw).unwrap_or(0);
                         has_subdirs = count > 0;
                     }

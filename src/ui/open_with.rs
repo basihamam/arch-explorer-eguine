@@ -396,7 +396,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                         );
 
                         if open_btn.clicked() || triggered_open {
-                            if !path.starts_with("adb://") && std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password().is_none() {
+                            if !path.starts_with("adb://") && std::fs::File::open(path).is_err() && crate::backend::fs_ops::get_root_password_for_path(path).is_none() {
                                 let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
                                 state.pending_root_auth = Some(crate::state::RootAuthRequest {
                                     title: format!("Dosyayı Aç: {}", fname),
