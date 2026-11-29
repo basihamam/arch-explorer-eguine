@@ -62,12 +62,6 @@ impl UndoAction {
             _ => {}
         }
     }
-
-    pub fn target_dest(&self) -> Option<String> {
-        let mut targets = Vec::new();
-        self.collect_targets(&mut targets);
-        targets.into_iter().next()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,11 +357,6 @@ pub fn get_clipboard_state_from_system() -> Option<ClipboardState> {
     None
 }
 
-/// Geriye dönük uyumluluk: Sistem panosundan sadece dosya yollarını çeker
-pub fn get_files_from_system_clipboard() -> Vec<String> {
-    get_clipboard_state_from_system().map(|cb| cb.paths).unwrap_or_default()
-}
-
 pub fn parse_uri_list_string(raw: &str) -> Vec<String> {
     parse_uri_list_with_op(raw).0
 }
@@ -641,12 +630,6 @@ fn undo_single_action(action: &UndoAction, restored: &mut Vec<String>) -> Result
     Ok(desc)
 }
 
-/// Undo stack'i görüntüle (ne kadar undo var)
-pub fn get_undo_stack() -> Vec<String> {
-    let stack = UNDO_STACK.lock().unwrap_or_else(|e| e.into_inner());
-    stack.iter().map(|a| format!("{:?}", a)).collect()
-}
-
 /// Undo stack'i temizle
 pub fn clear_undo_stack() -> Result<(), String> {
     let mut stack = UNDO_STACK.lock().map_err(|e| e.to_string())?;
@@ -655,25 +638,6 @@ pub fn clear_undo_stack() -> Result<(), String> {
 }
 
 // ---- Tracked file operations (undo kayıtlı versiyonlar) ----
-
-/// Taşı — undo kayıtlı
-pub fn tracked_move(src: String, dest: String) -> Result<(), String> {
-    let s = PathBuf::from(&src);
-    let d = PathBuf::from(&dest);
-    move_item_inner(&s, &d).map_err(|e| e.to_string())?;
-    push_undo(UndoAction::Move {
-        from: dest,
-        to: src,
-    })?;
-    Ok(())
-}
-
-/// Kopyala — undo kayıtlı
-pub fn tracked_copy(src: String, dest: String) -> Result<(), String> {
-    crate::backend::fs_ops::copy_item(src, dest.clone())?;
-    push_undo(UndoAction::Copy { dest })?;
-    Ok(())
-}
 
 /// Rename — undo kayıtlı
 pub fn tracked_rename(old_path: String, new_path: String) -> Result<(), String> {
@@ -696,27 +660,6 @@ pub fn tracked_create_file(path: String) -> Result<(), String> {
 pub fn tracked_create_dir(path: String) -> Result<(), String> {
     fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     push_undo(UndoAction::Create { path })?;
-    Ok(())
-}
-
-/// Sil — undo kayıtlı (trash'e gönder)
-pub fn tracked_delete(path: String, permanent: bool) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    let was_dir = p.is_dir();
-
-    if permanent {
-        if was_dir {
-            fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
-        } else {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        // Kalıcı silme undo edilemez ama stack'e koy ki kullanıcı bilsin
-        push_undo(UndoAction::Delete { path, was_dir })?;
-    } else {
-        trash::delete(&path).map_err(|e| e.to_string())?;
-        push_undo(UndoAction::Delete { path, was_dir })?;
-    }
-
     Ok(())
 }
 

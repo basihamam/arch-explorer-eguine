@@ -240,7 +240,7 @@ fn action_btn(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, is_active:
     resp
 }
 
-fn window_ctrl_btn(ui: &mut Ui, t: &AexTheme, label: &str, color: Color32, is_close: bool) -> Response {
+fn window_ctrl_btn(ui: &mut Ui, _t: &AexTheme, label: &str, color: Color32, is_close: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
 
     if ui.is_rect_visible(rect) {

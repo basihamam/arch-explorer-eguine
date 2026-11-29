@@ -62,7 +62,8 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<Bac
         let last_load: Option<std::time::Instant> = ctx.data_mut(|d| d.get_temp(dev_time_id));
         let stale = last_load.map(|t| t.elapsed().as_secs() > 2).unwrap_or(true);
         if stale && matches!(flow, MountFlow::DeviceList) {
-            let devs = list_block_devices();
+            let mut devs = list_block_devices();
+            crate::backend::mounts::sort_block_devices(&mut devs);
             ctx.data_mut(|d| {
                 d.insert_temp(dev_cache_id, devs.clone());
                 d.insert_temp(dev_time_id, std::time::Instant::now());
@@ -220,8 +221,18 @@ fn device_row_v2(ui: &mut Ui, t: &AexTheme, dev: &BlockDevice) -> Option<RowAct>
             ui.label(RichText::new(if dev.is_windows { icon(t,"ntfs") } else { icon(t,"drive") }).color(if dev.is_mounted { c.accent() } else { c.text_disabled() }).size(t.icons.size_lg));
             ui.add_space(sp.sm);
             ui.vertical(|ui| {
-                ui.label(RichText::new(if dev.label.is_empty() { dev.name.clone() } else { format!("{} ({})", dev.label, dev.name) }).color(c.text_primary()).size(t.typography.size_base).strong());
-                ui.label(RichText::new(if dev.is_mounted { format!("{}  •  {}  •  {}", dev.fs_type, dev.size, dev.mount_point.as_deref().unwrap_or("?")) } else { format!("{}  •  {}  •  not mounted", dev.fs_type, dev.size) }).color(c.text_hint()).size(t.typography.size_xs));
+                let fname = dev.friendly_name();
+                let title = if fname == dev.name { dev.name.clone() } else { format!("{} ({})", fname, dev.name) };
+                ui.label(RichText::new(title).color(c.text_primary()).size(t.typography.size_base).strong());
+                let model_part = {
+                    let sm = dev.short_model();
+                    if sm.is_empty() { String::new() } else { format!("  •  {}", sm) }
+                };
+                ui.label(RichText::new(if dev.is_mounted {
+                    format!("{}  •  {}  •  {}{}", dev.fs_type, dev.pretty_size(), dev.mount_point.as_deref().unwrap_or("?"), model_part)
+                } else {
+                    format!("{}  •  {}  •  not mounted{}", dev.fs_type, dev.pretty_size(), model_part)
+                }).color(c.text_hint()).size(t.typography.size_xs));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(sp.sm);

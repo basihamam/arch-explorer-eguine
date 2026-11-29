@@ -1,0 +1,100 @@
+// ============================================================================
+// Arch Explorer — Harici SCSS Tema (eww tarzı)
+// Tema: Agnes Tachyon — Crimson Test Tube, Potion Amber & Lab Cyan
+// Değişiklikleri kaydettiğiniz anda Arch Explorer canlı (hot-reload) güncellenir!
+// ============================================================================
+
+$obsidian_base:    #0f0d16;
+$obsidian_mantle:  #0a0910;
+$obsidian_crust:   #06050a;
+$surface_0:        #1a1726;
+$surface_1:        #252136;
+$surface_2:        #352f4d;
+
+$tachyon_cyan:     #2de2cf;
+$sweater_amber:    #f4b860;
+$reagent_violet:   #c77dff;
+$crimson_tube:     #ff4d6d;
+
+$text_main:        #f5f2f8;
+$text_sub:         #bab2cc;
+$text_muted:       #7a7191;
+$border_lab:       #2c2640;
+
+meta {
+  name: "Agnes Tachyon";
+  author: "Tachyon Lab (SCSS + Lua Pack)";
+  description: "Akşam laboratuvarı, kehribar kazak & kızıl deney tüpü harici teması (3D Chibi GIF & gerçek illüstrasyon)";
+}
+
+window {
+  background: $obsidian_base;
+  color: $text_main;
+  accent: $tachyon_cyan;
+  secondary: $sweater_amber;
+  border-color: $border_lab;
+  border-focus: $tachyon_cyan;
+  opacity: 0.88;
+  glass: true;
+  blur: 18;
+  border-radius: 12px;
+}
+
+colors {
+  bg-base: $obsidian_base;
+  bg-mantle: $obsidian_mantle;
+  bg-crust: $obsidian_crust;
+  bg-surface0: $surface_0;
+  bg-surface1: $surface_1;
+  bg-surface2: $surface_2;
+  accent-glow: rgba(45, 226, 207, 0.24);
+  text-secondary: $text_sub;
+  text-hint: $text_muted;
+  success: $tachyon_cyan;
+  warning: $sweater_amber;
+  danger: $crimson_tube;
+  info: $reagent_violet;
+}
+
+sidebar {
+  background: $obsidian_mantle;
+  opacity: 0.84;
+  width: 224px;
+  image: url("assets/sidebar_potion.jpg");
+  image-opacity: 0.22;
+}
+
+preview {
+  image: url("assets/sidebar_potion.jpg");
+  image-opacity: 0.12;
+}
+
+toolbar {
+  opacity: 0.84;
+}
+
+card {
+  background: $surface_0;
+  hover-background: $surface_1;
+  selected-background: $surface_2;
+  opacity: 0.85;
+  border-radius: 8px;
+  glow-opacity: 0.24;
+}
+
+wallpaper {
+  src: url("assets/wallpaper.jpg");
+  opacity: 0.30;
+  tint: #0b0912;
+  tint-opacity: 0.52;
+  fit: "cover";
+}
+
+// Sağ alt köşede kutusuz, arka planı şeffaf dans eden 3D Chibi Agnes Tachyon GIF!
+mascot {
+  src: url("assets/tachyon_pulse.gif");
+  position: "bottom-right";
+  size: 136px;
+  opacity: 0.94;
+  frame: false;
+}

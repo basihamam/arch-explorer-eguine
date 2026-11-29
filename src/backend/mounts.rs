@@ -8,10 +8,12 @@
 //   - Her karar diske yazılır, uygulama yeniden başlayınca devam eder
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tokio::time::timeout;
 use zbus::proxy;
@@ -19,6 +21,73 @@ use zbus::zvariant::Value;
 use zbus::Connection;
 
 const ZBUS_TIMEOUT: u64 = 20;
+
+fn windows_sys_uuids_path() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join("windows_sys_uuids.txt")
+}
+
+static WINDOWS_SYS_UUIDS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn windows_sys_uuid_set() -> &'static RwLock<HashSet<String>> {
+    WINDOWS_SYS_UUIDS.get_or_init(|| {
+        let mut set = HashSet::new();
+        if let Ok(text) = fs::read_to_string(windows_sys_uuids_path()) {
+            for line in text.lines() {
+                let u = line.trim();
+                if !u.is_empty() {
+                    set.insert(u.to_string());
+                }
+            }
+        }
+        RwLock::new(set)
+    })
+}
+
+/// Bağlı bir bölüm kökünün Windows C: sistem sürücüsü (`Windows` + `Users` / `Program Files`) olup olmadığını denetler.
+pub fn is_windows_os_mount_dir(mount_point: &str) -> bool {
+    let mp = mount_point.trim();
+    if mp.is_empty() || mp == "/" || mp == "/home" || mp.starts_with("/boot") || mp.starts_with("/var") {
+        return false;
+    }
+    let root = Path::new(mp);
+    root.join("Windows").is_dir()
+        && (root.join("Users").is_dir()
+            || root.join("Program Files").is_dir()
+            || root.join("Program Files (x86)").is_dir())
+}
+
+pub fn remember_windows_os_uuid(uuid: &str) {
+    let u = uuid.trim();
+    if u.is_empty() {
+        return;
+    }
+    let lock = windows_sys_uuid_set();
+    let already = lock.read().map(|g| g.contains(u)).unwrap_or(false);
+    if already {
+        return;
+    }
+    if let Ok(mut w) = lock.write() {
+        if w.insert(u.to_string()) {
+            let p = windows_sys_uuids_path();
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let content = w.iter().cloned().collect::<Vec<_>>().join("\n");
+            let _ = fs::write(p, content);
+        }
+    }
+}
+
+pub fn is_known_windows_os_uuid(uuid: &str) -> bool {
+    let u = uuid.trim();
+    if u.is_empty() {
+        return false;
+    }
+    windows_sys_uuid_set().read().map(|g| g.contains(u)).unwrap_or(false)
+}
 
 // ---- Log ----
 
@@ -179,11 +248,220 @@ pub struct BlockDevice {
     pub size:        String,
     pub fs_type:     String,
     pub label:       String,
+    #[serde(default)]
+    pub model:       String,
+    #[serde(default)]
+    pub part_label:  String,
+    #[serde(default)]
+    pub is_system:   bool,
     pub mount_point: Option<String>,
     pub is_mounted:  bool,
     pub is_windows:  bool,
     pub uuid:        String,
     pub is_removable: bool,
+}
+
+impl BlockDevice {
+    /// Boyut metnini okunur hale getirir ("95.5G" -> "95.5 GB", "1.8T" -> "1.8 TB")
+    pub fn pretty_size(&self) -> String {
+        let s = self.size.trim();
+        if s.is_empty() || s.ends_with('B') || s.ends_with('b') {
+            return s.to_string();
+        }
+        if let Some(last) = s.chars().last() {
+            if matches!(last, 'K' | 'M' | 'G' | 'T' | 'P') {
+                return format!("{} {}B", &s[..s.len() - last.len_utf8()], last);
+            }
+        }
+        s.to_string()
+    }
+
+    /// Fiziksel disk modelini uzun seri/firmware kodlarından arındırarak okunur hale getirir
+    pub fn short_model(&self) -> String {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        // Örn. "WD PC SN560 SDDPNQE-1T00-1032" -> "WD PC SN560"
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens.last().map_or(false, |t| t.contains('-')) {
+            return tokens[..tokens.len() - 1].join(" ");
+        }
+        trimmed.to_string()
+    }
+
+    /// Ham çekirdek adı (nvme0n1p3) veya üretici kodu yerine kullanıcı dostu net isim üretir
+    pub fn friendly_name(&self) -> String {
+        // Sadece boşluklardan oluşan özel NTFS/FAT etiketlerini (" ") olduğu gibi koru
+        if !self.label.is_empty() && self.label.trim().is_empty() {
+            return self.label.clone();
+        }
+        let lbl = self.label.trim();
+        if !lbl.is_empty()
+            && lbl != self.name
+            && !lbl.eq_ignore_ascii_case("basic data partition")
+        {
+            return lbl.to_string();
+        }
+
+        if let Some(ref mp) = self.mount_point {
+            if mp == "/" {
+                return "Dosya Sistemi (/)".to_string();
+            }
+            if mp == "/home" {
+                return "Ana Dizin (/home)".to_string();
+            }
+            if matches!(mp.as_str(), "/boot" | "/boot/efi" | "/efi") {
+                return format!("EFI Bölümü ({})", mp);
+            }
+            if self.is_windows && is_windows_os_mount_dir(mp) {
+                remember_windows_os_uuid(&self.uuid);
+                return "Yerel Disk (C:)".to_string();
+            }
+            if mp.starts_with("/run/media/") || mp.starts_with("/media/") || mp.starts_with("/mnt/") {
+                if let Some(leaf) = mp.split('/').filter(|s| !s.is_empty()).last() {
+                    return leaf.to_string();
+                }
+            }
+        }
+
+        if self.is_windows && is_known_windows_os_uuid(&self.uuid) {
+            return "Yerel Disk (C:)".to_string();
+        }
+
+        if self.fs_type.eq_ignore_ascii_case("swap") {
+            return "Takas Alanı (Swap)".to_string();
+        }
+
+        let pl = self.part_label.trim();
+        if !pl.is_empty() && !pl.eq_ignore_ascii_case("basic data partition") {
+            if pl.eq_ignore_ascii_case("microsoft reserved partition") {
+                return "Sistem Ayrılmış (MSR)".to_string();
+            }
+            if pl.eq_ignore_ascii_case("efi system partition") {
+                return "EFI Sistem Bölümü".to_string();
+            }
+            return pl.to_string();
+        }
+
+        let sz = self.pretty_size();
+        if self.is_removable {
+            return if sz.is_empty() || sz == "?" {
+                "Taşınabilir Disk".to_string()
+            } else {
+                format!("Taşınabilir Disk ({})", sz)
+            };
+        }
+
+        if self.is_windows || self.fs_type.eq_ignore_ascii_case("ntfs") {
+            return if sz.is_empty() || sz == "?" {
+                "Yerel Disk".to_string()
+            } else {
+                format!("Yerel Disk ({})", sz)
+            };
+        }
+
+        if !sz.is_empty() && sz != "?" {
+            return format!("Disk Bölümü ({})", sz);
+        }
+
+        self.name.clone()
+    }
+
+    /// Kullanıcının güvenle ayırabileceği (Unmount/Çıkar) bağlı bölüm mü? (/, /home, /boot ve sistem bölümleri hariç)
+    pub fn is_user_unmountable(&self) -> bool {
+        if !self.is_mounted || self.fs_type.eq_ignore_ascii_case("swap") || self.is_hidden_utility() {
+            return false;
+        }
+        !matches!(
+            self.mount_point.as_deref(),
+            Some("/") | Some("/home") | Some("/boot") | Some("/boot/efi") | Some("/efi")
+        )
+    }
+
+    /// Disk dosya sistemi etiketi (label) kullanıcı tarafından güvenle yeniden adlandırılabilir mi?
+    pub fn can_rename_label(&self) -> bool {
+        if self.fs_type.eq_ignore_ascii_case("swap") || self.is_hidden_utility() {
+            return false;
+        }
+        !matches!(
+            self.mount_point.as_deref(),
+            Some("/") | Some("/boot") | Some("/boot/efi") | Some("/efi")
+        )
+    }
+
+    /// Swap / Boot / EFI / MSR / biçimlenmemiş yardımcı bölümler (varsayılan gizli tutulur)
+    pub fn is_hidden_utility(&self) -> bool {
+        if self.fs_type.eq_ignore_ascii_case("swap") {
+            return true;
+        }
+        if let Some(ref mp) = self.mount_point {
+            if matches!(mp.as_str(), "/boot" | "/boot/efi" | "/efi")
+                || mp.starts_with("/boot/")
+                || mp.starts_with("/var/")
+                || mp.starts_with("/snap")
+            {
+                return true;
+            }
+        }
+        let pl_lower = self.part_label.trim().to_lowercase();
+        if pl_lower.contains("reserved") || pl_lower == "efi system partition" {
+            return true;
+        }
+        !self.is_mounted && (self.fs_type == "disk" || self.fs_type.is_empty())
+    }
+
+    pub fn is_visible_in_ui(&self, show_system_disks: bool, show_all_disks: bool) -> bool {
+        if show_all_disks {
+            return true;
+        }
+        if self.is_hidden_utility() {
+            return false;
+        }
+        if self.is_system && !show_system_disks {
+            return false;
+        }
+        true
+    }
+
+    pub fn sort_tier(&self) -> u8 {
+        if self.is_mounted && self.is_removable {
+            0
+        } else if matches!(self.mount_point.as_deref(), Some("/") | Some("/home")) {
+            1
+        } else if self.is_mounted && !self.is_hidden_utility() && !self.is_system {
+            2
+        } else if !self.is_mounted && self.is_removable {
+            3
+        } else if !self.is_mounted && !self.is_hidden_utility() && !self.is_system {
+            4
+        } else {
+            5
+        }
+    }
+}
+
+pub fn sort_block_devices(devices: &mut [BlockDevice]) {
+    devices.sort_by(|a, b| {
+        a.sort_tier()
+            .cmp(&b.sort_tier())
+            .then_with(|| a.friendly_name().to_lowercase().cmp(&b.friendly_name().to_lowercase()))
+            .then_with(|| a.device.cmp(&b.device))
+    });
+}
+
+pub fn filter_and_sort_block_devices(
+    devices: &[BlockDevice],
+    show_system_disks: bool,
+    show_all_disks: bool,
+) -> Vec<BlockDevice> {
+    let mut filtered: Vec<BlockDevice> = devices
+        .iter()
+        .filter(|d| d.is_visible_in_ui(show_system_disks, show_all_disks))
+        .cloned()
+        .collect();
+    sort_block_devices(&mut filtered);
+    filtered
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -208,7 +486,7 @@ trait UDisks2Filesystem {
 
 pub fn list_block_devices() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINT,MOUNTPOINTS,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
         .output();
     let out = match out {
         Ok(o) => o,
@@ -222,14 +500,15 @@ pub fn list_block_devices() -> Vec<BlockDevice> {
     };
     let mut devices = vec![];
     if let Some(bd) = json["blockdevices"].as_array() {
-        for dev in bd { parse_lsblk_device(dev, &mut devices, None, false, false); }
+        for dev in bd { parse_lsblk_device(dev, &mut devices, None, None, false, false); }
     }
+    sort_block_devices(&mut devices);
     devices
 }
 
 fn list_block_devices_fallback() -> Vec<BlockDevice> {
     let out = Command::new("lsblk")
-        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
+        .args(["-J", "-o", "NAME,SIZE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINT,UUID,MODEL,TRAN,TYPE,HOTPLUG,RM"])
         .output();
     let out = match out { Ok(o) => o, Err(_) => return vec![] };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -238,19 +517,26 @@ fn list_block_devices_fallback() -> Vec<BlockDevice> {
     };
     let mut devices = vec![];
     if let Some(bd) = json["blockdevices"].as_array() {
-        for dev in bd { parse_lsblk_device(dev, &mut devices, None, false, false); }
+        for dev in bd { parse_lsblk_device(dev, &mut devices, None, None, false, false); }
     }
+    sort_block_devices(&mut devices);
     devices
 }
 
 fn parse_lsblk_device(
     dev: &serde_json::Value,
     out: &mut Vec<BlockDevice>,
+    parent_model: Option<&str>,
     parent_tran: Option<&str>,
     parent_rm: bool,
     parent_hotplug: bool,
 ) {
     let mut children_count = 0;
+    let dev_model = dev["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(parent_model);
     let dev_tran = dev["tran"].as_str().or(parent_tran);
     let dev_rm = dev["rm"].as_bool()
         .or_else(|| dev["rm"].as_str().map(|s| s == "1" || s == "true"))
@@ -262,7 +548,7 @@ fn parse_lsblk_device(
     if let Some(children) = dev["children"].as_array() {
         children_count = children.len();
         for child in children {
-            parse_lsblk_device(child, out, dev_tran, dev_rm, dev_hotplug);
+            parse_lsblk_device(child, out, dev_model, dev_tran, dev_rm, dev_hotplug);
         }
     }
     let fs_type = dev["fstype"].as_str().unwrap_or("").to_string();
@@ -288,14 +574,23 @@ fn parse_lsblk_device(
     let final_mount = mount_point;
 
     let is_windows  = matches!(fs_type.to_lowercase().as_str(), "ntfs" | "ntfs-3g" | "exfat" | "vfat" | "fat32" | "fat");
-    let label_raw   = dev["label"].as_str().unwrap_or("").to_string();
-    let label       = if !label_raw.is_empty() && label_raw != "." {
-        label_raw
-    } else if let Some(model) = dev["model"].as_str().filter(|m| !m.trim().is_empty()) {
-        model.trim().to_string()
+    let raw_lbl_str = dev["label"].as_str().unwrap_or("");
+    let label_raw   = if !raw_lbl_str.is_empty() && raw_lbl_str.trim().is_empty() {
+        raw_lbl_str.to_string()
     } else {
-        name.clone()
+        raw_lbl_str.trim().to_string()
     };
+    let part_label  = dev["partlabel"].as_str().unwrap_or("").trim().to_string();
+    let uuid_str    = dev["uuid"].as_str().unwrap_or("").to_string();
+    let model_str   = dev_model.unwrap_or("").to_string();
+
+    if is_windows {
+        if let Some(ref mp) = final_mount {
+            if is_windows_os_mount_dir(mp) {
+                remember_windows_os_uuid(&uuid_str);
+            }
+        }
+    }
 
     let final_fs = if !fs_type.is_empty() {
         fs_type
@@ -306,19 +601,42 @@ fn parse_lsblk_device(
     };
 
     let is_removable = is_device_removable(&name, dev_tran, dev_rm, dev_hotplug, &all_mps);
+    let is_system = final_fs.eq_ignore_ascii_case("swap")
+        || matches!(
+            final_mount.as_deref(),
+            Some("/") | Some("/boot") | Some("/boot/efi") | Some("/efi")
+        )
+        || final_mount.as_deref().map_or(false, |mp| {
+            mp.starts_with("/boot/") || mp.starts_with("/var/") || mp.starts_with("/snap")
+        })
+        || part_label.eq_ignore_ascii_case("microsoft reserved partition")
+        || part_label.eq_ignore_ascii_case("efi system partition")
+        || (final_mount.is_none() && (final_fs == "disk" || final_fs.is_empty()));
 
-    out.push(BlockDevice {
+    let mut device_obj = BlockDevice {
         device: dev_path,
         name: name.clone(),
         size: dev["size"].as_str().unwrap_or("?").to_string(),
-        label,
-        uuid: dev["uuid"].as_str().unwrap_or("").to_string(),
+        label: String::new(),
+        model: model_str,
+        part_label,
+        is_system,
+        uuid: uuid_str,
         is_mounted: final_mount.is_some(),
         mount_point: final_mount,
         is_windows,
         fs_type: final_fs,
         is_removable,
-    })
+    };
+
+    // Bilinen etiket (".", " " dahil) varsa koru, yoksa mount / Windows C: / model üzerinden ad üret
+    device_obj.label = if !label_raw.is_empty() {
+        label_raw
+    } else {
+        device_obj.friendly_name()
+    };
+
+    out.push(device_obj);
 }
 
 fn collect_all_mountpoints(dev: &serde_json::Value) -> Vec<String> {
@@ -408,44 +726,6 @@ pub async fn mount_device(device: String, label: Option<String>) -> Result<Mount
         mlog("MOUNT", &format!("Zaten mounted: {}", mp));
         return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("Zaten mounted: {}", mp) });
     }
-    full_mount_chain(device, label.unwrap_or_default()).await
-}
-
-pub async fn mount_ntfs_windows_disk(device: String, label: Option<String>, _mount_point: Option<String>) -> Result<MountResult, String> {
-    mlog("MOUNT_NTFS", &format!("Başlatıldı: {} (label: {:?})", device, label));
-    if let Some(mp) = get_mount_status(device.clone()) {
-        mlog("MOUNT_NTFS", &format!("Zaten mounted: {}", mp));
-        return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("Zaten mounted: {}", mp) });
-    }
-    full_mount_chain(device, label.unwrap_or_default()).await
-}
-
-pub async fn mount_ntfs_force_fix(device: String, label: Option<String>) -> Result<MountResult, String> {
-    mlog("NTFSFIX", &format!("Hiberfil ve dirty flag temizleniyor: {}", device));
-    
-    // 1. Önce oturumda kayıtlı şifre varsa sudo ile dene
-    let fix_ok = if let Some(pw) = crate::backend::fs_ops::get_root_password() {
-        match sudo_ntfsfix(&device, &pw) {
-            Ok(o) => { mlog("NTFSFIX", &format!("sudo ntfsfix OK: {}", o.trim())); true }
-            Err(e) => { mlog("NTFSFIX", &format!("sudo ntfsfix HATA: {}", e.trim())); false }
-        }
-    } else {
-        false
-    };
-
-    // 2. Sudo olmadıysa pkexec ile veya doğrudan ntfsfix dene
-    if !fix_ok {
-        match run_cmd(&["pkexec", "ntfsfix", "-d", &device]).or_else(|_| run_cmd(&["ntfsfix", "-d", &device])) {
-            Ok(o) => {
-                mlog("NTFSFIX", &format!("pkexec/plain ntfsfix OK: {}", o.trim()));
-            }
-            Err(e) => {
-                mlog("NTFSFIX", &format!("ntfsfix HATA: {}", e.trim()));
-                return Err(format!("ntfsfix başarısız: {}", e));
-            }
-        }
-    }
-
     full_mount_chain(device, label.unwrap_or_default()).await
 }
 
@@ -581,35 +861,6 @@ pub async fn unmount_device(device: String) -> Result<String, String> {
     Err(format!("NEEDS_PASSWORD:{}", device))
 }
 
-pub async fn unmount_with_password(device: String, password: String) -> Result<String, String> {
-    mlog("SUDO_UNMOUNT", &format!("Başlatıldı: {}", device));
-    let mut child = Command::new("sudo")
-        .args(["-S", "umount", &device])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| { mlog("SUDO_UNMOUNT", &format!("spawn HATA: {}", e)); e.to_string() })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
-    }
-
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-    if out.status.success() {
-        mlog("SUDO_UNMOUNT", "OK");
-        Ok(format!("{} ayrıldı.", device))
-    } else if is_wrong_password(&stderr) {
-        mlog("SUDO_UNMOUNT", &format!("YANLIŞ ŞİFRE — stderr: {}", stderr.trim()));
-        Err("WRONG_PASSWORD".into())
-    } else {
-        mlog("SUDO_UNMOUNT", &format!("HATA — stderr: {}", stderr.trim()));
-        Err(format!("Unmount hatası: {}", stderr))
-    }
-}
-
 pub fn get_mount_status(device: String) -> Option<String> {
     let out = Command::new("findmnt")
         .args(["-n", "-o", "TARGET", &device])
@@ -618,16 +869,99 @@ pub fn get_mount_status(device: String) -> Option<String> {
     if m.is_empty() { None } else { Some(m) }
 }
 
-/// Mevcut fallback state'i frontend'e göster (debug/bilgi için)
-pub fn get_fallback_state() -> FallbackState {
-    load_fallback_state()
+fn sudo_run_cmd(args: &[&str], password: &str) -> Result<String, String> {
+    let mut child = Command::new("sudo")
+        .arg("-S")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", password).as_bytes());
+    }
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+
+    if is_wrong_password(&stderr) {
+        return Err("WRONG_PASSWORD".into());
+    }
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(if stderr.trim().is_empty() { stdout } else { stderr })
+    }
 }
 
-/// Fallback state'i manuel sıfırla (settings'ten kullanılabilir)
-pub fn reset_fallback_state() -> Result<(), String> {
-    save_fallback_state(&FallbackState::default());
-    mlog("FALLBACK", "State manuel sıfırlandı");
-    Ok(())
+/// Dosya sistemi tipine göre disk etiketini (label) yeniden adlandırır.
+pub async fn rename_device_label(
+    device: String,
+    fs_type: String,
+    new_label: String,
+    password: Option<String>,
+) -> Result<String, String> {
+    let clean_fs = fs_type.trim().to_lowercase();
+    let trimmed_lbl = if !new_label.is_empty() && new_label.trim().is_empty() {
+        new_label.clone()
+    } else {
+        new_label.trim().to_string()
+    };
+
+    let btrfs_target = if clean_fs == "btrfs" {
+        get_mount_status(device.clone()).unwrap_or_else(|| device.clone())
+    } else {
+        device.clone()
+    };
+
+    let args: Vec<String> = match clean_fs.as_str() {
+        "ntfs" | "ntfs-3g" | "ntfs3" => {
+            if get_mount_status(device.clone()).is_some() {
+                return Err("NTFS disk adını değiştirmek için önce diski çıkarın (Unmount).".into());
+            }
+            vec!["ntfslabel".into(), device.clone(), trimmed_lbl.clone()]
+        }
+        "vfat" | "fat32" | "fat" | "msdos" => {
+            let fat_lbl: String = trimmed_lbl.chars().take(11).collect();
+            vec!["fatlabel".into(), device.clone(), fat_lbl]
+        }
+        "exfat" => vec!["exfatlabel".into(), device.clone(), trimmed_lbl.clone()],
+        "ext2" | "ext3" | "ext4" => vec!["e2label".into(), device.clone(), trimmed_lbl.clone()],
+        "btrfs" => vec!["btrfs".into(), "filesystem".into(), "label".into(), btrfs_target, trimmed_lbl.clone()],
+        other => {
+            return Err(format!("Bu dosya sistemi için etiket değiştirme desteklenmiyor: {}", other));
+        }
+    };
+
+    let tool = &args[0];
+    let has_tool = Command::new("which").arg(tool).output().map(|o| o.status.success()).unwrap_or(false);
+    if !has_tool {
+        return Err(format!("Gerekli sistem aracı bulunamadı: '{}'. Sistem paketlerini kontrol edin.", tool));
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if let Some(ref pw) = password {
+        sudo_run_cmd(&arg_refs, pw)?;
+        return Ok(format!("{} diskinin adı \"{}\" olarak değiştirildi.", device, trimmed_lbl));
+    }
+
+    let mut pk_args = Vec::with_capacity(arg_refs.len() + 1);
+    pk_args.push("pkexec");
+    pk_args.extend(arg_refs.iter().copied());
+    match run_cmd(&pk_args) {
+        Ok(_) => Ok(format!("{} diskinin adı \"{}\" olarak değiştirildi.", device, trimmed_lbl)),
+        Err(e) => {
+            let lower = e.to_lowercase();
+            if lower.contains("not authorized") || lower.contains("dismissed") || lower.contains("agent") || lower.contains("authentication") {
+                Err(format!("NEEDS_PASSWORD:{}", e.trim()))
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 // ---- Full mount chain — Akıllı fallback ile ----
@@ -913,8 +1247,4 @@ fn is_wrong_password(s: &str) -> bool {
         || l.contains("authentication failure")
         || l.contains("sorry, try again")
         || l.contains("wrong password")
-}
-
-fn sanitize_dev(device: &str) -> String {
-    device.trim_start_matches("/dev/").replace('/', "_")
 }

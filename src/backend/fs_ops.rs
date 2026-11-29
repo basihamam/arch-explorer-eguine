@@ -61,22 +61,6 @@ pub struct Bookmark {
     pub color: String,         // Opsiyonel renk etiketi (#ff6b6b gibi)
 }
 
-/// Drag-drop taşıma isteği
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DragDropRequest {
-    pub sources: Vec<String>,   // Sürüklenen dosyaların path'leri
-    pub dest_dir: String,       // Bırakılan dizin
-    pub copy: bool,             // true = Ctrl basılıysa kopyala, false = taşı
-}
-
-/// Drag-drop sonucu
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DragDropResult {
-    pub moved: Vec<String>,
-    pub failed: Vec<String>,
-    pub errors: Vec<String>,
-}
-
 pub(crate) fn format_permissions(meta: &fs::Metadata) -> String {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
@@ -646,7 +630,7 @@ pub fn list_directory_with_polkit(path: &str, show_hidden: bool) -> Result<Direc
                 .spawn()
         });
 
-    let mut child = child_res.map_err(|e| format!("pkexec spawn hatası: {}", e))?;
+    let child = child_res.map_err(|e| format!("pkexec spawn hatası: {}", e))?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     parse_python_listing_output(&out)
 }
@@ -674,7 +658,7 @@ pub fn list_directory_with_bash_pkexec(path: &str, show_hidden: bool) -> Result<
                 .spawn()
         });
 
-    let mut child = child_res.map_err(|e| format!("bash pkexec spawn hatası: {}", e))?;
+    let child = child_res.map_err(|e| format!("bash pkexec spawn hatası: {}", e))?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     parse_python_listing_output(&out)
 }
@@ -821,7 +805,8 @@ pub fn delete_item(path: String, permanent: bool) -> Result<(), String> {
     let is_in_trash = path.starts_with("trash://")
         || path.starts_with("trash:")
         || p.starts_with(&trash_files)
-        || path.contains("/.local/share/Trash");
+        || path.contains("/.local/share/Trash")
+        || path.contains("/.Trash-");
 
     if permanent || is_in_trash {
         // Remove item permanently
@@ -899,6 +884,83 @@ fn percent_decode(s: &str) -> String {
         bytes.push(b);
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
+
+/// Returns candidate `(optional_mount_root, trash_root_dir)` pairs following FreeDesktop Trash spec:
+/// home trash (`~/.local/share/Trash`), ancestor mount topdirs (`.Trash-$UID` / `.Trash/$UID`),
+/// and non-virtual mounted filesystems from `/proc/mounts` (e.g. `/tmp/.Trash-1000`, USB drives).
+fn all_trash_roots(extra_hints: &[&Path]) -> Vec<(Option<PathBuf>, PathBuf)> {
+    let mut roots: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let uid = current_uid();
+
+    let mut push_root = |mount_root: Option<PathBuf>, trash_root: PathBuf| {
+        let key = fs::canonicalize(&trash_root).unwrap_or_else(|_| trash_root.clone());
+        if seen.insert(key) {
+            roots.push((mount_root, trash_root));
+        }
+    };
+
+    let home_files = resolve_trash_dir();
+    if let Some(home_trash) = home_files.parent() {
+        push_root(None, home_trash.to_path_buf());
+    }
+
+    let check_topdir = |topdir: &Path, push: &mut dyn FnMut(Option<PathBuf>, PathBuf)| {
+        for cand in [
+            topdir.join(format!(".Trash-{}", uid)),
+            topdir.join(".Trash").join(uid.to_string()),
+        ] {
+            if cand.join("files").is_dir() || cand.join("info").is_dir() {
+                push(Some(topdir.to_path_buf()), cand);
+            }
+        }
+    };
+
+    for hint in extra_hints {
+        for anc in hint.ancestors() {
+            if anc != Path::new("/") {
+                check_topdir(anc, &mut push_root);
+            }
+        }
+    }
+
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let _dev = parts.next();
+            let mp_raw = match parts.next() {
+                Some(m) => m,
+                None => continue,
+            };
+            let fstype = parts.next().unwrap_or("");
+            if matches!(
+                fstype,
+                "proc" | "sysfs" | "devtmpfs" | "devpts" | "cgroup" | "cgroup2" | "pstore"
+                    | "bpf" | "tracefs" | "debugfs" | "securityfs" | "hugetlbfs" | "mqueue"
+                    | "rpc_pipefs" | "autofs" | "binfmt_misc" | "configfs" | "fusectl" | "nsfs"
+            ) {
+                continue;
+            }
+            let mp = mp_raw.replace("\\040", " ");
+            if mp != "/" {
+                check_topdir(Path::new(&mp), &mut push_root);
+            }
+        }
+    }
+
+    roots
 }
 
 pub fn restore_from_trash(target: &str) -> Result<String, String> {
@@ -1028,6 +1090,7 @@ pub fn restore_from_trash_batch(targets: &[String]) -> Result<Vec<String>, Strin
             }
         } else {
             // Case 2: Hedef silinen orijinal konum (ör. Ctrl+Z / Undo işlemi)
+            // Tüm FreeDesktop Trash köklerini (~/.local/share/Trash ve /tmp, harici disklerdeki .Trash-$UID) tara
             let target_norm = target_decoded.trim_end_matches('/');
             let target_p = Path::new(target_norm);
             let target_fname = target_p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1035,8 +1098,13 @@ pub fn restore_from_trash_batch(targets: &[String]) -> Result<Vec<String>, Strin
 
             let mut matches: Vec<(String, PathBuf, PathBuf, String)> = Vec::new(); // (date, trashinfo_path, trash_file, orig_path)
 
-            if trash_info_dir.exists() {
-                if let Ok(entries) = fs::read_dir(&trash_info_dir) {
+            for (mount_root_opt, trash_root) in all_trash_roots(&[target_p]) {
+                let t_info = trash_root.join("info");
+                let t_files = trash_root.join("files");
+                if !t_info.exists() {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&t_info) {
                     for entry in entries.flatten() {
                         let ipath = entry.path();
                         if ipath.extension().and_then(|e| e.to_str()) == Some("trashinfo") {
@@ -1045,7 +1113,17 @@ pub fn restore_from_trash_batch(targets: &[String]) -> Result<Vec<String>, Strin
                                 let mut del_date = String::new();
                                 for line in content.lines() {
                                     if let Some(raw_path) = line.strip_prefix("Path=") {
-                                        item_path = percent_decode(raw_path.trim()).trim_end_matches('/').to_string();
+                                        let decoded = percent_decode(raw_path.trim());
+                                        let dp = Path::new(&decoded);
+                                        item_path = if !dp.is_absolute() {
+                                            if let Some(ref mr) = mount_root_opt {
+                                                mr.join(dp).to_string_lossy().trim_end_matches('/').to_string()
+                                            } else {
+                                                decoded.trim_end_matches('/').to_string()
+                                            }
+                                        } else {
+                                            decoded.trim_end_matches('/').to_string()
+                                        };
                                     } else if let Some(raw_date) = line.strip_prefix("DeletionDate=") {
                                         del_date = raw_date.trim().to_string();
                                     }
@@ -1068,7 +1146,7 @@ pub fn restore_from_trash_batch(targets: &[String]) -> Result<Vec<String>, Strin
 
                                 if is_match {
                                     let stem = ipath.file_stem().unwrap_or_default();
-                                    let tfile = trash_files.join(stem);
+                                    let tfile = t_files.join(stem);
                                     if tfile.exists() {
                                         matches.push((del_date, ipath, tfile, item_path));
                                     }
@@ -1276,123 +1354,6 @@ pub fn move_item(src: String, dst: String) -> Result<(), String> {
     })
 }
 
-/// Drag-drop işlemi — birden fazla dosyayı hedef dizine taşı/kopyala
-/// Frontend'den sürükle-bırak eventi gelince bunu çağır
-pub fn drag_drop_files(req: DragDropRequest) -> Result<DragDropResult, String> {
-    let dest = PathBuf::from(&req.dest_dir);
-
-    if !dest.is_dir() {
-        return Err(format!("Hedef dizin bulunamadı: {}", req.dest_dir));
-    }
-
-    let mut moved = vec![];
-    let mut failed = vec![];
-    let mut errors = vec![];
-
-    for src_path in &req.sources {
-        let src = PathBuf::from(src_path);
-
-        if !src.exists() {
-            failed.push(src_path.clone());
-            errors.push(format!("Kaynak bulunamadı: {}", src_path));
-            continue;
-        }
-
-        // Aynı dizine bırakma — anlamsız, atla
-        if src.parent().map(|p| p == dest).unwrap_or(false) && !req.copy {
-            continue;
-        }
-
-        let file_name = match src.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => {
-                failed.push(src_path.clone());
-                errors.push(format!("Geçersiz dosya adı: {}", src_path));
-                continue;
-            }
-        };
-
-        // Çakışma varsa yeni isim üret
-        let dest_path = resolve_name_conflict(&dest, &file_name);
-
-        let result = if req.copy {
-            copy_dir_recursive(&src, &dest_path)
-                .or_else(|_| fs::copy(&src, &dest_path).map(|_| ()))
-                .map_err(|e| e.to_string())
-        } else {
-            // Cross-device safe taşıma — or_else içinde tek tip String error
-            (|| -> Result<(), String> {
-                if fs::rename(&src, &dest_path).is_ok() {
-                    return Ok(());
-                }
-                // Farklı filesystem: kopyala + sil
-                copy_dir_recursive(&src, &dest_path)
-                    .or_else(|_| fs::copy(&src, &dest_path).map(|_| ()))
-                    .map_err(|e| e.to_string())?;
-                if src.is_dir() {
-                    fs::remove_dir_all(&src)
-                } else {
-                    fs::remove_file(&src)
-                }
-                .map_err(|e| e.to_string())
-            })()
-        };
-
-        match result {
-            Ok(_) => moved.push(dest_path.to_string_lossy().to_string()),
-            Err(e) => {
-                failed.push(src_path.clone());
-                errors.push(format!("{}: {}", src_path, e));
-            }
-        }
-    }
-
-    Ok(DragDropResult { moved, failed, errors })
-}
-
-/// Sidebar bookmark'larına dizin sürükle-bırak ile ekle
-pub fn drop_to_bookmark_sidebar(path: String) -> Result<Bookmark, String> {
-    let p = PathBuf::from(&path);
-    if !p.is_dir() {
-        return Err(format!("Sadece klasörler bookmark olabilir: {}", path));
-    }
-
-    let name = p.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.clone());
-
-    let bm = Bookmark {
-        name: name.clone(),
-        path: path.clone(),
-        icon: "folder".to_string(),
-        pinned: false,
-        order: get_next_bookmark_order(),
-        color: String::new(),
-    };
-
-    add_bookmark_full(bm.clone())?;
-    Ok(bm)
-}
-
-fn get_next_bookmark_order() -> i32 {
-    let bms = get_bookmarks();
-    bms.iter().map(|b| b.order).max().unwrap_or(0) + 1
-}
-
-/// Dosya yolu var mı kontrol et (frontend için utility)
-pub fn path_exists(path: String) -> bool {
-    PathBuf::from(&path).exists()
-}
-
-/// Bir path'in dizin mi dosya mı olduğunu döndür
-pub fn path_is_dir(path: String) -> bool {
-    PathBuf::from(&path).is_dir()
-}
-
-pub fn read_text_file(path: String) -> Result<String, String> {
-    fs::read_to_string(&path).map_err(|e| e.to_string())
-}
-
 pub fn get_drives() -> Vec<DriveInfo> {
     if let Ok(drives) = get_drives_via_findmnt() {
         if !drives.is_empty() {
@@ -1444,7 +1405,32 @@ fn get_drives_via_findmnt() -> Result<Vec<DriveInfo>, String> {
         seen_mounts.insert(target.to_string());
 
         let (total, used, available) = get_fs_statvfs(target).unwrap_or((0, 0, 0));
-        let name = target.split('/').filter(|s| !s.is_empty()).last().unwrap_or(&clean_dev).to_string();
+        let label_opt = fs["label"].as_str().and_then(|s| {
+            if !s.is_empty() && s.trim().is_empty() {
+                Some(s)
+            } else {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t) }
+            }
+        });
+        let name = if let Some(lbl) = label_opt {
+            lbl.to_string()
+        } else if target == "/" {
+            "Dosya Sistemi (/)".to_string()
+        } else if target == "/home" {
+            "Ana Dizin (/home)".to_string()
+        } else if target == "/boot" || target == "/boot/efi" || target == "/efi" {
+            format!("EFI Bölümü ({})", target)
+        } else if crate::backend::mounts::is_windows_os_mount_dir(target) {
+            "Yerel Disk (C:)".to_string()
+        } else {
+            target
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .last()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| clean_dev.clone())
+        };
 
         drives.push(DriveInfo {
             device: clean_dev,
@@ -1523,26 +1509,217 @@ fn parse_human_size(s: &str) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTypeFilter {
+    All,
+    Folders,
+    Files,
+    Images,
+    Videos,
+    Audio,
+    Documents,
+    Archives,
+}
+
+impl Default for SearchTypeFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl SearchTypeFilter {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "Tümü",
+            Self::Folders => "Klasör",
+            Self::Files => "Dosya",
+            Self::Images => "Görsel",
+            Self::Videos => "Video",
+            Self::Audio => "Ses",
+            Self::Documents => "Belge",
+            Self::Archives => "Arşiv",
+        }
+    }
+
+    pub fn matches(&self, is_dir: bool, ext_lower: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Folders => is_dir,
+            Self::Files => !is_dir,
+            Self::Images => !is_dir && matches!(ext_lower, "png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp"|"ico"|"svg"|"tiff"|"avif"|"heic"|"heif"),
+            Self::Videos => !is_dir && matches!(ext_lower, "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"),
+            Self::Audio => !is_dir && matches!(ext_lower, "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma"),
+            Self::Documents => !is_dir && matches!(ext_lower, "pdf"|"txt"|"md"|"doc"|"docx"|"odt"|"rtf"|"csv"|"json"|"toml"|"yaml"|"yml"|"rs"|"py"|"js"|"ts"|"html"|"css"),
+            Self::Archives => !is_dir && matches!(ext_lower, "zip"|"tar"|"gz"|"bz2"|"xz"|"7z"|"rar"|"zst"|"tgz"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub include_hidden: bool,
+    pub include_trash: bool,
+    pub recursive: bool,
+    pub case_sensitive: bool,
+    pub search_in_path: bool,
+    pub type_filter: SearchTypeFilter,
+    pub max_depth: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            include_hidden: false,
+            include_trash: false,
+            recursive: true,
+            case_sensitive: false,
+            search_in_path: false,
+            type_filter: SearchTypeFilter::All,
+            max_depth: 10,
+        }
+    }
+}
+
+fn is_trash_path_str(p: &str) -> bool {
+    let lower = p.to_lowercase();
+    lower.contains("/.local/share/trash")
+        || lower.contains("/.trash-")
+        || lower.ends_with(".trashinfo")
+}
+
 pub fn search_files(
     root: String,
     query: String,
     max_results: Option<usize>,
 ) -> Vec<FileEntry> {
-    let limit = max_results.unwrap_or(200);
-    let q = query.to_lowercase();
+    search_files_with_options(root, query, SearchOptions::default(), max_results)
+}
 
-    WalkDir::new(&root)
-        .max_depth(8)
+pub fn search_files_with_options(
+    root: String,
+    query: String,
+    opts: SearchOptions,
+    max_results: Option<usize>,
+) -> Vec<FileEntry> {
+    let limit = max_results.unwrap_or(500).max(1);
+    let q_raw = query.trim();
+    let q_cmp = if opts.case_sensitive { q_raw.to_string() } else { q_raw.to_lowercase() };
+    let match_all = q_cmp.is_empty() || q_cmp == "*";
+    if match_all && opts.type_filter == SearchTypeFilter::All {
+        return Vec::new();
+    }
+
+    let root_in_trash = is_trash_path_str(&root) || root.starts_with("trash:");
+    let actual_root = if root.starts_with("trash:") {
+        resolve_trash_dir().to_string_lossy().to_string()
+    } else {
+        root.clone()
+    };
+    let root_in_hidden = std::path::Path::new(&actual_root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with('.'))
+        .unwrap_or(false);
+
+    let max_depth = if opts.recursive { opts.max_depth.max(1) } else { 1 };
+    let scan_budget = (limit * 10).max(2000);
+
+    // (priority_score, depth, is_dir_rank, lowercase_name, path)
+    let mut ranked: Vec<(u8, usize, u8, String, std::path::PathBuf)> = Vec::new();
+
+    let walker = WalkDir::new(&actual_root)
+        .max_depth(max_depth)
         .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&q)
-        })
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            let path_str = e.path().to_string_lossy();
+
+            if !opts.include_trash && !root_in_trash && is_trash_path_str(&path_str) {
+                return false;
+            }
+            if !opts.include_hidden && !root_in_hidden && name.starts_with('.') {
+                return false;
+            }
+            // Skip heavy noisy build/vcs subtrees unless specifically inside or hidden included
+            if e.file_type().is_dir() && !opts.include_hidden && matches!(name.as_ref(), "node_modules" | "__pycache__") {
+                return false;
+            }
+            true
+        });
+
+    for entry in walker.filter_map(|e| e.ok()) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy();
+        let is_dir = entry.file_type().is_dir();
+
+        if !opts.include_trash && !root_in_trash && name.ends_with(".trashinfo") {
+            continue;
+        }
+
+        let ext_lower = if is_dir {
+            String::new()
+        } else {
+            path.extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+
+        if !opts.type_filter.matches(is_dir, &ext_lower) {
+            continue;
+        }
+
+        let name_cmp = if opts.case_sensitive { name.to_string() } else { name.to_lowercase() };
+        let rel_path_cmp = if opts.search_in_path {
+            let stripped = path.strip_prefix(&actual_root).unwrap_or(path).to_string_lossy();
+            if opts.case_sensitive { stripped.to_string() } else { stripped.to_lowercase() }
+        } else {
+            String::new()
+        };
+
+        let priority = if match_all {
+            1
+        } else if name_cmp == q_cmp {
+            0
+        } else if name_cmp.starts_with(&q_cmp) {
+            1
+        } else if name_cmp.contains(&q_cmp) {
+            2
+        } else if opts.search_in_path && rel_path_cmp.contains(&q_cmp) {
+            3
+        } else {
+            continue;
+        };
+
+        ranked.push((
+            priority,
+            entry.depth(),
+            if is_dir { 0 } else { 1 },
+            name.to_lowercase(),
+            path.to_path_buf(),
+        ));
+
+        if ranked.len() >= scan_budget {
+            break;
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    ranked
+        .into_iter()
         .take(limit)
-        .filter_map(|e| build_entry(e.path()))
+        .filter_map(|(_, _, _, _, p)| build_entry(&p))
         .collect()
 }
 
@@ -1654,6 +1831,11 @@ fn default_bookmarks() -> Vec<Bookmark> {
     ]
 }
 
+fn get_next_bookmark_order() -> i32 {
+    let bms = get_bookmarks();
+    bms.iter().map(|b| b.order).max().unwrap_or(0) + 1
+}
+
 /// Basit bookmark ekleme (eski API uyumu)
 pub fn add_bookmark(name: String, path: String) -> Result<(), String> {
     let order = get_next_bookmark_order();
@@ -1680,32 +1862,6 @@ pub fn add_bookmark_full(bm: Bookmark) -> Result<(), String> {
     save_bookmarks(&bms)
 }
 
-/// Bookmark'ı güncelle (rename, renk, pin vs.)
-pub fn update_bookmark(path: String, name: Option<String>, icon: Option<String>, pinned: Option<bool>, color: Option<String>) -> Result<(), String> {
-    let mut bms = get_bookmarks();
-    let bm = bms.iter_mut()
-        .find(|b| b.path == path)
-        .ok_or_else(|| format!("Bookmark bulunamadı: {}", path))?;
-
-    if let Some(n) = name   { bm.name   = n; }
-    if let Some(i) = icon   { bm.icon   = i; }
-    if let Some(p) = pinned { bm.pinned = p; }
-    if let Some(c) = color  { bm.color  = c; }
-
-    save_bookmarks(&bms)
-}
-
-/// Bookmark sırasını yeniden düzenle (drag-drop ile)
-pub fn reorder_bookmarks(ordered_paths: Vec<String>) -> Result<(), String> {
-    let mut bms = get_bookmarks();
-    for (i, path) in ordered_paths.iter().enumerate() {
-        if let Some(bm) = bms.iter_mut().find(|b| &b.path == path) {
-            bm.order = i as i32;
-        }
-    }
-    save_bookmarks(&bms)
-}
-
 pub fn remove_bookmark(path: String) -> Result<(), String> {
     let bm: Vec<Bookmark> = get_bookmarks()
         .into_iter()
@@ -1719,34 +1875,6 @@ fn save_bookmarks(bm: &[Bookmark]) -> Result<(), String> {
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let data = serde_json::to_string_pretty(bm).map_err(|e| e.to_string())?;
     fs::write(&path, data).map_err(|e| e.to_string())
-}
-
-// ---- Internal helpers ----
-
-pub fn resolve_name_conflict(dir: &Path, name: &str) -> PathBuf {
-    let dest = dir.join(name);
-    if !dest.exists() { return dest; }
-
-    let p = Path::new(name);
-    let is_dir = dest.is_dir();
-    let (stem, ext) = if is_dir {
-        (name.to_string(), String::new())
-    } else {
-        let stem = p.file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| name.to_string());
-        let ext = p.extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        (stem, ext)
-    };
-
-    for i in 2..=999 {
-        let candidate = dir.join(format!("{} ({}){}", stem, i, ext));
-        if !candidate.exists() { return candidate; }
-    }
-
-    dir.join(format!("{}_copy{}", stem, ext))
 }
 
 #[cfg(test)]
@@ -1847,6 +1975,7 @@ mod tests {
 
     #[test]
     fn test_batch_delete_and_undo() {
+        let _guard = crate::backend::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = "/home/aiuser/test_batch_del_undo_dir";
         let _ = fs::create_dir_all(dir);
         let f1 = format!("{}/f1.txt", dir);

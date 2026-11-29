@@ -27,6 +27,7 @@ impl BulkRenameState {
     }
 
     pub fn update_preview(&mut self, entries: &[FileEntry]) {
+        self.preview.clear();
         let today = Local::now().format("%Y-%m-%d").to_string();
         let mut names: Vec<String> = Vec::new();
 
@@ -71,17 +72,20 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
     let entries = state.selected_entries();
     if entries.len() < 2 { state.panels.close(); return; }
 
+    let state_id = Id::new("bulk_rename_state");
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new("bulk_backdrop"))
         .fixed_pos(screen.min).order(Order::Background)
         .show(ctx, |ui| {
             ui.painter().rect_filled(screen, Rounding::ZERO,
                 Color32::from_rgba_unmultiplied(0,0,0,140));
-            if ui.allocate_rect(screen, Sense::click()).clicked() { state.panels.close(); }
+            if ui.allocate_rect(screen, Sense::click()).clicked() {
+                state.panels.close();
+                ctx.data_mut(|d| d.remove::<BulkRenameState>(state_id));
+            }
         });
 
     let pw = 680.0_f32; let ph = 520.0_f32;
-    let state_id = Id::new("bulk_rename_state");
     let mut br: BulkRenameState = ctx.data_mut(|d|
         d.get_temp(state_id).unwrap_or_else(|| BulkRenameState::new(&entries))
     );
@@ -112,7 +116,10 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                     ui.label(RichText::new(format!("— {} files", entries.len()))
                         .color(c.text_hint()).size(t.typography.size_sm));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() { state.panels.close(); }
+                        if ui.small_button("✕").clicked() {
+                            state.panels.close();
+                            ctx.data_mut(|d| d.remove::<BulkRenameState>(state_id));
+                        }
                     });
                 });
 

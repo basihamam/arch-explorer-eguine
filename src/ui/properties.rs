@@ -197,24 +197,46 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                     }
                                 }
 
-                                if let Some(ref meta) = meta {
+                                if meta.is_some() {
                                     if let Some(ext) = path_buf.extension() {
                                         row_str(ui, t, "Uzantı", &format!(".{}", ext.to_string_lossy().to_lowercase()));
                                     }
 
                                     let mime_id = egui::Id::new("props_mime_cache").with(path);
-                                    let mime: String = ui.ctx().data_mut(|d| {
-                                        d.get_temp(mime_id).unwrap_or_else(|| {
-                                            let detected = std::process::Command::new("file")
-                                                .args(["--brief", "--mime-type", path])
-                                                .output().ok()
-                                                .and_then(|o| String::from_utf8(o.stdout).ok())
-                                                .map(|s| s.trim().to_string())
-                                                .unwrap_or_else(|| if is_dir { "inode/directory".into() } else { "unknown".into() });
-                                            d.insert_temp(mime_id, detected.clone());
-                                            detected
-                                        })
-                                    });
+                                    let cached_mime: Option<String> = ui.ctx().data_mut(|d| d.get_temp(mime_id));
+                                    let mime = if let Some(m) = cached_mime {
+                                        m
+                                    } else {
+                                        let req_id = egui::Id::new("props_mime_req").with(path);
+                                        let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
+                                        if !loading {
+                                            let path_c = path.to_string();
+                                            let ctx_c = ui.ctx().clone();
+                                            let is_d = is_dir;
+                                            let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
+                                                let detected = std::process::Command::new("file")
+                                                    .args(["--brief", "--mime-type", &path_c])
+                                                    .output().ok()
+                                                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or_else(|| if is_d { "inode/directory".into() } else { "unknown".into() });
+                                                ctx_c.data_mut(|d| {
+                                                    d.insert_temp(mime_id, detected);
+                                                    d.remove::<bool>(req_id);
+                                                });
+                                                ctx_c.request_repaint();
+                                            });
+                                            if spawned {
+                                                ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+                                            }
+                                        }
+                                        if is_dir {
+                                            "inode/directory".into()
+                                        } else {
+                                            mime_guess::from_path(&path_buf).first_or_octet_stream().to_string()
+                                        }
+                                    };
                                     row_str(ui, t, "MIME Türü", &mime);
                                 }
                             });

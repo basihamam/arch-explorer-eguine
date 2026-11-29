@@ -126,7 +126,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                                 SettingsTab::Layout     => tab_layout(ui, t, state, engine),
                                 SettingsTab::Behavior   => tab_behavior(ui, t, state, engine),
                                 SettingsTab::Keybinds   => tab_keybinds(ui, t, engine),
-                                SettingsTab::About      => tab_about(ui, t),
+                                SettingsTab::About      => tab_about(ui, t, state),
                             }
                         });
                     });
@@ -208,7 +208,7 @@ fn tab_btn(ui: &mut Ui, t: &AexTheme, label: &str, tab: SettingsTab, active: &mu
 
 // ── Appearance Tab ────────────────────────────────────────────────────────────
 
-fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
+fn tab_appearance(ui: &mut Ui, t: &AexTheme, _state: &mut AppState, engine: &mut ThemeEngine) {
     let c  = &t.colors;
     let sp = &t.spacing;
     let s  = &t.shape;
@@ -280,10 +280,23 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
 
     ui.add_space(sp.md);
     ui.label(
-        RichText::new(format!("{} Add custom themes: ~/.config/arch-explorer/themes/*.aex", icon(t, "info")))
+        RichText::new(format!("{} Özel temalar (eww SCSS / Hyprland Lua / .aex + assets): ~/.config/arch-explorer/themes/<tema_adi>/", icon(t, "info")))
             .color(c.text_hint())
             .size(t.typography.size_xs)
     );
+    if !t.assets.wallpaper.is_empty() || !t.assets.mascot_gif.is_empty() || !t.assets.sidebar_image.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "   Aktif varlıklar: {} | {} | {}",
+                if t.assets.wallpaper.is_empty() { "-" } else { &t.assets.wallpaper },
+                if t.assets.sidebar_image.is_empty() { "-" } else { &t.assets.sidebar_image },
+                if t.assets.mascot_gif.is_empty() { "-" } else { &t.assets.mascot_gif },
+            ))
+            .color(c.accent())
+            .size(t.typography.size_xs)
+        );
+    }
 
     ui.add_space(sp.lg);
     section(ui, t, "ICON STYLE");
@@ -322,70 +335,84 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
 
     ui.add_space(sp.sm);
 
-    // 1. Window Opacity
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(RichText::new("Window Opacity").color(c.text_secondary()).size(t.typography.size_sm));
-        let mut opacity = engine.active.effects.window_opacity;
-        if ui.add(egui::Slider::new(&mut opacity, 0.00..=1.00).step_by(0.01).custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
-            engine.active.effects.window_opacity = opacity;
-            engine.save_active_theme();
-            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            ui.ctx().request_repaint();
+    let mut save_after_drag = false;
+    let mut style_dirty = false;
+    {
+        let eff = &mut engine.active.effects;
+        for (label, val) in [
+            ("Window Opacity", &mut eff.window_opacity),
+            ("Sidebar Opacity", &mut eff.sidebar_opacity),
+            ("File Cards Opacity", &mut eff.card_opacity),
+            ("Toolbar & Tabs Opacity", &mut eff.toolbar_opacity),
+            ("Dialog & Panel Opacity", &mut eff.panel_opacity),
+        ] {
+            ui.horizontal(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_sm));
+                let r = ui.add(
+                    egui::Slider::new(val, 0.00..=1.00)
+                        .step_by(0.01)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                if r.changed() {
+                    style_dirty = true;
+                    if !r.dragged() {
+                        save_after_drag = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    save_after_drag = true;
+                }
+            });
         }
-    });
+    }
 
-    // 2. Sidebar Opacity
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(RichText::new("Sidebar Opacity").color(c.text_secondary()).size(t.typography.size_sm));
-        let mut opacity = engine.active.effects.sidebar_opacity;
-        if ui.add(egui::Slider::new(&mut opacity, 0.00..=1.00).step_by(0.01).custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
-            engine.active.effects.sidebar_opacity = opacity;
-            engine.save_active_theme();
-            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            ui.ctx().request_repaint();
+    ui.add_space(sp.md);
+    section(ui, t, "BACKGROUND & THEME ASSETS");
+    ui.add_space(sp.xs);
+    {
+        let assets = &mut engine.active.assets;
+        for (label, val) in [
+            ("Wallpaper Opacity", &mut assets.wallpaper_opacity),
+            ("Wallpaper Tint Opacity", &mut assets.wallpaper_tint_opacity),
+            ("Sidebar Art Opacity", &mut assets.sidebar_image_opacity),
+            ("Preview Art Opacity", &mut assets.preview_image_opacity),
+            ("Mascot GIF Opacity", &mut assets.mascot_opacity),
+        ] {
+            ui.horizontal(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_sm));
+                let r = ui.add(
+                    egui::Slider::new(val, 0.00..=1.00)
+                        .step_by(0.01)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                if r.changed() {
+                    style_dirty = true;
+                    if !r.dragged() {
+                        save_after_drag = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    save_after_drag = true;
+                }
+            });
         }
-    });
+        let mut mascot_box = assets.mascot_frame;
+        if ui.checkbox(&mut mascot_box, RichText::new("Mascot GIF Frame Box").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+            assets.mascot_frame = mascot_box;
+            style_dirty = true;
+            save_after_drag = true;
+        }
+    }
 
-    // 3. Card & Item Opacity
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(RichText::new("File Cards Opacity").color(c.text_secondary()).size(t.typography.size_sm));
-        let mut opacity = engine.active.effects.card_opacity;
-        if ui.add(egui::Slider::new(&mut opacity, 0.00..=1.00).step_by(0.01).custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
-            engine.active.effects.card_opacity = opacity;
-            engine.save_active_theme();
-            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            ui.ctx().request_repaint();
-        }
-    });
-
-    // 4. Header & Toolbar Opacity
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(RichText::new("Toolbar & Tabs Opacity").color(c.text_secondary()).size(t.typography.size_sm));
-        let mut opacity = engine.active.effects.toolbar_opacity;
-        if ui.add(egui::Slider::new(&mut opacity, 0.00..=1.00).step_by(0.01).custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
-            engine.active.effects.toolbar_opacity = opacity;
-            engine.save_active_theme();
-            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            ui.ctx().request_repaint();
-        }
-    });
-
-    // 5. Modal & Panel Opacity
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(RichText::new("Dialog & Panel Opacity").color(c.text_secondary()).size(t.typography.size_sm));
-        let mut opacity = engine.active.effects.panel_opacity;
-        if ui.add(egui::Slider::new(&mut opacity, 0.00..=1.00).step_by(0.01).custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
-            engine.active.effects.panel_opacity = opacity;
-            engine.save_active_theme();
-            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            ui.ctx().request_repaint();
-        }
-    });
+    if style_dirty {
+        ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
+        ui.ctx().request_repaint();
+    }
+    if save_after_drag {
+        engine.save_active_theme();
+    }
 }
 
 fn theme_card(ui: &mut Ui, t: &AexTheme, meta: &ThemeMeta, is_active: bool, mut on_select: impl FnMut()) {
@@ -632,6 +659,19 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
         engine.active.sidebar.show_bookmarks = show_bm;
     }
 
+    ui.add_space(sp.xs);
+    let mut show_sys_disks = state.perf_settings.show_system_disks;
+    if ui.checkbox(&mut show_sys_disks, RichText::new("Sistem disklerini görüntüle (Ana sistem /)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.show_system_disks = show_sys_disks;
+        state.save_perf_settings();
+    }
+
+    let mut show_all_disks = state.perf_settings.show_all_disks;
+    if ui.checkbox(&mut show_all_disks, RichText::new("Tüm diskleri ve gizli bölümleri görüntüle (/boot, EFI, Swap, Ayrılmış)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.show_all_disks = show_all_disks;
+        state.save_perf_settings();
+    }
+
     ui.add_space(sp.md);
     section(ui, t, "ANIMATIONS");
     ui.add_space(sp.sm);
@@ -704,6 +744,15 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
         .color(c.text_disabled()).size(t.typography.size_xs).italics());
 
     ui.add_space(sp.xs);
+    let mut anim_gifs = state.perf_settings.animate_grid_gifs;
+    if ui.checkbox(&mut anim_gifs, RichText::new("Animasyonlu Izgara GIF'leri (Animate Grid GIFs)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.animate_grid_gifs = anim_gifs;
+        state.save_perf_settings();
+    }
+    ui.label(RichText::new("Açıkken ızgaradaki tüm GIF'ler sınırsız oynatılır; kapatılırsa performans için statik küçük resim gösterilir")
+        .color(c.text_disabled()).size(t.typography.size_xs).italics());
+
+    ui.add_space(sp.xs);
     ui.horizontal(|ui| {
         ui.label(RichText::new("RAM Belleğini Temizle:").color(c.text_secondary()).size(t.typography.size_sm));
         ui.add_space(sp.sm);
@@ -715,6 +764,15 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             ui.ctx().data_mut(|d| {
                 d.remove::<std::collections::VecDeque<String>>(egui::Id::new("grid_thumb_lru_keys"));
                 d.remove::<std::collections::VecDeque<String>>(egui::Id::new("list_thumb_lru_keys"));
+                if let Some(gif_keys) = d.get_temp::<std::collections::HashSet<String>>(egui::Id::new("grid_gif_keys")) {
+                    for p in gif_keys {
+                        d.remove::<Vec<egui::TextureHandle>>(egui::Id::new(format!("gif_cache_{}", p)));
+                        d.remove::<Vec<u64>>(egui::Id::new(format!("gif_delays_{}", p)));
+                        d.remove::<std::time::Instant>(egui::Id::new(format!("gif_time_{}", p)));
+                        d.remove::<bool>(egui::Id::new(format!("gif_req_{}", p)));
+                    }
+                    d.remove::<std::collections::HashSet<String>>(egui::Id::new("grid_gif_keys"));
+                }
             });
             state.notify.info("Önizleme ve doku bellek havuzu boşaltıldı".into());
         }
@@ -968,9 +1026,10 @@ fn tab_keybinds(ui: &mut Ui, t: &AexTheme, engine: &mut ThemeEngine) {
 
 // ── About Tab ─────────────────────────────────────────────────────────────────
 
-fn tab_about(ui: &mut Ui, t: &AexTheme) {
+fn tab_about(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let c  = &t.colors;
     let sp = &t.spacing;
+    let s  = &t.shape;
 
     ui.add_space(sp.lg);
     ui.vertical_centered(|ui| {
@@ -994,6 +1053,35 @@ fn tab_about(ui: &mut Ui, t: &AexTheme) {
                 ui.label(RichText::new(*v).color(c.text_secondary()).size(t.typography.size_sm));
             });
             ui.add_space(sp.xs);
+        }
+
+        ui.add_space(sp.lg);
+        section(ui, t, "SİSTEM PAKET KONTROLÜ (HAFTALIK · ARCH / DEBIAN)");
+        ui.add_space(sp.xs);
+        if let Some(ref rep) = state.sys_deps_report {
+            let req_m = rep.missing_required_count();
+            let rec_m = rep.missing_recommended_count();
+            let status_line = if req_m == 0 && rec_m == 0 {
+                format!("{} — Tüm zorunlu ve önerilen paketler kurulu ✓", rep.distro_pretty)
+            } else {
+                format!("{} — {} zorunlu, {} önerilen paket eksik", rep.distro_pretty, req_m, rec_m)
+            };
+            ui.label(
+                RichText::new(status_line)
+                    .color(if req_m > 0 { c.danger() } else if rec_m > 0 { c.warning() } else { c.success() })
+                    .size(t.typography.size_xs),
+            );
+        } else {
+            ui.label(RichText::new("Haftalık otomatik kontrol her 7 günde bir açılışta çalışır.").color(c.text_hint()).size(t.typography.size_xs));
+        }
+        ui.add_space(sp.xs);
+        if ui.add(
+            egui::Button::new(RichText::new("Sistem Paketlerini Kontrol Et (Arch / Debian)").color(Color32::WHITE).size(t.typography.size_sm))
+                .fill(c.accent())
+                .rounding(Rounding::same(s.radius_sm)),
+        ).clicked() {
+            state.sys_deps_report = Some(crate::backend::sys_deps::check_system_dependencies(true));
+            state.show_sys_deps_modal = true;
         }
 
         ui.add_space(sp.xl);

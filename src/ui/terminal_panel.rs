@@ -154,7 +154,7 @@ pub fn render_tagged(
             ui.add_space(2.0);
 
             // ── Terminal Stream Area (History + Current Prompt inline) ────────
-            let mut scroll_area = egui::ScrollArea::vertical()
+            let scroll_area = egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .stick_to_bottom(true);
 

@@ -159,6 +159,27 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 fn tab_smb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, ns: &mut NetworkState) {
     let c  = &t.colors; let sp = &t.spacing; let s = &t.shape;
 
+    // Drain async ping / scan results without blocking the UI thread
+    let ping_res_id = egui::Id::new("net_ping_result");
+    if let Some(msg) = ui.ctx().data_mut(|d| {
+        let v: Option<String> = d.get_temp(ping_res_id);
+        if v.is_some() { d.remove::<String>(ping_res_id); }
+        v
+    }) {
+        ns.status_msg = Some(msg);
+    }
+
+    let scan_res_id = egui::Id::new("net_scan_result");
+    if let Some((shares, err)) = ui.ctx().data_mut(|d| {
+        let v: Option<(Vec<SmbShare>, Option<String>)> = d.get_temp(scan_res_id);
+        if v.is_some() { d.remove::<(Vec<SmbShare>, Option<String>)>(scan_res_id); }
+        v
+    }) {
+        ns.smb_loading = false;
+        ns.smb_shares = shares;
+        ns.smb_error = err;
+    }
+
     ui.label(RichText::new("Host / IP Address").color(c.text_hint()).size(t.typography.size_xs));
     ui.add_space(sp.xs);
     ui.horizontal(|ui| {
@@ -168,45 +189,59 @@ fn tab_smb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, ns: &mut NetworkStat
             .font(FontId::new(t.typography.size_sm, FontFamily::Monospace)));
         ui.add_space(sp.xs);
 
-        // Ping
+        // Ping (non-blocking)
         if ui.add(Button::new(RichText::new("Ping").color(c.text_secondary()).size(t.typography.size_sm))
             .fill(c.bg_surface0()).stroke(Stroke::new(1.0_f32, c.border()))
             .rounding(Rounding::same(s.radius_sm))).clicked() {
             let host = ns.smb_host.clone();
-            let ok = std::process::Command::new("ping")
-                .args(["-c", "1", "-W", "2", &host]).status()
-                .map(|s| s.success()).unwrap_or(false);
-            ns.status_msg = Some(if ok { format!("{} is reachable", host) }
-                                 else { format!("{} unreachable", host) });
+            let ctx2 = ui.ctx().clone();
+            ns.status_msg = Some(format!("Pinging {}...", host));
+            std::thread::spawn(move || {
+                let ok = std::process::Command::new("ping")
+                    .args(["-c", "1", "-W", "2", &host]).status()
+                    .map(|st| st.success()).unwrap_or(false);
+                let msg = if ok { format!("{} is reachable", host) } else { format!("{} unreachable", host) };
+                ctx2.data_mut(|d| d.insert_temp(ping_res_id, msg));
+                ctx2.request_repaint();
+            });
         }
 
-        // Scan
-        if ui.add(Button::new(RichText::new(format!("{} Scan", icon(t, "search"))).color(c.accent()).size(t.typography.size_sm))
+        // Scan (non-blocking)
+        let scan_label = if ns.smb_loading { "Scanning..." } else { "Scan" };
+        if ui.add_enabled(!ns.smb_loading, Button::new(RichText::new(format!("{} {}", icon(t, "search"), scan_label)).color(c.accent()).size(t.typography.size_sm))
             .fill(Color32::from_rgba_unmultiplied(c.accent().r(),c.accent().g(),c.accent().b(),20))
             .stroke(Stroke::new(1.0_f32, c.accent())).rounding(Rounding::same(s.radius_sm))).clicked() {
-            ns.smb_loading = true; ns.smb_error = None;
+            ns.smb_loading = true;
+            ns.smb_error = None;
             let host = ns.smb_host.clone();
-            let out = std::process::Command::new("smbclient")
-                .args(["-L", &host, "-N"]).output();
-            ns.smb_loading = false;
-            match out {
-                Ok(o) => {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    ns.smb_shares = txt.lines()
-                        .filter(|l| l.trim_start().starts_with("Disk") || l.contains("Disk"))
-                        .filter_map(|l| {
-                            let mut parts = l.split_whitespace();
-                            let name = parts.next()?.to_string();
-                            let comment = parts.collect::<Vec<_>>().join(" ");
-                            Some(SmbShare { name, comment })
-                        })
-                        .collect();
-                    if ns.smb_shares.is_empty() {
-                        ns.smb_error = Some("No shares found (try with credentials below)".into());
+            let ctx2 = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let out = std::process::Command::new("smbclient")
+                    .args(["-L", &host, "-N"]).output();
+                let res = match out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let shares: Vec<SmbShare> = txt.lines()
+                            .filter(|l| l.trim_start().starts_with("Disk") || l.contains("Disk"))
+                            .filter_map(|l| {
+                                let mut parts = l.split_whitespace();
+                                let name = parts.next()?.to_string();
+                                let comment = parts.collect::<Vec<_>>().join(" ");
+                                Some(SmbShare { name, comment })
+                            })
+                            .collect();
+                        let err = if shares.is_empty() {
+                            Some("No shares found (try with credentials below)".into())
+                        } else {
+                            None
+                        };
+                        (shares, err)
                     }
-                }
-                Err(e) => ns.smb_error = Some(format!("smbclient not found: {} — install cifs-utils", e)),
-            }
+                    Err(e) => (Vec::new(), Some(format!("smbclient not found: {} — install cifs-utils", e))),
+                };
+                ctx2.data_mut(|d| d.insert_temp(scan_res_id, res));
+                ctx2.request_repaint();
+            });
         }
     });
 

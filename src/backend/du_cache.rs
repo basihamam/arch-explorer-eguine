@@ -23,6 +23,7 @@ use std::sync::{OnceLock, RwLock};
 
 static MEM_CACHE: OnceLock<RwLock<HashMap<String, DuEntry>>> = OnceLock::new();
 static DIR_COUNTS: OnceLock<RwLock<HashMap<String, (usize, u64)>>> = OnceLock::new();
+static DIR_HAS_SUBDIRS: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 static PENDING_DIR_COUNTS: OnceLock<RwLock<std::collections::HashSet<String>>> = OnceLock::new();
 
 fn load_cache() -> HashMap<String, DuEntry> {
@@ -73,6 +74,10 @@ fn get_dir_counts() -> &'static RwLock<HashMap<String, (usize, u64)>> {
     DIR_COUNTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn get_dir_has_subdirs_map() -> &'static RwLock<HashMap<String, bool>> {
+    DIR_HAS_SUBDIRS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 fn get_pending_counts() -> &'static RwLock<std::collections::HashSet<String>> {
     PENDING_DIR_COUNTS.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
 }
@@ -94,9 +99,29 @@ pub fn get_dir_info(path: &str) -> Option<(usize, u64)> {
     get_dir_counts().read().ok().and_then(|c| c.get(path).copied())
 }
 
+/// Klasör içindeki öğe sayısını, sığ dosya boyutunu ve alt klasör olup olmadığını önbellekten döner
+pub fn get_dir_info_full(path: &str) -> Option<(usize, u64, bool)> {
+    let (cnt, sz) = get_dir_info(path)?;
+    let has_sub = get_dir_has_subdirs_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(path).copied())
+        .unwrap_or(false);
+    Some((cnt, sz, has_sub))
+}
+
 /// Klasör içindeki öğe sayısını önbellekten döner
 pub fn get_dir_item_count(path: &str) -> Option<usize> {
     get_dir_info(path).map(|(cnt, _)| cnt)
+}
+
+/// Klasör boyutunun alt klasörler nedeniyle henüz sığ kalıp kalmadığını döner
+pub fn dir_has_subdirs(path: &str) -> bool {
+    get_dir_has_subdirs_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(path).copied())
+        .unwrap_or(false)
 }
 
 /// Klasör içindeki doğrudan dosyaların toplam boyutunu önbellekten döner
@@ -127,13 +152,16 @@ pub fn request_dir_info(path: &str, ctx: egui::Context) {
         std::thread::spawn(move || {
             let mut count = 0usize;
             let mut total_size = 0u64;
+            let mut has_subdirs = false;
 
             match std::fs::read_dir(&p) {
                 Ok(rd) => {
                     for entry in rd.flatten() {
                         count += 1;
                         if let Ok(m) = entry.metadata() {
-                            if !m.is_dir() {
+                            if m.is_dir() {
+                                has_subdirs = true;
+                            } else {
                                 total_size += m.len();
                             }
                         }
@@ -142,12 +170,16 @@ pub fn request_dir_info(path: &str, ctx: egui::Context) {
                 Err(_) => {
                     if let Some(pw) = crate::backend::fs_ops::get_root_password() {
                         count = crate::backend::fs_ops::count_directory_items_with_sudo(&p, &pw).unwrap_or(0);
+                        has_subdirs = count > 0;
                     }
                 }
             }
 
             if let Ok(mut map) = get_dir_counts().write() {
                 map.insert(p.clone(), (count, total_size));
+            }
+            if let Ok(mut sub_map) = get_dir_has_subdirs_map().write() {
+                sub_map.insert(p.clone(), has_subdirs);
             }
             if let Ok(mut pending) = get_pending_counts().write() {
                 pending.remove(&p);
@@ -235,6 +267,12 @@ pub fn invalidate(path: &str) {
             dc.remove(parent);
         }
     }
+    if let Ok(mut sub_map) = get_dir_has_subdirs_map().write() {
+        sub_map.remove(&p_owned);
+        if let Some(ref parent) = parent_owned {
+            sub_map.remove(parent);
+        }
+    }
     if let Ok(mut pending) = get_pending_counts().write() {
         pending.remove(&p_owned);
         if let Some(ref parent) = parent_owned {
@@ -250,6 +288,9 @@ pub fn clear_all() {
     }
     if let Ok(mut dc) = get_dir_counts().write() {
         dc.clear();
+    }
+    if let Ok(mut sub_map) = get_dir_has_subdirs_map().write() {
+        sub_map.clear();
     }
     if let Ok(mut pending) = get_pending_counts().write() {
         pending.clear();

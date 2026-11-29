@@ -17,6 +17,7 @@ pub mod properties;
 pub mod network;
 pub mod open_with;
 pub mod terminal_panel;
+pub mod theme_assets;
 
 use crate::theme::types::{AexTheme, IconStyle};
 use crate::backend::fs_ops::FileEntry;
@@ -257,7 +258,7 @@ pub fn icon_color_for_entry(t: &AexTheme, e: &FileEntry) -> egui::Color32 {
         "pdf"                                              => hex_to_color32(&c.danger),
         "rs"                                               => egui::Color32::from_rgb(222, 114, 60),
         "py"                                               => egui::Color32::from_rgb(75, 139, 190),
-        "js"|"ts"                                          => egui::Color32::from_rgb(240, 219, 79),
+        "js"                                               => egui::Color32::from_rgb(240, 219, 79),
         "sh"|"bash"|"zsh"|"fish"                           => egui::Color32::from_rgb(80, 200, 120),
         _ if e.is_executable                               => hex_to_color32(&c.accent),
         _                                                  => hex_to_color32(&c.text_secondary),

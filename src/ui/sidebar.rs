@@ -3,6 +3,8 @@ use egui::*;
 use crate::theme::types::AexTheme;
 use crate::state::AppState;
 use crate::backend::fs_ops::Bookmark;
+use std::sync::mpsc::Sender;
+use crate::app::BackendMsg;
 use super::{icon, human_size};
 
 pub fn render(
@@ -16,7 +18,7 @@ pub fn render(
     let sp = &t.spacing;
     let s  = &t.shape;
 
-    // Sidebar arka planı
+    // Sidebar arka planı + harici tema görseli
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(
         rect,
@@ -30,6 +32,7 @@ pub fn render(
             c.bg_mantle()
         },
     );
+    crate::ui::theme_assets::render_sidebar_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
 
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
@@ -78,7 +81,11 @@ pub fn render(
 
             // ── Devices ───────────────────────────────────────────────────
             if t.sidebar.show_drives {
-                let dev_count = state.sidebar.block_devices.len();
+                let all_devices = crate::backend::mounts::filter_and_sort_block_devices(
+                    &state.sidebar.block_devices,
+                    state.perf_settings.show_system_disks,
+                    state.perf_settings.show_all_disks,
+                );
                 ui.horizontal(|ui| {
                     ui.add_space(t.spacing.md);
                     ui.label(
@@ -121,18 +128,6 @@ pub fn render(
 
                 ui.add_space(2.0);
 
-                let mut all_devices = state.sidebar.block_devices.clone();
-                all_devices.sort_by(|a, b| {
-                    let a_root = a.mount_point.as_deref() == Some("/");
-                    let b_root = b.mount_point.as_deref() == Some("/");
-                    if a_root != b_root {
-                        return if a_root { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
-                    }
-                    if a.is_mounted != b.is_mounted {
-                        return if a.is_mounted { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
-                    }
-                    a.label.cmp(&b.label)
-                });
                 let visible_devices: Vec<_> = if state.sidebar.devices_expanded || all_devices.len() <= 5 {
                     all_devices.clone()
                 } else {
@@ -384,9 +379,11 @@ fn device_sidebar_item(
 
     if ui.is_rect_visible(rect) {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 25)
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 36)
         } else if resp.hovered() {
-            c.bg_surface0()
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 210)
+        } else if !t.assets.sidebar_image.trim().is_empty() {
+            Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 145)
         } else {
             Color32::TRANSPARENT
         };
@@ -428,43 +425,52 @@ fn device_sidebar_item(
             icon_color,
         );
 
-        // Label (name)
-        let display_name = if !dev.label.is_empty() && dev.label != dev.name {
-            &dev.label
+        // Label (name) — uzun adları yapay 21 karakterde kesme, tam genişliğe göre kırp
+        let friendly = dev.friendly_name();
+        let display_name = if friendly.chars().count() > 28 {
+            format!("{}…", friendly.chars().take(27).collect::<String>())
         } else {
-            &dev.name
+            friendly.clone()
         };
 
-        let name_color = if is_active {
+        let name_color = if is_active || dev.is_mounted || resp.hovered() {
             c.text_primary()
-        } else if dev.is_mounted {
-            c.text_secondary()
+        } else if !dev.is_hidden_utility() {
+            c.text_primary().linear_multiply(0.92)
         } else {
-            c.text_hint()
+            c.text_secondary()
         };
 
-        ui.painter().text(
+        let label_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + sp.md + 20.0, rect.min.y),
+            Pos2::new(rect.right() - sp.sm - 10.0, rect.max.y),
+        );
+        let lp = ui.painter().with_clip_rect(label_clip.intersect(ui.clip_rect()));
+        lp.text(
             rect.min + Vec2::new(sp.md + 22.0, 9.0),
             Align2::LEFT_CENTER,
-            display_name,
+            &display_name,
             FontId::new(t.typography.size_sm, FontFamily::Proportional),
             name_color,
         );
 
-        // Subtitle (size · fstype)
+        // Subtitle (size · fstype · status)
         let fs_str = if dev.fs_type.is_empty() { "?" } else { &dev.fs_type };
+        let pretty_sz = dev.pretty_size();
         let sub_text = if dev.is_mounted {
-            format!("{} · {}", dev.size, fs_str)
+            format!("{} · {}", pretty_sz, fs_str)
+        } else if dev.is_hidden_utility() {
+            format!("{} · {} · sistem", pretty_sz, fs_str)
         } else {
-            format!("{} · {} · click to mount", dev.size, fs_str)
+            format!("{} · {} · bağla", pretty_sz, fs_str)
         };
 
-        ui.painter().text(
+        lp.text(
             rect.min + Vec2::new(sp.md + 22.0, 22.0),
             Align2::LEFT_CENTER,
             &sub_text,
             FontId::new(9.0, FontFamily::Proportional),
-            c.text_disabled(),
+            c.text_secondary(),
         );
 
         // Usage bar (eğer mounted ise ve drive_info varsa)
@@ -495,8 +501,8 @@ fn device_sidebar_item(
             }
         }
 
-        // Eject / Çıkar butonu (yalnızca çıkarılabilir/USB harici sürücüler için)
-        if dev.is_mounted && dev.is_removable {
+        // Eject / Çıkar butonu (/, /home, /boot harici tüm bağlı disk & USB bölümleri için!)
+        if dev.is_user_unmountable() {
             let eject_btn_rect = Rect::from_center_size(
                 Pos2::new(rect.right() - sp.md - 6.0, rect.min.y + 16.0),
                 Vec2::splat(20.0),
@@ -513,7 +519,7 @@ fn device_sidebar_item(
             } else if resp.hovered() {
                 c.text_secondary()
             } else {
-                Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 120)
+                Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 150)
             };
 
             ui.painter().text(
@@ -525,19 +531,22 @@ fn device_sidebar_item(
             );
 
             if eject_resp.clicked() {
-                let dev_target = dev.device.clone();
-                let tx2 = tx.clone();
-                std::thread::spawn(move || {
-                    let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-                        .block_on(crate::backend::mounts::unmount_device(dev_target.clone()));
-                    match r {
-                        Ok(m) => { tx2.send(crate::app::BackendMsg::UnmountDone { success: true, message: m, target: dev_target }).ok(); }
-                        Err(e) => { tx2.send(crate::app::BackendMsg::UnmountDone { success: false, message: e, target: dev_target }).ok(); }
-                    }
-                });
+                spawn_unmount_device(dev.device.clone(), tx);
             }
         }
     }
+
+    let tip = {
+        let sm = dev.short_model();
+        let fs_str = if dev.fs_type.is_empty() { "?" } else { dev.fs_type.as_str() };
+        match (sm.is_empty(), &dev.mount_point) {
+            (false, Some(mp)) => format!("{}\n{} ({}) · {} · {}", dev.friendly_name(), sm, dev.device, dev.pretty_size(), mp),
+            (false, None) => format!("{}\n{} ({}) · {} · {}", dev.friendly_name(), sm, dev.device, dev.pretty_size(), fs_str),
+            (true, Some(mp)) => format!("{}\n{} · {} · {}", dev.friendly_name(), dev.device, dev.pretty_size(), mp),
+            (true, None) => format!("{}\n{} · {} · {}", dev.friendly_name(), dev.device, dev.pretty_size(), fs_str),
+        }
+    };
+    let resp = resp.on_hover_text(tip);
 
     if resp.clicked() {
         if dev.is_mounted {
@@ -550,63 +559,9 @@ fn device_sidebar_item(
         }
     }
 
-    if dev.is_mounted {
-        if let Some(ref mp) = dev.mount_point {
-            let mp_path = mp.clone();
-            let dev_path = dev.device.clone();
-            let tx2 = tx.clone();
-            resp.context_menu(|ui| {
-                if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
-                    state.panels.close();
-                    state.open_in_new_tab(mp_path.clone());
-                    ui.close_menu();
-                }
-                if ui.button("Aç / Open").clicked() {
-                    state.panels.close();
-                    state.navigate(mp_path.clone());
-                    ui.close_menu();
-                }
-                if dev.is_removable && dev_path != "/" && mp_path != "/" {
-                    ui.separator();
-                    if ui.button(format!("{} Sürücüyü Çıkar / Unmount", icon(t, "drive"))).clicked() {
-                        let dev_clone = dev_path.clone();
-                        let tx_thread = tx2.clone();
-                        std::thread::spawn(move || {
-                            let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-                                .block_on(crate::backend::mounts::unmount_device(dev_clone.clone()));
-                            match r {
-                                Ok(m) => { tx_thread.send(crate::app::BackendMsg::UnmountDone { success: true, message: m, target: dev_clone }).ok(); }
-                                Err(e) => { tx_thread.send(crate::app::BackendMsg::UnmountDone { success: false, message: e, target: dev_clone }).ok(); }
-                            }
-                        });
-                        ui.close_menu();
-                    }
-                }
-            });
-        }
-    } else {
-        let dev_path = dev.device.clone();
-        let label = dev.label.clone();
-        let tx2 = tx.clone();
-        resp.context_menu(|ui| {
-            if ui.button(format!("{} Sürücüyü Bağla / Mount", icon(t, "mount"))).clicked() {
-                let d = dev_path.clone();
-                let l = label.clone();
-                let tx_thread = tx2.clone();
-                std::thread::spawn(move || {
-                    let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-                        .block_on(crate::backend::mounts::mount_device(d.clone(), if l.is_empty() { None } else { Some(l.clone()) }));
-                    match r {
-                        Ok(mr) if mr.success => { tx_thread.send(crate::app::BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok(); }
-                        Ok(mr) if mr.message.starts_with("PASSWORD_REQUIRED") => { tx_thread.send(crate::app::BackendMsg::MountNeedsPassword { device: d, label: l, error: mr.message }).ok(); }
-                        Ok(mr) => { tx_thread.send(crate::app::BackendMsg::MountDone { success: false, message: mr.message, mount_point: String::new() }).ok(); }
-                        Err(e) => { tx_thread.send(crate::app::BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok(); }
-                    }
-                });
-                ui.close_menu();
-            }
-        });
-    }
+    resp.context_menu(|ui| {
+        render_disk_context_menu(ui, t, state, dev, tx);
+    });
 
     // Drop files onto mounted block device
     let pointer_over_dev = ui.ctx().pointer_interact_pos()
@@ -653,9 +608,11 @@ fn adb_sidebar_item(
 
     if ui.is_rect_visible(rect) {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 25)
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 36)
         } else if resp.hovered() {
-            c.bg_surface0()
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 210)
+        } else if !t.assets.sidebar_image.trim().is_empty() {
+            Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 145)
         } else {
             Color32::TRANSPARENT
         };
@@ -914,9 +871,11 @@ fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
 
     if ui.is_rect_visible(rect) {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 25)
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 36)
         } else if resp.hovered() {
-            c.bg_surface0()
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 210)
+        } else if !t.assets.sidebar_image.trim().is_empty() {
+            Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 145)
         } else {
             Color32::TRANSPARENT
         };
@@ -949,6 +908,161 @@ fn sidebar_icon<'a>(t: &AexTheme, key: &str) -> &'static str {
         "server"    => icon(t, "server"),
         "star"      => icon(t, "star"),
         _           => icon(t, "folder"),
+    }
+}
+
+pub fn spawn_unmount_device(target: String, tx: &Sender<BackendMsg>) {
+    let tx_thread = tx.clone();
+    std::thread::spawn(move || {
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::backend::mounts::unmount_device(target.clone()));
+        match r {
+            Ok(m) => {
+                tx_thread
+                    .send(crate::app::BackendMsg::UnmountDone {
+                        success: true,
+                        message: m,
+                        target,
+                    })
+                    .ok();
+            }
+            Err(e) => {
+                tx_thread
+                    .send(crate::app::BackendMsg::UnmountDone {
+                        success: false,
+                        message: e,
+                        target,
+                    })
+                    .ok();
+            }
+        }
+    });
+}
+
+pub fn spawn_mount_device(device: String, label: String, tx: &Sender<BackendMsg>) {
+    let tx_thread = tx.clone();
+    std::thread::spawn(move || {
+        let lbl_opt = if label.is_empty() { None } else { Some(label.clone()) };
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::backend::mounts::mount_device(device.clone(), lbl_opt));
+        match r {
+            Ok(mr) if mr.success => {
+                tx_thread
+                    .send(crate::app::BackendMsg::MountDone {
+                        success: true,
+                        message: mr.message,
+                        mount_point: mr.mount_point,
+                    })
+                    .ok();
+            }
+            Ok(mr) if mr.message.starts_with("PASSWORD_REQUIRED") => {
+                tx_thread
+                    .send(crate::app::BackendMsg::MountNeedsPassword {
+                        device,
+                        label,
+                        error: mr.message,
+                    })
+                    .ok();
+            }
+            Ok(mr) => {
+                tx_thread
+                    .send(crate::app::BackendMsg::MountDone {
+                        success: false,
+                        message: mr.message,
+                        mount_point: String::new(),
+                    })
+                    .ok();
+            }
+            Err(e) => {
+                tx_thread
+                    .send(crate::app::BackendMsg::MountDone {
+                        success: false,
+                        message: e,
+                        mount_point: String::new(),
+                    })
+                    .ok();
+            }
+        }
+    });
+}
+
+/// Sidebar ve Diskler sayfası için ortak sağ tık menüsü (Aç, Unmount/Mount, Rename, Özellikler)
+pub fn render_disk_context_menu(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    dev: &crate::backend::mounts::BlockDevice,
+    tx: &Sender<BackendMsg>,
+) {
+    if dev.is_mounted {
+        if let Some(ref mp) = dev.mount_point {
+            if ui.button(format!("{} Aç", icon(t, "folder_open"))).clicked() {
+                state.panels.close();
+                state.navigate(mp.clone());
+                ui.close_menu();
+            }
+            if ui.button(format!("{} Yeni Sekmede Aç", icon(t, "folder"))).clicked() {
+                state.panels.close();
+                state.open_in_new_tab(mp.clone());
+                ui.close_menu();
+            }
+            if state.dual_pane && ui.button("◫ Diğer Panelde Aç").clicked() {
+                let target_mp = mp.clone();
+                if let Some(ref mut rp) = state.right_pane {
+                    rp.tabs.new_tab(target_mp.clone());
+                    rp.nav.current_path = target_mp;
+                    rp.needs_reload = true;
+                }
+                ui.close_menu();
+            }
+            if dev.is_user_unmountable() {
+                ui.separator();
+                if ui.button("⏏ Sürücüyü Çıkar (Unmount)").clicked() {
+                    spawn_unmount_device(dev.device.clone(), tx);
+                    ui.close_menu();
+                }
+            }
+        }
+    } else if !dev.fs_type.eq_ignore_ascii_case("swap") && !dev.device.is_empty() {
+        if ui.button(format!("{} Sürücüyü Bağla (Mount)", icon(t, "mount"))).clicked() {
+            spawn_mount_device(dev.device.clone(), dev.label.clone(), tx);
+            ui.close_menu();
+        }
+    }
+
+    if dev.can_rename_label() {
+        ui.separator();
+        if ui.button("✏ Disk Adını Değiştir (Rename)").clicked() {
+            let init_lbl = if !dev.label.is_empty() && dev.label == dev.friendly_name() {
+                dev.label.clone()
+            } else {
+                String::new()
+            };
+            state.disk_rename_dialog = Some(crate::state::DiskRenameDialogState {
+                device: dev.device.clone(),
+                fs_type: dev.fs_type.clone(),
+                current_name: dev.friendly_name(),
+                input_label: init_lbl,
+                is_mounted: dev.is_mounted,
+                password_buf: String::new(),
+                needs_password: false,
+                error: None,
+                busy: false,
+            });
+            ui.close_menu();
+        }
+    }
+
+    ui.separator();
+    if ui.button(format!("{} Özellikler (Properties)", icon(t, "info"))).clicked() {
+        state.disk_properties_dialog = Some(dev.clone());
+        ui.close_menu();
     }
 }
 

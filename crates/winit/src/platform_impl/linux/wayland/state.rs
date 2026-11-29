@@ -627,23 +627,28 @@ impl WinitState {
         for seat_state in self.seats.values() {
             if let Some(ref data_device) = seat_state.data_device {
                 if let Some(ref pointer) = seat_state.pointer {
-                    let serial = pointer.pointer().winit_data().latest_button_serial();
+                    let pdata = pointer.pointer().winit_data();
+                    let serial = pdata.latest_button_serial();
                     if serial != 0 {
-                        target_seat_and_serial = Some((data_device, serial));
+                        let focused = pdata.focused_window();
+                        target_seat_and_serial = Some((data_device, serial, focused));
                         break;
                     }
                 }
             }
         }
 
-        let (data_device, serial) = match target_seat_and_serial {
+        let (data_device, serial, focused_wid) = match target_seat_and_serial {
             Some(s) => s,
             None => return,
         };
 
         let surface = {
             let windows = self.windows.borrow();
-            match windows.values().next() {
+            let chosen = focused_wid
+                .and_then(|wid| windows.get(&wid))
+                .or_else(|| windows.values().next());
+            match chosen {
                 Some(w) => w.lock().unwrap().window.wl_surface().clone(),
                 None => return,
             }
@@ -664,15 +669,16 @@ impl WinitState {
         // Render custom file thumbnail or icon preview surface on Wayland
         let icon_surface = self.compositor_state.create_surface(&self.queue_handle);
         let (icon_surf_opt, pool_opt) = if let Some((w, h, bgra)) = req.preview {
-            let width = (w as usize).clamp(16, 256);
+            let width = (w as usize).clamp(16, 420);
             let height = (h as usize).clamp(16, 256);
             let stride = width * 4;
-            if let Ok(mut pool) = SlotPool::new(width * height * 4, &self.shm) {
+            if let Ok(mut pool) = SlotPool::new(stride * height, &self.shm) {
                 if let Ok((buffer, canvas)) = pool.create_buffer(width as i32, height as i32, stride as i32, Format::Argb8888) {
                     let copy_len = bgra.len().min(canvas.len());
                     canvas[..copy_len].copy_from_slice(&bgra[..copy_len]);
                     buffer.attach_to(&icon_surface).ok();
                     icon_surface.damage(0, 0, width as i32, height as i32);
+                    icon_surface.damage_buffer(0, 0, width as i32, height as i32);
                     icon_surface.commit();
                     (Some(icon_surface), Some(pool))
                 } else {

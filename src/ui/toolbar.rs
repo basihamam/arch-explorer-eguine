@@ -863,16 +863,18 @@ fn menu_action_item(
 
 fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
     let c = &t.colors;
+    let s = &t.shape;
+    let sp = &t.spacing;
 
     let buf_id = ui.id().with("search_buf");
     let mut buf: String = ui.ctx().data_mut(|d|
         d.get_temp(buf_id).unwrap_or_else(|| state.search.query.clone())
     );
 
-    let edit_w = (width - 28.0).max(60.0);
+    let edit_w = (width - 54.0).max(60.0);
     let resp = ui.add(
         egui::TextEdit::singleline(&mut buf)
-            .hint_text(format!("{} Search…", super::icon(t, "search")))
+            .hint_text(format!("{} Ara…", super::icon(t, "search")))
             .desired_width(edit_w)
             .font(FontId::new(t.typography.size_sm, FontFamily::Proportional))
             .text_color(c.text_primary())
@@ -883,10 +885,122 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
     }
     state.search.is_focused = resp.has_focus();
 
+    let mut trigger_now = false;
     if resp.changed() {
         // Debounce — fire pending search after 280ms (handled in app.rs)
         state.pending_search_query = Some(buf.clone());
         state.pending_search_changed = Some(std::time::Instant::now());
+    }
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        trigger_now = true;
+    }
+
+    let has_filters = state.search.has_custom_filters();
+    let filter_btn_col = if state.search.filters_open || has_filters {
+        c.accent()
+    } else {
+        c.text_secondary()
+    };
+    let filter_btn = ui.add(
+        egui::Button::new(RichText::new(if has_filters { "▼*" } else { "▼" }).color(filter_btn_col).size(11.0).strong())
+            .fill(if state.search.filters_open { Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 35) } else { c.bg_surface0() })
+            .stroke(Stroke::new(1.0, if has_filters || state.search.filters_open { c.accent() } else { c.border() }))
+            .rounding(Rounding::same(s.radius_sm))
+    ).on_hover_text("Arama Seçenekleri (Tür, Alt Klasör, Gizli & Çöp Kutusu)");
+    if filter_btn.clicked() {
+        state.search.filters_open = !state.search.filters_open;
+    }
+
+    if state.search.filters_open {
+        let popup_pos = Pos2::new(
+            (filter_btn.rect.right() - 290.0).max(8.0),
+            filter_btn.rect.bottom() + 6.0,
+        );
+        let mut close_popup = false;
+        egui::Area::new(ui.id().with("search_filters_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame {
+                    fill: c.bg_mantle(),
+                    rounding: Rounding::same(s.radius_md),
+                    stroke: Stroke::new(1.2, c.accent_dim()),
+                    inner_margin: Margin::same(sp.md),
+                    shadow: egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 6.0),
+                        blur: 16.0,
+                        spread: 0.0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                    },
+                    ..Default::default()
+                }.show(ui, |ui| {
+                    ui.set_width(290.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Arama Seçenekleri").color(c.text_primary()).size(t.typography.size_sm).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                close_popup = true;
+                            }
+                            if state.search.has_custom_filters() && ui.small_button("Sıfırla").clicked() {
+                                state.search.include_hidden = false;
+                                state.search.include_trash = false;
+                                state.search.recursive = true;
+                                state.search.case_sensitive = false;
+                                state.search.search_in_path = false;
+                                state.search.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
+                                trigger_now = true;
+                            }
+                        });
+                    });
+                    ui.add_space(sp.xs);
+                    ui.label(RichText::new("Dosya Türü").color(c.text_hint()).size(t.typography.size_xs));
+                    ui.add_space(2.0);
+                    use crate::backend::fs_ops::SearchTypeFilter::*;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for f in [All, Folders, Files, Images, Videos, Audio, Documents, Archives] {
+                            let active = state.search.type_filter == f;
+                            let chip = ui.add(
+                                egui::Button::new(RichText::new(f.label()).color(if active { Color32::WHITE } else { c.text_secondary() }).size(t.typography.size_xs))
+                                    .fill(if active { c.accent() } else { c.bg_surface0() })
+                                    .stroke(Stroke::new(1.0, if active { c.accent() } else { c.border() }))
+                                    .rounding(Rounding::same(s.radius_sm))
+                            );
+                            if chip.clicked() {
+                                state.search.type_filter = f;
+                                trigger_now = true;
+                            }
+                        }
+                    });
+                    ui.add_space(sp.sm);
+                    ui.separator();
+                    ui.add_space(sp.xs);
+
+                    if ui.checkbox(&mut state.search.recursive, RichText::new("Alt klasörlerde ara (Özyinelemeli)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        trigger_now = true;
+                    }
+                    if ui.checkbox(&mut state.search.search_in_path, RichText::new("Klasör yolunda da eşleştir").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        trigger_now = true;
+                    }
+                    if ui.checkbox(&mut state.search.case_sensitive, RichText::new("Büyük/küçük harf duyarlı").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        trigger_now = true;
+                    }
+                    if ui.checkbox(&mut state.search.include_hidden, RichText::new("Gizli klasör ve dosyaları dahil et (.cache, .git)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        trigger_now = true;
+                    }
+                    if ui.checkbox(&mut state.search.include_trash, RichText::new("Çöp Kutusu (.trashinfo) dahil et").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        trigger_now = true;
+                    }
+                });
+            });
+        if close_popup {
+            state.search.filters_open = false;
+        }
+    }
+
+    if trigger_now {
+        state.pending_search_query = Some(buf.clone());
+        state.pending_search_changed = Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));

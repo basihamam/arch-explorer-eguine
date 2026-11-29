@@ -430,39 +430,6 @@ pub fn load_custom_apps() -> Vec<AppEntry> {
     serde_json::from_str(&data).unwrap_or_default()
 }
 
-pub fn save_custom_app(name: String, exec: String) -> Result<AppEntry, String> {
-    let mut apps = load_custom_apps();
-    let id = format!("arch-explorer-custom-{}.desktop",
-        name.to_lowercase().replace(' ', "-"));
-    // Varsa güncelle, yoksa ekle
-    let entry = AppEntry {
-        id: id.clone(),
-        name: name.clone(),
-        exec: exec.clone(),
-        icon: None,
-        comment: Some("Custom — added via Arch Explorer".into()),
-        categories: vec![],
-    };
-    if let Some(e) = apps.iter_mut().find(|a| a.id == id) {
-        *e = entry.clone();
-    } else {
-        apps.push(entry.clone());
-    }
-    let p = custom_apps_path();
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).ok(); }
-    fs::write(&p, serde_json::to_string_pretty(&apps).unwrap_or_default())
-        .map_err(|e| e.to_string())?;
-    Ok(entry)
-}
-
-pub fn remove_custom_app(id: &str) -> Result<(), String> {
-    let mut apps = load_custom_apps();
-    apps.retain(|a| a.id != id);
-    let p = custom_apps_path();
-    fs::write(&p, serde_json::to_string_pretty(&apps).unwrap_or_default())
-        .map_err(|e| e.to_string())
-}
-
 pub fn parse_exec_command(exec: &str, file_path: &str) -> (String, Vec<String>) {
     let mut tokens = Vec::new();
     let mut current = String::new();

@@ -7,6 +7,50 @@ mod tests {
 
     const TEST_ALANI: &str = "/home/cikti/test_alani";
 
+    static THEME_CFG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ThemeCfgGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        backups: Vec<(std::path::PathBuf, Option<String>)>,
+    }
+
+    impl ThemeCfgGuard {
+        fn acquire() -> Self {
+            let lock = THEME_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg_dir = dirs::config_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                .join("arch-explorer");
+            let paths = [
+                cfg_dir.join("settings.toml"),
+                cfg_dir.join("theme_overrides").join("agnes-tachyon.toml"),
+                cfg_dir.join("themes").join("agnes-tachyon.aex"),
+                cfg_dir.join("theme_overrides").join("nord.toml"),
+                cfg_dir.join("themes").join("nord.aex"),
+                cfg_dir.join("theme_overrides").join("catppuccin-mocha.toml"),
+                cfg_dir.join("themes").join("catppuccin-mocha.aex"),
+            ];
+            let backups = paths
+                .into_iter()
+                .map(|p| {
+                    let content = std::fs::read_to_string(&p).ok();
+                    (p, content)
+                })
+                .collect();
+            Self { _lock: lock, backups }
+        }
+    }
+
+    impl Drop for ThemeCfgGuard {
+        fn drop(&mut self) {
+            for (path, prev) in &self.backups {
+                match prev {
+                    Some(s) => { let _ = std::fs::write(path, s); }
+                    None => { let _ = std::fs::remove_file(path); }
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_01_resimler_gorseller_preview() {
         let p = format!("{}/01_Resimler_Gorseller/cyber_emerald.png", TEST_ALANI);
@@ -23,6 +67,7 @@ mod tests {
 
     #[test]
     fn test_02_cakisma_ve_uzerine_yazma_ve_undo() {
+        let _guard = crate::backend::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::state::{execute_transfer_item, ConflictChoice};
         use crate::backend::clipboard::{push_undo, undo_last};
 
@@ -782,8 +827,7 @@ mod tests {
         // 4. Ana pencere kapatıldığında alt pencerenin ana pencereye terfi etmesi simülasyonu
         let promoted = sub_windows.remove(0);
         assert_eq!(promoted.state.nav.current_path, "/home/aiuser");
-        let mut main_state = AppState::new();
-        main_state = promoted.state;
+        let main_state = promoted.state;
         assert_eq!(main_state.nav.current_path, "/home/aiuser");
         assert_eq!(sub_windows.len(), 0);
     }
@@ -950,7 +994,7 @@ mod tests {
         use crate::state::{AppState, TabState};
 
         // 1. Başlangıçta izinsiz/kilitli sekme temizleme testi
-        let default_home = dirs::home_dir()
+        let _default_home = dirs::home_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "/".to_string());
 
@@ -987,7 +1031,7 @@ mod tests {
 
     #[test]
     fn test_25_smart_memory_and_window_session_persistence() {
-        use crate::state::{AppState, SessionState, ViewMode, MediaGridStyle, record_window_closed, load_smart_memory_config, save_smart_memory_config, SmartMemoryConfig};
+        use crate::state::{AppState, ViewMode, MediaGridStyle, SmartMemoryConfig};
 
         // 1. Session snapshot & restore round-trip
         let mut state = AppState::new();
@@ -1413,6 +1457,9 @@ mod tests {
             size: "1.8T".into(),
             fs_type: "btrfs".into(),
             label: "".into(),
+            model: "KINGSTON SRNGD2000G".into(),
+            part_label: "".into(),
+            is_system: true,
             mount_point: Some("/".into()),
             is_mounted: true,
             is_windows: false,
@@ -1427,6 +1474,9 @@ mod tests {
             size: "1G".into(),
             fs_type: "vfat".into(),
             label: "BOOT".into(),
+            model: "KINGSTON SRNGD2000G".into(),
+            part_label: "EFI system partition".into(),
+            is_system: true,
             mount_point: Some("/boot".into()),
             is_mounted: true,
             is_windows: false,
@@ -1441,6 +1491,9 @@ mod tests {
             size: "64G".into(),
             fs_type: "exfat".into(),
             label: "USB_DRIVE".into(),
+            model: "SanDisk Ultra USB".into(),
+            part_label: "".into(),
+            is_system: false,
             mount_point: Some("/run/media/aiuser/USB_DRIVE".into()),
             is_mounted: true,
             is_windows: true,
@@ -1536,5 +1589,1810 @@ mod tests {
         // En fazla 4 iş parçacığı aynı anda aktif olabilir
         assert!(spawned_count <= 4, "Maksimum 4 eşzamanlı thumbnail işçisi çalıştırılabilir, bulunan: {}", spawned_count);
         std::thread::sleep(std::time::Duration::from_millis(70));
+    }
+
+    // ── Helper: Real egui key press event builder ──────────────────────────────
+    fn send_key(
+        ctx: &egui::Context,
+        state: &mut crate::state::AppState,
+        tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
+        last_paste: &mut Option<std::time::Instant>,
+        last_ctrl: &mut Option<std::time::Instant>,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+        raw.modifiers = modifiers;
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let _ = ctx.run(raw, |ctx| {
+            crate::app::ArchExplorer::handle_shortcuts_for_window(state, tx, last_paste, last_ctrl, ctx);
+        });
+
+        let mut rel = egui::RawInput::default();
+        rel.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+        rel.modifiers = modifiers;
+        rel.events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers,
+        });
+        let _ = ctx.run(rel, |ctx| {
+            crate::app::ArchExplorer::handle_shortcuts_for_window(state, tx, last_paste, last_ctrl, ctx);
+        });
+    }
+
+    fn load_entries_into(state: &mut crate::state::AppState, dir: &str) {
+        let listing = crate::backend::fs_ops::list_directory(dir.to_string(), state.dir.show_hidden).unwrap();
+        state.nav.current_path = dir.to_string();
+        state.dir.entries = std::sync::Arc::new(listing.entries);
+        state.dir.sort();
+        state.needs_reload = false;
+    }
+
+    #[test]
+    fn test_35_keyboard_shortcuts_navigation_views_hidden_tabs() {
+        use crate::state::{AppState, ActivePanel, ViewMode};
+        use egui::{Key, Modifiers};
+
+        let mut state = AppState::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let ctx = egui::Context::default();
+
+        let base_dir = format!("{}/08_Klavye_ve_Fare_Secim_Testi", TEST_ALANI);
+        let child_dir = format!("{}/klasor_gezinme_hedefi", base_dir);
+        state.navigate(base_dir.clone());
+        load_entries_into(&mut state, &base_dir);
+        state.navigate(child_dir.clone());
+        load_entries_into(&mut state, &child_dir);
+
+        // 1. Alt+Left -> Back to base_dir
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(state.nav.current_path, base_dir);
+
+        // 2. Alt+Right -> Forward to child_dir
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(state.nav.current_path, child_dir);
+
+        // 3. Backspace -> Go up to base_dir
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Backspace, Modifiers::NONE);
+        assert_eq!(state.nav.current_path, base_dir);
+
+        // 4. Alt+Up -> Go up to TEST_ALANI
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(state.nav.current_path, TEST_ALANI);
+
+        // 5. Alt+Home -> Home dir
+        if let Some(home) = dirs::home_dir() {
+            send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Home, Modifiers::ALT);
+            assert_eq!(state.nav.current_path, home.to_string_lossy().to_string());
+        }
+
+        // Load 08_ dir for selection & view tests
+        load_entries_into(&mut state, &base_dir);
+
+        // 6. Home / End / ArrowDown / ArrowUp / Shift+ArrowDown / Shift+Home
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Home, Modifiers::NONE);
+        let first_path = state.dir.visible_entries("").first().unwrap().path.clone();
+        assert_eq!(state.selected_paths(), vec![first_path.clone()]);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowDown, Modifiers::NONE);
+        let second_path = state.dir.visible_entries("")[1].path.clone();
+        assert_eq!(state.selected_paths(), vec![second_path.clone()]);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(state.selected_paths().len(), 2, "Shift+ArrowDown aralığı seçmeli");
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowUp, Modifiers::NONE);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::End, Modifiers::NONE);
+        let last_path = state.dir.visible_entries("").last().unwrap().path.clone();
+        assert_eq!(state.selected_paths(), vec![last_path]);
+
+        // 7. Ctrl+1 / Ctrl+2 / Ctrl+3 View modes
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Num2, Modifiers::CTRL);
+        assert_eq!(state.view_mode, ViewMode::List);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Num3, Modifiers::CTRL);
+        assert_eq!(state.view_mode, ViewMode::Compact);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Num1, Modifiers::CTRL);
+        assert_eq!(state.view_mode, ViewMode::Grid);
+
+        // 8. Ctrl+H Hidden toggle
+        let prev_hidden = state.dir.show_hidden;
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::H, Modifiers::CTRL);
+        assert_eq!(state.dir.show_hidden, !prev_hidden);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::H, Modifiers::CTRL);
+        assert_eq!(state.dir.show_hidden, prev_hidden);
+
+        // 9. Tabs: Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W
+        assert_eq!(state.tabs.len(), 1);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::T, Modifiers::CTRL);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs.active_idx, 1);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Tab, Modifiers::CTRL);
+        assert_eq!(state.tabs.active_idx, 0);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
+        assert_eq!(state.tabs.active_idx, 1);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::W, Modifiers::CTRL);
+        assert_eq!(state.tabs.len(), 1);
+
+        // 10. Dual Pane Ctrl+P, Preview F3, Terminal F4 & Ctrl+`, Settings Ctrl+,, Search Ctrl+F, NewWindow Ctrl+Alt+N
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::P, Modifiers::CTRL);
+        assert!(state.dual_pane);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::P, Modifiers::CTRL);
+        assert!(!state.dual_pane);
+
+        // AppState::new() Preview panelini açık başlatır: ilk F3 kapatır, ikinci F3 tekrar açar
+        assert_eq!(state.panels.active, ActivePanel::Preview);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F3, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::None);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F3, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::Preview);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F3, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::None);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F4, Modifiers::NONE);
+        assert!(state.terminal.open);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Backtick, Modifiers::CTRL);
+        assert!(!state.terminal.open);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Comma, Modifiers::CTRL);
+        assert_eq!(state.panels.active, ActivePanel::Settings);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::None);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F, Modifiers::CTRL);
+        assert!(state.search.active);
+        assert!(state.search.request_focus);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert!(!state.search.active);
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::N, Modifiers::CTRL | Modifiers::ALT);
+        assert!(state.pending_new_window.is_some());
+    }
+
+    #[test]
+    fn test_36_keyboard_file_ops_create_copy_cut_paste_duplicate_rename_delete_undo() {
+        let _guard = crate::backend::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::state::{AppState, ActivePanel};
+        use egui::{Key, Modifiers};
+
+        let temp_base = std::env::temp_dir().join(format!(
+            "ae_kbd_ops_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let dir_a = temp_base.join("dir_a");
+        let dir_b = temp_base.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let src_seed = format!("{}/08_Klavye_ve_Fare_Secim_Testi/01_alfa.txt", TEST_ALANI);
+        let alfa_a = dir_a.join("01_alfa.txt");
+        std::fs::copy(&src_seed, &alfa_a).unwrap();
+
+        let dir_a_str = dir_a.to_string_lossy().to_string();
+        let dir_b_str = dir_b.to_string_lossy().to_string();
+        let alfa_a_str = alfa_a.to_string_lossy().to_string();
+
+        let mut state = AppState::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let ctx = egui::Context::default();
+
+        load_entries_into(&mut state, &dir_a_str);
+
+        // 1. Ctrl+Shift+N -> New Folder on disk (oluşturulunca otomatik rename moduna girer, Enter ile onayla)
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::N, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(dir_a.join("New Folder").is_dir(), "Ctrl+Shift+N must create New Folder");
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert!(state.rename_target.is_none());
+
+        // 2. Ctrl+N -> New File.txt on disk (aynı şekilde rename modundan Enter ile çık)
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::N, Modifiers::CTRL);
+        assert!(dir_a.join("New File.txt").is_file(), "Ctrl+N must create New File.txt");
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert!(state.rename_target.is_none());
+
+        load_entries_into(&mut state, &dir_a_str);
+
+        // 3. Ctrl+A -> Select all (3 items)
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::A, Modifiers::CTRL);
+        assert_eq!(state.selected_paths().len(), 3);
+
+        // 4. F2 with 2+ items -> Opens BulkRename
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F2, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::BulkRename);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::None);
+
+        // 5. F2 on single file + Enter commit rename + F2 Escape cancel
+        let new_file_str = dir_a.join("New File.txt").to_string_lossy().to_string();
+        state.selection.select_only(new_file_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F2, Modifiers::NONE);
+        assert_eq!(state.rename_target.as_deref(), Some(new_file_str.as_str()));
+        state.rename_buf = "renamed_file.txt".to_string();
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert!(state.rename_target.is_none());
+        let renamed_path = dir_a.join("renamed_file.txt");
+        assert!(renamed_path.exists(), "Enter must commit F2 rename on disk");
+
+        // Cancel F2 with Escape
+        let renamed_str = renamed_path.to_string_lossy().to_string();
+        state.selection.select_only(renamed_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F2, Modifiers::NONE);
+        state.rename_buf = "should_not_exist.txt".to_string();
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert!(!dir_a.join("should_not_exist.txt").exists());
+        assert!(renamed_path.exists());
+
+        // 6. Ctrl+D -> Duplicate
+        state.selection.select_only(alfa_a_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::D, Modifiers::CTRL);
+        assert!(dir_a.join("01_alfa (2).txt").exists(), "Ctrl+D must duplicate file");
+
+        // 7. Ctrl+C -> dir_b -> Ctrl+V (paste creates transfer)
+        state.selection.select_only(alfa_a_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::C, Modifiers::CTRL);
+        load_entries_into(&mut state, &dir_b_str);
+        last_paste = None;
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::V, Modifiers::CTRL);
+        let req = state.pending_transfer.take().expect("Ctrl+V must queue pending_transfer");
+        assert!(req.copy);
+        assert_eq!(req.dest_dir, dir_b_str);
+        crate::state::execute_transfer_item(&req.sources[0], &format!("{}/01_alfa.txt", dir_b_str), true, crate::state::ConflictChoice::Replace).unwrap();
+        assert!(dir_b.join("01_alfa.txt").exists());
+
+        // 8. Ctrl+X -> cut copy to dir_b
+        load_entries_into(&mut state, &dir_a_str);
+        state.selection.select_only(renamed_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::X, Modifiers::CTRL);
+        load_entries_into(&mut state, &dir_b_str);
+        last_paste = None;
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::V, Modifiers::CTRL);
+        let req_cut = state.pending_transfer.take().expect("Ctrl+V after Ctrl+X must queue move transfer");
+        assert!(!req_cut.copy, "Ctrl+X followed by Ctrl+V must be move (copy=false)");
+
+        // 9. Delete (Trash) + Undo + Shift+Delete (Permanent)
+        load_entries_into(&mut state, &dir_a_str);
+        state.selection.select_only(renamed_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Delete, Modifiers::NONE);
+        assert!(!renamed_path.exists(), "Delete must trash file");
+        let undo_res = crate::backend::clipboard::undo_last().expect("Undo must restore trashed file");
+        assert!(undo_res.restored_paths.iter().any(|p| p == &renamed_str));
+        assert!(renamed_path.exists(), "Undo must restore trashed file to original path");
+
+        // Shift+Delete permanently deletes
+        state.selection.select_only(renamed_str.clone());
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Delete, Modifiers::SHIFT);
+        assert!(!renamed_path.exists(), "Shift+Delete must permanently delete file");
+
+        let _ = crate::backend::clipboard::clipboard_clear();
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn test_37_keyboard_escape_priority_and_input_guards() {
+        use crate::state::{AppState, ActivePanel, ContextMenuState};
+        use egui::{Key, Modifiers};
+
+        let mut state = AppState::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let ctx = egui::Context::default();
+
+        let base_dir = format!("{}/08_Klavye_ve_Fare_Secim_Testi", TEST_ALANI);
+        load_entries_into(&mut state, &base_dir);
+        let folder_path = format!("{}/klasor_gezinme_hedefi", base_dir);
+        state.selection.select_only(folder_path.clone());
+
+        // 1. Escape with context menu open closes context menu WITHOUT clearing selection
+        state.panels.context_menu = Some(ContextMenuState { x: 100.0, y: 100.0, target: None });
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert!(state.panels.context_menu.is_none(), "Escape must close context menu");
+        assert!(state.selection.is_selected(&folder_path), "Escape closing context menu must preserve selection");
+
+        // 2. Escape while dragging cancels drag WITHOUT clearing selection
+        state.drag.start(vec![folder_path.clone()], false);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert!(!state.drag.dragging);
+        assert!(state.selection.is_selected(&folder_path), "Escape canceling drag must preserve selection");
+
+        // 3. Enter must NOT open selected folder while Terminal is focused or Settings modal is open
+        state.terminal.open = true;
+        state.terminal.is_focused = true;
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert_eq!(state.nav.current_path, base_dir, "Enter while terminal focused must not open folder");
+        state.terminal.is_focused = false;
+        state.terminal.open = false;
+
+        state.panels.open_settings();
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert_eq!(state.nav.current_path, base_dir, "Enter while modal open must not open folder");
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert_eq!(state.panels.active, ActivePanel::None);
+
+        // 4. Enter with nothing blocking DOES open selected folder
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
+        assert_eq!(state.nav.current_path, folder_path, "Enter on selected dir must navigate into it");
+
+        // 5. Media player keyboard controls (ArrowRight seek +5s, ArrowLeft seek -5s, Space toggle pause)
+        state.media_player.current_path = Some(format!("{}/12_Otomatik_Medya_Gecis_Sirasi/01_parca.wav", TEST_ALANI));
+        state.media_player.is_playing = true;
+        state.media_player.is_paused = true;
+        state.media_player.total_duration = 30.0;
+        state.media_player.paused_elapsed = 10.0;
+
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowRight, Modifiers::NONE);
+        assert!((state.media_player.paused_elapsed - 15.0).abs() < 0.01);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::ArrowLeft, Modifiers::NONE);
+        assert!((state.media_player.paused_elapsed - 10.0).abs() < 0.01);
+
+        // 6. Final Escape clears selection
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
+        assert!(state.selection.selected.is_empty());
+    }
+
+    #[test]
+    fn test_38_mouse_clicks_grid_compact_list_selection_dblclick_context_marquee() {
+        use crate::state::{AppState, ViewMode, SortBy};
+        use crate::theme::types::AexTheme;
+        use crate::ui::file_grid::GridHitArea;
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let base_dir = format!("{}/08_Klavye_ve_Fare_Secim_Testi", TEST_ALANI);
+        let mut state = AppState::new();
+        load_entries_into(&mut state, &base_dir);
+        state.view_mode = ViewMode::Grid;
+
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        let run_grid = |ctx: &egui::Context, state: &mut AppState, events: Vec<Event>, mods: Modifiers, time: f64| {
+            let mut raw = RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.modifiers = mods;
+            raw.time = Some(time);
+            raw.events = events;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::file_grid::render_tagged(ui, &t, state, "single");
+                });
+            });
+        };
+
+        // Frame 1: initial layout & hit rect capture
+        run_grid(&ctx, &mut state, vec![], Modifiers::NONE, 1.0);
+        let hits: Vec<GridHitArea> = ctx.data_mut(|d| {
+            d.get_temp(egui::Id::new("rendered_rects_grid_single")).unwrap_or_default()
+        });
+        assert!(hits.len() >= 4, "Grid must render & cache hit rects for items");
+        let p0 = hits[0].thumb_hit.center();
+        let p1 = hits[1].thumb_hit.center();
+        let p3 = hits[3].thumb_hit.center();
+
+        // 1. Left click item 1 -> selects entry 1
+        let e1_path = state.dir.visible_entries("")[1].path.clone();
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(p1),
+            Event::PointerButton { pos: p1, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 1.1);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p1, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 1.15);
+        assert_eq!(state.selected_paths(), vec![e1_path.clone()]);
+
+        // 2. Ctrl+Click item 3 -> multi-selects item 1 + item 3
+        let e3_path = state.dir.visible_entries("")[3].path.clone();
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(p3),
+            Event::PointerButton { pos: p3, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::CTRL },
+        ], Modifiers::CTRL, 1.4);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p3, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL },
+        ], Modifiers::CTRL, 1.45);
+        assert!(state.selection.is_selected(&e1_path));
+        assert!(state.selection.is_selected(&e3_path));
+
+        // 3. Shift+Click back to item 1 -> selects range 1..=3
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(p1),
+            Event::PointerButton { pos: p1, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT },
+        ], Modifiers::SHIFT, 1.7);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p1, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT },
+        ], Modifiers::SHIFT, 1.75);
+        assert!(state.selected_paths().len() >= 3);
+
+        // 4. Left-click empty space -> clears selection
+        let empty_pos = Pos2::new(1000.0, 650.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(empty_pos),
+            Event::PointerButton { pos: empty_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: empty_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.05);
+        assert!(state.selection.selected.is_empty(), "Empty area click must clear selection");
+
+        // 5. Right-click item 1 -> ContextMenuState target Some
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(p1),
+            Event::PointerButton { pos: p1, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.3);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p1, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.35);
+        assert!(state.panels.context_menu.is_some());
+        assert_eq!(
+            state.panels.context_menu.as_ref().unwrap().target.as_ref().map(|e| e.path.as_str()),
+            Some(e1_path.as_str())
+        );
+        state.panels.close_context_menu();
+
+        // 6. Right-click empty area -> ContextMenuState target None
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(empty_pos),
+            Event::PointerButton { pos: empty_pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.6);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: empty_pos, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 2.65);
+        assert!(state.panels.context_menu.is_some());
+        assert!(state.panels.context_menu.as_ref().unwrap().target.is_none());
+        state.panels.close_context_menu();
+
+        // 7. Rubberband Marquee drag from empty canvas over items 0..=1
+        state.selection.clear();
+        let rb_start = Pos2::new(22.0, 22.0);
+        let rb_end = Pos2::new(p1.x + 15.0, p1.y + 15.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(rb_start),
+            Event::PointerButton { pos: rb_start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 3.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(rb_end),
+        ], Modifiers::NONE, 3.05);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: rb_end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 3.10);
+        assert!(state.selection.selected.len() >= 2, "Rubberband marquee drag must select covered items");
+
+        // 8. Double-click folder item 0 -> navigates into klasor_gezinme_hedefi
+        let e0_dir = state.dir.visible_entries("")[0].path.clone();
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(p0),
+            Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 4.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 4.02);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 4.05);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 4.08);
+        assert_eq!(state.nav.current_path, e0_dir, "Double-click on folder must navigate");
+
+        // 9. Compact View & List View mouse click + header sort click + col resize
+        load_entries_into(&mut state, &format!("{}/10_Arama_ve_Siralama_Testi", TEST_ALANI));
+        state.view_mode = ViewMode::Compact;
+        run_grid(&ctx, &mut state, vec![], Modifiers::NONE, 5.0);
+
+        state.view_mode = ViewMode::List;
+        run_grid(&ctx, &mut state, vec![], Modifiers::NONE, 5.2);
+        // Click on "Ad" header around (x=70, y=14) to toggle sort
+        let hdr_pos = Pos2::new(70.0, 14.0);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerMoved(hdr_pos),
+            Event::PointerButton { pos: hdr_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 5.3);
+        run_grid(&ctx, &mut state, vec![
+            Event::PointerButton { pos: hdr_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE, 5.35);
+        assert_eq!(state.dir.sort_by, SortBy::Name);
+        assert!(!state.dir.sort_asc, "Clicking Ad header must toggle sort_asc");
+    }
+
+    #[test]
+    fn test_39_mouse_clicks_titlebar_toolbar_sidebar_context_menu() {
+        let _guard = crate::backend::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::state::{AppState, ActivePanel, ContextMenuState, ViewMode};
+        use crate::theme::types::AexTheme;
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let mut state = AppState::new();
+        let base_dir = format!("{}/10_Arama_ve_Siralama_Testi", TEST_ALANI);
+        load_entries_into(&mut state, &base_dir);
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        // Helper to click at Pos2 on full titlebar + toolbar + sidebar layout
+        let click_at = |ctx: &egui::Context, state: &mut AppState, pos: Pos2, t_sec: f64| {
+            let mut r1 = RawInput { screen_rect: Some(screen), time: Some(t_sec), ..Default::default() };
+            r1.events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ];
+            let _ = ctx.run(r1, |ctx| {
+                crate::ui::titlebar::render_tagged(ctx, &t, state, "win_root");
+                egui::SidePanel::left("sb_test").exact_width(220.0).show(ctx, |ui| {
+                    crate::ui::sidebar::render(ui, &t, state, &tx, &rt);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::toolbar::render(ui, &t, state);
+                });
+            });
+            let mut r2 = RawInput { screen_rect: Some(screen), time: Some(t_sec + 0.04), ..Default::default() };
+            r2.events = vec![
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ];
+            let _ = ctx.run(r2, |ctx| {
+                crate::ui::titlebar::render_tagged(ctx, &t, state, "win_root");
+                egui::SidePanel::left("sb_test").exact_width(220.0).show(ctx, |ui| {
+                    crate::ui::sidebar::render(ui, &t, state, &tx, &rt);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::toolbar::render(ui, &t, state);
+                });
+            });
+        };
+
+        // Initial render to compute titlebar center_rect (6 buttons: Disks, Network, Panes, Plugins, Commands, Settings)
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ctx| {
+            crate::ui::titlebar::render_tagged(ctx, &t, &mut state, "win_root");
+            egui::SidePanel::left("sb_test").exact_width(220.0).show(ctx, |ui| {
+                crate::ui::sidebar::render(ui, &t, &mut state, &tx, &rt);
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &t, &mut state);
+            });
+        });
+
+        // 1. Titlebar Settings button (rightmost of center cluster ~ x=790, y=17)
+        // center_x = 1280/2 - 560/2 = 360; buttons are 76-88px wide: Disks(~398), Network(~480), Panes(~562), Plugins(~644), Commands(~730), Settings(~818)
+        click_at(&ctx, &mut state, Pos2::new(818.0, 17.0), 1.1);
+        assert_eq!(state.panels.active, ActivePanel::Settings, "Titlebar Settings click must open Settings");
+        state.panels.close();
+
+        // Titlebar Panes button (~562, 17)
+        click_at(&ctx, &mut state, Pos2::new(562.0, 17.0), 1.3);
+        assert!(state.dual_pane, "Titlebar Panes click must toggle dual_pane on");
+        click_at(&ctx, &mut state, Pos2::new(562.0, 17.0), 1.5);
+        assert!(!state.dual_pane, "Titlebar Panes second click must toggle dual_pane off");
+
+        // Titlebar Commands button (~730, 17)
+        click_at(&ctx, &mut state, Pos2::new(730.0, 17.0), 1.7);
+        assert_eq!(state.panels.active, ActivePanel::Commands);
+        state.panels.close();
+
+        // Titlebar Disks button (~398, 17)
+        click_at(&ctx, &mut state, Pos2::new(398.0, 17.0), 1.9);
+        assert_eq!(state.panels.active, ActivePanel::Mount);
+        state.panels.close();
+
+        // Titlebar Network button (~480, 17)
+        click_at(&ctx, &mut state, Pos2::new(480.0, 17.0), 2.1);
+        assert_eq!(state.panels.active, ActivePanel::Network);
+        state.panels.close();
+
+        // 2. Toolbar right-side buttons (toolbar top ~42, center y ~62; right-to-left: Preview=1250, DualPane=1214, Hidden=1178, Compact=1138, List=1102, Grid=1066)
+        click_at(&ctx, &mut state, Pos2::new(1102.0, 62.0), 2.3);
+        assert_eq!(state.view_mode, ViewMode::List, "Toolbar List button must switch to List view");
+        click_at(&ctx, &mut state, Pos2::new(1138.0, 62.0), 2.5);
+        assert_eq!(state.view_mode, ViewMode::Compact, "Toolbar Compact button must switch to Compact view");
+        click_at(&ctx, &mut state, Pos2::new(1066.0, 62.0), 2.7);
+        assert_eq!(state.view_mode, ViewMode::Grid, "Toolbar Grid button must switch to Grid view");
+
+        // Önceki panel kapatıldığı için başlangıç None: ilk tık Preview açar, ikinci tık kapatır
+        assert_eq!(state.panels.active, ActivePanel::None);
+        click_at(&ctx, &mut state, Pos2::new(1250.0, 62.0), 2.9);
+        assert_eq!(state.panels.active, ActivePanel::Preview, "Toolbar Preview button must toggle preview on");
+        click_at(&ctx, &mut state, Pos2::new(1250.0, 62.0), 2.95);
+        assert_eq!(state.panels.active, ActivePanel::None, "Toolbar Preview button second click must toggle preview off");
+
+        // 3. Context Menu render & click Copy Path
+        let sample_entry = state.dir.entries[0].clone();
+        state.selection.select_only(sample_entry.path.clone());
+        state.panels.context_menu = Some(ContextMenuState { x: 200.0, y: 120.0, target: Some(sample_entry.clone()) });
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(3.0), ..Default::default() }, |ctx| {
+            crate::ui::context_menu::render(ctx, &t, &mut state, &tx, &rt);
+        });
+        assert!(state.panels.context_menu.is_some());
+
+        // Trash empty-space context menu render verification
+        state.nav.current_path = "trash:///".to_string();
+        state.panels.context_menu = Some(ContextMenuState { x: 200.0, y: 120.0, target: None });
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(3.1), ..Default::default() }, |ctx| {
+            crate::ui::context_menu::render(ctx, &t, &mut state, &tx, &rt);
+        });
+    }
+
+    #[test]
+    fn test_40_bulk_rename_patterns_conflict_and_apply_on_disk() {
+        use crate::state::{AppState, ActivePanel};
+        use crate::theme::types::AexTheme;
+        use crate::ui::bulk_rename::BulkRenameState;
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ae_bulk_rename_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let src_dir = format!("{}/09_Toplu_Adlandirma_ve_Uzun_Isimler", TEST_ALANI);
+        for fname in ["foto_a.txt", "foto_b.txt", "foto_c.txt"] {
+            std::fs::copy(format!("{}/{}", src_dir, fname), temp_dir.join(fname)).unwrap();
+        }
+        let temp_str = temp_dir.to_string_lossy().to_string();
+
+        let mut state = AppState::new();
+        load_entries_into(&mut state, &temp_str);
+        state.selection.select_all(&state.dir.entries);
+
+        // 1. BulkRenameState pattern & conflict logic
+        let entries = state.selected_entries();
+        assert_eq!(entries.len(), 3);
+        let mut br = BulkRenameState::new(&entries);
+        br.pattern = "tatil_{n}{ext}".to_string();
+        br.start_n = 5;
+        br.pad = 3;
+        br.update_preview(&entries);
+        assert_eq!(br.preview.len(), 3, "update_preview must clear old rows and not duplicate");
+        assert!(!br.has_conflict);
+        assert_eq!(br.preview[0].1, "tatil_005.txt");
+        assert_eq!(br.preview[1].1, "tatil_006.txt");
+        assert_eq!(br.preview[2].1, "tatil_007.txt");
+
+        // Constant name triggers duplicate conflict
+        br.pattern = "ayni_isim{ext}".to_string();
+        br.update_preview(&entries);
+        assert!(br.has_conflict, "Duplicate target names must trigger has_conflict");
+
+        // 2. Render BulkRename UI, set numbered pattern, click "✓ Apply Rename"
+        state.panels.open_bulk_rename();
+        let ctx = egui::Context::default();
+        let t = AexTheme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        let mut br_template = BulkRenameState::new(&entries);
+        br_template.pattern = "{n}_{upper}{ext}".to_string();
+        br_template.start_n = 1;
+        br_template.pad = 2;
+        br_template.update_preview(&entries);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("bulk_rename_state"), br_template.clone()));
+
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ctx| {
+            crate::ui::bulk_rename::render(ctx, &t, &mut state);
+        });
+        assert_eq!(state.panels.active, ActivePanel::BulkRename);
+
+        // Scan right-side footer inside dialog bounds (300..980 x 140..660); re-seed br_template if a miss hit Cancel/backdrop
+        let mut applied = false;
+        'scan: for x in (780..=968).step_by(18) {
+            for y in (320..=640).step_by(10) {
+                let pos = Pos2::new(x as f32, y as f32);
+                let mut r1 = RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() };
+                r1.events = vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                ];
+                let _ = ctx.run(r1, |ctx| { crate::ui::bulk_rename::render(ctx, &t, &mut state); });
+                let mut r2 = RawInput { screen_rect: Some(screen), time: Some(1.15), ..Default::default() };
+                r2.events = vec![
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                ];
+                let _ = ctx.run(r2, |ctx| { crate::ui::bulk_rename::render(ctx, &t, &mut state); });
+                if state.panels.active == ActivePanel::None && temp_dir.join("01_FOTO_A.txt").exists() {
+                    applied = true;
+                    break 'scan;
+                }
+                if state.panels.active == ActivePanel::None {
+                    state.panels.open_bulk_rename();
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("bulk_rename_state"), br_template.clone()));
+                }
+            }
+        }
+        assert!(applied, "Clicking Apply Rename button in BulkRename dialog must rename files on disk");
+        assert!(temp_dir.join("02_FOTO_B.txt").exists());
+        assert!(temp_dir.join("03_FOTO_C.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_41_turkish_unicode_long_names_wrapping_search_and_clipboard_uri() {
+        use crate::state::{AppState, SortBy};
+        use crate::theme::types::AexTheme;
+        use crate::ui::{file_icon, icon, icon_color_for_entry};
+
+        let dir_09 = format!("{}/09_Toplu_Adlandirma_ve_Uzun_Isimler", TEST_ALANI);
+        let dir_10 = format!("{}/10_Arama_ve_Siralama_Testi", TEST_ALANI);
+
+        let mut state = AppState::new();
+        load_entries_into(&mut state, &dir_09);
+
+        // 1. Turkish Unicode & Space filtering
+        let filtered_tr = state.dir.visible_entries("boşluklu");
+        assert_eq!(filtered_tr.len(), 1);
+        assert!(filtered_tr[0].name.contains("ÇĞIÖŞÜ"));
+
+        // 2. Long filename & CamelCase wrapping
+        let long_name = "cok_uzun_dosya_adi_grid_kart_tasma_ve_uc_nokta_ellipsis_testi_icin_ozel_olarak_hazirlanmistir_2026_final_v2.txt";
+        let lines = crate::ui::file_grid::wrap_name_multiline(long_name, 14, 3);
+        assert!(lines.len() >= 2 && lines.len() <= 3);
+        let camel_lines = crate::ui::file_grid::wrap_name_multiline("ArchExplorerCamelCaseWrappingTestDosyasi.txt", 14, 3);
+        assert!(camel_lines.len() >= 2);
+
+        // 3. Space + Turkish filename in parse_exec_command & URI clipboard parser
+        let spaced_file = format!("{}/çğıöşü ÇĞIÖŞÜ boşluklu dosya (test #1).txt", dir_09);
+        assert!(Path::new(&spaced_file).exists());
+        let (prog, args) = crate::backend::open_with::parse_exec_command("kate -b %F", &spaced_file);
+        assert_eq!(prog, "kate");
+        assert_eq!(args, vec!["-b", spaced_file.as_str()]);
+
+        let uri_payload = format!("cut\nfile://{}/%C3%A7%C4%9F%C4%B1%C3%B6%C5%9F%C3%BC%20%C3%87%C4%9EI%C3%96%C5%9E%C3%9C%20bo%C5%9Fluklu%20dosya%20(test%20%231).txt", dir_09);
+        let (parsed_paths, parsed_op) = crate::backend::clipboard::parse_uri_list_with_op(&uri_payload);
+        assert_eq!(parsed_op, crate::backend::clipboard::ClipboardOp::Cut);
+        assert_eq!(parsed_paths, vec![spaced_file]);
+
+        // 4. Search, Sort (Size / Modified / Type) and distinct extension icons in 10_
+        load_entries_into(&mut state, &dir_10);
+        assert_eq!(state.dir.visible_entries("TETO_ARANAN").len(), 0, "Filename filter checks entry names");
+        assert_eq!(state.dir.visible_entries("aranabilir").len(), 1);
+
+        state.set_sort_for_current_dir(SortBy::Size, false);
+        let by_size = state.dir.visible_entries("");
+        assert_eq!(by_size[0].name, "buyuk_10kb.log");
+
+        let t = AexTheme::default();
+        let by_name_map: std::collections::HashMap<String, _> = state.dir.entries.iter().map(|e| (e.name.clone(), e)).collect();
+        let exe = by_name_map["ornek_uygulama.exe"];
+        let dll = by_name_map["kutuphane.dll"];
+        let msi = by_name_map["kurulum.msi"];
+        let bat = by_name_map["calistir.bat"];
+        let reg = by_name_map["ayar_anahtari.reg"];
+        let unk = by_name_map["taninmayan_dosya.bilinmeyenuzanti"];
+
+        assert_ne!(file_icon(&t, exe), file_icon(&t, dll));
+        assert_ne!(file_icon(&t, msi), file_icon(&t, bat));
+        assert_ne!(file_icon(&t, reg), file_icon(&t, exe));
+        assert_eq!(file_icon(&t, unk), icon(&t, "file"), "Unregistered extension must use fallback paper icon");
+        assert_ne!(icon_color_for_entry(&t, exe), icon_color_for_entry(&t, dll));
+    }
+
+    #[test]
+    fn test_42_symlinks_media_auto_next_git_status_and_custom_aex_theme() {
+        use crate::state::AppState;
+
+        // 1. Symlink & Broken Symlink listing + preview safety
+        let dir_11 = format!("{}/11_Sembolik_Bag_ve_Ozel_Dosyalar", TEST_ALANI);
+        let listing = crate::backend::fs_ops::list_directory(dir_11.clone(), false).unwrap();
+        let link_file = listing.entries.iter().find(|e| e.name == "kisayol_not.txt").expect("kisayol_not.txt must appear");
+        let link_dir = listing.entries.iter().find(|e| e.name == "kisayol_klasor").expect("kisayol_klasor must appear");
+        let broken = listing.entries.iter().find(|e| e.name == "kirik_baglanti.txt").expect("broken symlink must still appear");
+        assert!(link_file.is_symlink);
+        assert!(link_dir.is_symlink && link_dir.is_dir);
+        assert!(broken.is_symlink);
+        let prev_ok = crate::backend::preview::get_file_preview(link_file.path.clone()).unwrap();
+        assert_eq!(prev_ok.kind, "text");
+
+        // 2. Media Auto-Next Sibling sequencing in 12_Otomatik_Medya_Gecis_Sirasi
+        let dir_12 = format!("{}/12_Otomatik_Medya_Gecis_Sirasi", TEST_ALANI);
+        let mut state = AppState::new();
+        load_entries_into(&mut state, &dir_12);
+        let first_media = state.dir.entries.iter().find(|e| e.name == "01_klip.mp4").unwrap().path.clone();
+        state.media_player.current_path = Some(first_media.clone());
+
+        let mut visited = Vec::new();
+        for _ in 0..5 {
+            let next = state.navigate_media_sibling(true).unwrap();
+            assert!(!next.ends_with(".txt"), "Media sibling navigation must skip .txt files");
+            visited.push(next);
+        }
+        state.media_player.stop();
+        assert_eq!(visited.len(), 5);
+        assert!(visited.iter().any(|p| p.ends_with("01_parca.wav")));
+        assert!(visited.iter().any(|p| p.ends_with("02_klip.mp4")));
+
+        // 3. Git Status detection in 13_Git_Durum_ve_Komut_Testi
+        let dir_13 = format!("{}/13_Git_Durum_ve_Komut_Testi", TEST_ALANI);
+        let gs = crate::backend::git::get_git_status_sync(&dir_13);
+        assert!(gs.is_repo, "13_Git_Durum_ve_Komut_Testi must be recognized as git repo");
+        assert_eq!(gs.branch, "main");
+        assert_eq!(gs.files.get("degisen_dosya.txt").map(|s| s.as_str()), Some("M"));
+        assert_eq!(gs.files.get("yeni_eklenen.txt").map(|s| s.as_str()), Some("?"));
+
+        // 4. Custom .aex TOML theme parsing in 14_Ozel_Tema_ve_Ayar_Testi
+        let theme_path = format!("{}/14_Ozel_Tema_ve_Ayar_Testi/test_neon_lila.aex", TEST_ALANI);
+        let loaded = crate::theme::load_theme_file(Path::new(&theme_path)).expect("Custom .aex must parse");
+        assert_eq!(loaded.meta.name, "Test Neon Lila");
+        assert_eq!(loaded.colors.accent, "#e06cff");
+        let _style = crate::theme::egui_bridge::aex_to_egui_style(&loaded);
+    }
+
+    #[test]
+    fn test_43_dual_pane_f5_transfer_and_archive_extract_compress() {
+        use crate::state::{AppState, PaneId};
+        use egui::{Key, Modifiers};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ae_dual_arch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let left_dir = temp_dir.join("sol");
+        let right_dir = temp_dir.join("sag");
+        std::fs::create_dir_all(&left_dir).unwrap();
+        std::fs::create_dir_all(&right_dir).unwrap();
+
+        let src_doc = format!("{}/15_Iki_Panel_ve_Sekme_Senaryosu/sol_panel_klasoru/tasinacak_belge.txt", TEST_ALANI);
+        let left_doc = left_dir.join("tasinacak_belge.txt");
+        std::fs::copy(&src_doc, &left_doc).unwrap();
+
+        let left_str = left_dir.to_string_lossy().to_string();
+        let right_str = right_dir.to_string_lossy().to_string();
+        let left_doc_str = left_doc.to_string_lossy().to_string();
+
+        let mut state = AppState::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let ctx = egui::Context::default();
+
+        load_entries_into(&mut state, &left_str);
+        state.open_dual_pane();
+        assert!(state.dual_pane);
+        assert_eq!(state.active_pane, PaneId::Left);
+
+        // Navigate right pane to right_dir
+        state.switch_active_pane();
+        assert_eq!(state.active_pane, PaneId::Right);
+        load_entries_into(&mut state, &right_str);
+        state.switch_active_pane();
+        assert_eq!(state.active_pane, PaneId::Left);
+        assert_eq!(state.other_pane_path().as_deref(), Some(right_str.as_str()));
+
+        // Select doc in left pane & press F5 to copy to right pane!
+        state.selection.select_only(left_doc_str);
+        send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F5, Modifiers::NONE);
+        assert!(right_dir.join("tasinacak_belge.txt").exists(), "F5 in dual pane must copy selected item to opposite pane");
+
+        // Extract .zip & .tar.gz from 04_Arsivler_ve_Sikistirma into temp_dir
+        let zip_src = format!("{}/04_Arsivler_ve_Sikistirma/ornek_arsiv.zip", TEST_ALANI);
+        let tar_src = format!("{}/04_Arsivler_ve_Sikistirma/yedek_paket.tar.gz", TEST_ALANI);
+        crate::app::ArchExplorer::extract_archive_for(zip_src, temp_dir.to_string_lossy().to_string(), &tx);
+        crate::app::ArchExplorer::extract_archive_for(tar_src, temp_dir.to_string_lossy().to_string(), &tx);
+
+        for _ in 0..2 {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ArchiveDone expected") {
+                crate::app::BackendMsg::ArchiveDone { success, message } => {
+                    assert!(success, "Archive extraction failed: {}", message);
+                }
+                other => panic!("Unexpected msg: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+        assert!(temp_dir.join("ornek_arsiv").is_dir());
+        assert!(temp_dir.join("yedek_paket").is_dir());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_44_panels_ui_settings_properties_terminal_commands_devices_network_mount() {
+        let _theme_guard = ThemeCfgGuard::acquire();
+        use crate::state::{AppState, ActivePanel};
+        use crate::theme::ThemeEngine;
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let mut state = AppState::new();
+        let mut engine = ThemeEngine::init();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        // 1. Settings UI + Theme switching (Agnes Tachyon, Catppuccin Mocha, Nord)
+        state.panels.open_settings();
+        for theme_id in ["agnes-tachyon", "catppuccin-mocha", "nord"] {
+            engine.switch_to(theme_id, &ctx);
+            let active_theme = engine.active.clone();
+            let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ctx| {
+                crate::ui::settings::render(ctx, &active_theme, &mut state, &mut engine);
+            });
+        }
+        // Switch settings tabs by mouse clicks (Layout ~x=420, y=200; Behavior ~x=490, y=200; Keybinds ~x=565, y=200; About ~x=635, y=200)
+        for (idx, x_pos) in [420.0_f32, 490.0, 565.0, 635.0].iter().enumerate() {
+            let pos = Pos2::new(*x_pos, 200.0);
+            let active_theme = engine.active.clone();
+            let mut r1 = RawInput { screen_rect: Some(screen), time: Some(1.2 + idx as f64 * 0.1), ..Default::default() };
+            r1.events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ];
+            let _ = ctx.run(r1, |ctx| { crate::ui::settings::render(ctx, &active_theme, &mut state, &mut engine); });
+            let active_theme = engine.active.clone();
+            let mut r2 = RawInput { screen_rect: Some(screen), time: Some(1.25 + idx as f64 * 0.1), ..Default::default() };
+            r2.events = vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }];
+            let _ = ctx.run(r2, |ctx| { crate::ui::settings::render(ctx, &active_theme, &mut state, &mut engine); });
+        }
+        let active_theme = engine.active.clone();
+        let mut r_esc = RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() };
+        r_esc.events.push(Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        let _ = ctx.run(r_esc, |ctx| { crate::ui::settings::render(ctx, &active_theme, &mut state, &mut engine); });
+        assert_eq!(state.panels.active, ActivePanel::None, "Settings Escape must close Settings");
+
+        // 2. Properties panel render on read-only file 07_
+        let readonly_file = format!("{}/07_Yetki_ve_Guvenlik_Testi/salt_okunur_dosya.txt", TEST_ALANI);
+        state.panels.open_properties(readonly_file.clone());
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(2.1), ..Default::default() }, |ctx| {
+            crate::ui::properties::render(ctx, &engine.active, &mut state, &readonly_file);
+        });
+        state.panels.close();
+
+        // 3. Terminal panel render + command submission + history Up/Down
+        state.open_terminal(Some(TEST_ALANI.to_string()));
+        state.terminal.input = "echo teto_terminal_test".to_string();
+        state.terminal.should_focus = true;
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(2.2), ..Default::default() }, |ctx| {
+            crate::ui::terminal_panel::render_tagged(ctx, &engine.active, &mut state, &tx, "win_root");
+        });
+        let mut r_enter = RawInput { screen_rect: Some(screen), time: Some(2.3), ..Default::default() };
+        r_enter.events.push(Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        let _ = ctx.run(r_enter, |ctx| {
+            crate::ui::terminal_panel::render_tagged(ctx, &engine.active, &mut state, &tx, "win_root");
+        });
+        assert!(state.terminal.cmd_history.contains(&"echo teto_terminal_test".to_string()));
+
+        // ArrowUp recalls previous command
+        let mut r_up = RawInput { screen_rect: Some(screen), time: Some(2.4), ..Default::default() };
+        r_up.events.push(Event::Key { key: Key::ArrowUp, physical_key: Some(Key::ArrowUp), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        let _ = ctx.run(r_up, |ctx| {
+            crate::ui::terminal_panel::render_tagged(ctx, &engine.active, &mut state, &tx, "win_root");
+        });
+        assert_eq!(state.terminal.input, "echo teto_terminal_test");
+        state.terminal.open = false;
+
+        // 4. Commands, DevicesView, Network, Mount, OpenWith panels render + Escape close
+        for panel in [
+            ActivePanel::Commands,
+            ActivePanel::DevicesView,
+            ActivePanel::Network,
+            ActivePanel::Mount,
+            ActivePanel::OpenWith(readonly_file.clone()),
+        ] {
+            state.panels.active = panel.clone();
+            let _ = ctx.run(RawInput { screen_rect: Some(screen), time: Some(3.0), ..Default::default() }, |ctx| {
+                match &panel {
+                    ActivePanel::Commands => crate::ui::commands_panel::render(ctx, &engine.active, &mut state),
+                    ActivePanel::DevicesView => {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::ui::devices_view::render(ui, &engine.active, &mut state, &tx);
+                        });
+                    }
+                    ActivePanel::Network => crate::ui::network::render(ctx, &engine.active, &mut state),
+                    ActivePanel::Mount => crate::ui::mount_panel::render(ctx, &engine.active, &mut state, &tx, &rt),
+                    ActivePanel::OpenWith(p) => crate::ui::open_with::render(ctx, &engine.active, &mut state, p),
+                    _ => {}
+                }
+            });
+            state.panels.close();
+        }
+    }
+
+    #[test]
+    fn test_45_preview_cache_memory_budget_eviction() {
+        use crate::state::AppState;
+        use crate::backend::preview::FilePreview;
+
+        let mut state = AppState::new();
+        // Her biri ~20 MB RGBA içeren 5 büyük görsel ekle -> 64 MB bütçe nedeniyle en fazla 3 büyük görsel tutulmalı
+        for i in 0..5 {
+            let fp = FilePreview {
+                kind: "image".into(),
+                mime_type: "image/png".into(),
+                size: 20_000_000,
+                image_b64: None,
+                image_rgba: Some((vec![255u8; 20 * 1024 * 1024], 2560, 2048)),
+                text_content: None,
+                media_info: None,
+                line_count: None,
+                is_truncated: false,
+                language: None,
+                dir_entries: None,
+            };
+            state.insert_preview_cache(format!("/tmp/big_img_{}.png", i), Ok(fp));
+        }
+
+        let total_rgba: usize = state.preview_cache.values()
+            .filter_map(|r| r.as_ref().ok())
+            .filter_map(|p| p.image_rgba.as_ref())
+            .map(|(b, _, _)| b.len())
+            .sum();
+        assert!(total_rgba <= 64 * 1024 * 1024, "Preview cache RGBA budget must never exceed 64MB, got {}", total_rgba);
+        assert!(state.preview_cache.contains_key("/tmp/big_img_4.png"), "Most recent preview must stay cached");
+    }
+
+    #[test]
+    fn test_46_search_excludes_trash_and_filters_by_type_and_rank() {
+        use crate::backend::fs_ops::{search_files_with_options, SearchOptions, SearchTypeFilter};
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aex_search_test_{}", uniq));
+        let trash_info = root.join(".local/share/Trash/info");
+        let hidden_dir = root.join(".secret_cache");
+        let sub_dir = root.join("nested/sub");
+        std::fs::create_dir_all(&trash_info).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        std::fs::write(trash_info.join("deleted_anim.gif.trashinfo"), "[Trash Info]\n").unwrap();
+        std::fs::write(hidden_dir.join("cache_anim.gif"), "GIF89a").unwrap();
+        std::fs::write(root.join("my_gif_notes.txt"), "notes").unwrap();
+        std::fs::write(root.join("anim.gif"), "GIF89a").unwrap();
+        std::fs::write(sub_dir.join("deep_anim.gif"), "GIF89a").unwrap();
+
+        // 1. Default search for "gif": MUST exclude .trashinfo & hidden dirs, rank shallow first
+        let res_default = search_files_with_options(
+            root.to_string_lossy().to_string(),
+            "gif".to_string(),
+            SearchOptions::default(),
+            Some(50),
+        );
+        let names_default: Vec<String> = res_default.iter().map(|e| e.name.clone()).collect();
+        assert!(!names_default.iter().any(|n| n.ends_with(".trashinfo")), "Trashinfo must NEVER pollute default search! got: {:?}", names_default);
+        assert!(!names_default.contains(&"cache_anim.gif".to_string()), "Hidden dirs must be skipped by default!");
+        assert!(names_default.contains(&"anim.gif".to_string()));
+        assert!(names_default.contains(&"deep_anim.gif".to_string()));
+
+        // 2. Type filter: Images only should exclude my_gif_notes.txt
+        let mut opts_img = SearchOptions::default();
+        opts_img.type_filter = SearchTypeFilter::Images;
+        let res_imgs = search_files_with_options(
+            root.to_string_lossy().to_string(),
+            "gif".to_string(),
+            opts_img,
+            Some(50),
+        );
+        assert!(res_imgs.iter().any(|e| e.name == "anim.gif"));
+        assert!(!res_imgs.iter().any(|e| e.name == "my_gif_notes.txt"));
+
+        // 3. Explicit include_hidden + include_trash returns deleted .trashinfo too
+        let mut opts_all = SearchOptions::default();
+        opts_all.include_hidden = true;
+        opts_all.include_trash = true;
+        let res_all = search_files_with_options(
+            root.to_string_lossy().to_string(),
+            "gif".to_string(),
+            opts_all,
+            Some(50),
+        );
+        assert!(res_all.iter().any(|e| e.name == "deleted_anim.gif.trashinfo"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_47_block_device_friendly_names_sorting_and_system_visibility() {
+        use crate::backend::mounts::{BlockDevice, filter_and_sort_block_devices};
+
+        let devs = vec![
+            BlockDevice {
+                name: "nvme1n1p1".into(),
+                device: "/dev/nvme1n1p1".into(),
+                size: "16M".into(),
+                fs_type: "disk".into(),
+                label: "".into(),
+                model: "WD PC SN560 SDDPNQE-1T00-1032".into(),
+                part_label: "Microsoft reserved partition".into(),
+                is_system: true,
+                mount_point: None,
+                is_mounted: false,
+                is_windows: false,
+                uuid: "".into(),
+                is_removable: false,
+            },
+            BlockDevice {
+                name: "nvme0n1p2".into(),
+                device: "/dev/nvme0n1p2".into(),
+                size: "32G".into(),
+                fs_type: "swap".into(),
+                label: "".into(),
+                model: "KINGSTON SRNGD2000G".into(),
+                part_label: "".into(),
+                is_system: true,
+                mount_point: None,
+                is_mounted: false,
+                is_windows: false,
+                uuid: "".into(),
+                is_removable: false,
+            },
+            BlockDevice {
+                name: "nvme1n1p2".into(),
+                device: "/dev/nvme1n1p2".into(),
+                size: "95.5G".into(),
+                fs_type: "ntfs".into(),
+                label: ".".into(),
+                model: "WD PC SN560 SDDPNQE-1T00-1032".into(),
+                part_label: "Basic data partition".into(),
+                is_system: false,
+                mount_point: None,
+                is_mounted: false,
+                is_windows: true,
+                uuid: "".into(),
+                is_removable: false,
+            },
+            BlockDevice {
+                name: "nvme0n1p3".into(),
+                device: "/dev/nvme0n1p3".into(),
+                size: "1.8T".into(),
+                fs_type: "btrfs".into(),
+                label: "".into(),
+                model: "KINGSTON SRNGD2000G".into(),
+                part_label: "".into(),
+                is_system: true,
+                mount_point: Some("/".into()),
+                is_mounted: true,
+                is_windows: false,
+                uuid: "".into(),
+                is_removable: false,
+            },
+            BlockDevice {
+                name: "nvme1n1p4".into(),
+                device: "/dev/nvme1n1p4".into(),
+                size: "504.8G".into(),
+                fs_type: "ntfs".into(),
+                label: "Depolama Birimi".into(),
+                model: "WD PC SN560 SDDPNQE-1T00-1032".into(),
+                part_label: "Basic data partition".into(),
+                is_system: false,
+                mount_point: None,
+                is_mounted: false,
+                is_windows: true,
+                uuid: "".into(),
+                is_removable: false,
+            },
+            BlockDevice {
+                name: "sda1".into(),
+                device: "/dev/sda1".into(),
+                size: "64G".into(),
+                fs_type: "exfat".into(),
+                label: "FlashDisk".into(),
+                model: "SanDisk Extreme".into(),
+                part_label: "".into(),
+                is_system: false,
+                mount_point: Some("/run/media/aiuser/FlashDisk".into()),
+                is_mounted: true,
+                is_windows: true,
+                uuid: "".into(),
+                is_removable: true,
+            },
+        ];
+
+        // Gerçek NTFS/Windows disk adları (".", "Depolama Birimi", "Yerel Disk (C:)") korunur
+        assert_eq!(devs[0].friendly_name(), "Sistem Ayrılmış (MSR)");
+        assert_eq!(devs[1].friendly_name(), "Takas Alanı (Swap)");
+        assert_eq!(devs[2].friendly_name(), ".");
+        assert_eq!(devs[3].friendly_name(), "Dosya Sistemi (/)");
+        assert_eq!(devs[4].friendly_name(), "Depolama Birimi");
+
+        // Windows C: kökü algılama (Windows/ + Users/ varsa) & unmount sonrası UUID kalıcılığı
+        let uniq_c = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let win_c_root = std::env::temp_dir().join(format!("aex_winc_{}", uniq_c));
+        std::fs::create_dir_all(win_c_root.join("Windows")).unwrap();
+        std::fs::create_dir_all(win_c_root.join("Users")).unwrap();
+        let win_uuid = format!("TEST-WINC-{}", uniq_c);
+        let mut win_c_dev = BlockDevice {
+            name: "nvme1n1p3".into(),
+            device: "/dev/nvme1n1p3".into(),
+            size: "353.5G".into(),
+            fs_type: "ntfs".into(),
+            label: "".into(),
+            model: "WD PC SN560".into(),
+            part_label: "Basic data partition".into(),
+            is_system: false,
+            mount_point: Some(win_c_root.to_string_lossy().to_string()),
+            is_mounted: true,
+            is_windows: true,
+            uuid: win_uuid,
+            is_removable: false,
+        };
+        assert_eq!(win_c_dev.friendly_name(), "Yerel Disk (C:)");
+        win_c_dev.mount_point = None;
+        win_c_dev.is_mounted = false;
+        assert_eq!(win_c_dev.friendly_name(), "Yerel Disk (C:)");
+        let _ = std::fs::remove_dir_all(win_c_root);
+
+        // Default visibility: system root shown, swap/MSR hidden, USB first then root then data sorted by friendly_name ("." < "Depolama Birimi")
+        let vis_default = filter_and_sort_block_devices(&devs, true, false);
+        let names_default: Vec<String> = vis_default.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names_default, vec!["sda1", "nvme0n1p3", "nvme1n1p2", "nvme1n1p4"]);
+
+        // Hide system disks (show_system_disks=false, show_all_disks=false) -> hides "/" too
+        let vis_no_sys = filter_and_sort_block_devices(&devs, false, false);
+        assert!(!vis_no_sys.iter().any(|d| d.name == "nvme0n1p3"));
+        assert_eq!(vis_no_sys.len(), 3);
+
+        // Show all disks -> all 6 appear with utility/swap/MSR sorted last
+        let vis_all = filter_and_sort_block_devices(&devs, false, true);
+        assert_eq!(vis_all.len(), 6);
+        assert_eq!(vis_all.last().unwrap().name, "nvme0n1p2"); // "Takas Alanı" > "Sistem Ayrılmış"
+    }
+
+    #[test]
+    fn test_48_grid_dir_size_display_no_shallow_bytes_with_subdirs() {
+        use crate::state::AppState;
+        use crate::ui::file_grid::format_dir_size_label;
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir_with_sub = std::env::temp_dir().join(format!("aex_dirsz_sub_{}", uniq));
+        std::fs::create_dir_all(dir_with_sub.join("sub")).unwrap();
+        std::fs::write(dir_with_sub.join("tiny.txt"), "73 bytes placeholder content").unwrap();
+        let path_str = dir_with_sub.to_string_lossy().to_string();
+
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        crate::backend::du_cache::request_dir_info(&path_str, ctx.clone());
+        // Arka plan read_dir tamamlanana kadar kısa bekle
+        for _ in 0..30 {
+            if crate::backend::du_cache::get_dir_info_full(&path_str).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let before = format_dir_size_label(&state, &path_str, &ctx, false);
+        assert_eq!(before, "2 öğe", "Alt klasör varken sığ byte ('· 73 B') ASLA gösterilmemeli!");
+
+        // Recursive du sonucu geldikten sonra
+        state.du_sizes.insert(path_str.clone(), 4 * 1024 * 1024 * 1024);
+        let after = format_dir_size_label(&state, &path_str, &ctx, false);
+        assert_eq!(after, "2 öğe · 4.0 GB");
+
+        let _ = std::fs::remove_dir_all(dir_with_sub);
+    }
+
+    #[test]
+    fn test_49_list_view_columns_no_header_rubberband_and_1to1_resize() {
+        use crate::state::AppState;
+        use crate::ui::file_grid::ListTableLayout;
+
+        let mut state = AppState::new();
+        state.list_columns = crate::state::ListViewColumns::default();
+        // Kilitli modda sütun genişliği ayarlandığında diğer sütunları geriye kaydırmaz (1:1 sürükleme)
+        state.list_columns.name_col_locked = true;
+        state.list_columns.name_col_min_w = 300.0;
+        let layout1 = ListTableLayout::compute(900.0, 34.0, &state);
+        assert!((layout1.name_x_end - 334.0).abs() < 0.01);
+
+        let initial_type_end = layout1.columns[0].x_end;
+        state.list_columns.type_w += 40.0;
+        let layout2 = ListTableLayout::compute(900.0, 34.0, &state);
+        assert!((layout2.columns[0].x_start - layout1.columns[0].x_start).abs() < 0.01, "Sütun sola kaymamalı!");
+        assert!((layout2.columns[0].x_end - (initial_type_end + 40.0)).abs() < 0.01, "Sağ ayraç 1:1 40px sağa gitmeli!");
+
+        // Header bölgesinden basılan sürükleme ASLA şeffaf multi-selection (rubber-band) açmamalıdır
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 600.0));
+        state.view_mode = crate::state::ViewMode::List;
+        state.dir.entries = std::sync::Arc::new(vec![crate::backend::fs_ops::FileEntry {
+            name: "sample.txt".into(),
+            path: "/tmp/sample.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 100,
+            modified: "2026-11-29 10:00".into(),
+            created: "2026-11-29 10:00".into(),
+            accessed: "2026-11-29 10:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        }]);
+
+        // Pointer press + drag right inside top header strip (y = 12)
+        for (idx, pos, down) in [
+            (0.1, egui::pos2(450.0, 12.0), true),
+            (0.2, egui::pos2(540.0, 12.0), true),
+            (0.3, egui::pos2(540.0, 90.0), true),
+        ] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(idx),
+                ..Default::default()
+            };
+            if idx == 0.1 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            input.events.push(egui::Event::PointerMoved(pos));
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::file_grid::render_tagged(ui, &crate::theme::defaults::agnes_tachyon(), &mut state, "test_pane");
+                });
+            });
+            assert!(!state.is_rubber_banding, "Header sürüklemesinde şeffaf çoklu seçim (rubberband) ASLA açılmamalı!");
+        }
+    }
+
+    #[test]
+    fn test_50_external_scss_lua_theme_engine_and_agnes_tachyon() {
+        use crate::theme::{load_theme_by_name, external_style};
+
+        // 1. SCSS + Lua ayrıştırıcı doğrulaması
+        let mut custom = crate::theme::types::AexTheme::default();
+        external_style::apply_scss_str(&mut custom, r##"
+            $c_cyan: #2de2cf;
+            $c_bg: rgba(15, 13, 22, 0.90);
+            window { accent: $c_cyan; bg-base: $c_bg; opacity: 0.92; }
+            wallpaper { src: url("assets/lab.jpg"); opacity: 0.35; }
+            mascot { src: url("assets/tachyon.gif"); size: 140px; frame: false; }
+        "##);
+        assert_eq!(custom.colors.accent, "#2de2cf");
+        assert_eq!(custom.effects.window_opacity, 0.92);
+        assert_eq!(custom.assets.wallpaper, "assets/lab.jpg");
+        assert_eq!(custom.assets.mascot_gif, "assets/tachyon.gif");
+        assert_eq!(custom.assets.mascot_size, 140.0);
+        assert!(!custom.assets.mascot_frame);
+
+        external_style::apply_lua_str(&mut custom, r##"
+            local amber = "#f4b860"
+            aex.theme({
+                colors = { accent_dim = amber },
+                assets = { mascot_position = "bottom-left", mascot_size = 110, mascot_frame = false },
+            })
+        "##);
+        assert_eq!(custom.colors.accent_dim, "#f4b860");
+        assert_eq!(custom.assets.mascot_position, "bottom-left");
+        assert_eq!(custom.assets.mascot_size, 110.0);
+        assert!(!custom.assets.mascot_frame);
+
+        // 2. Harici Agnes Tachyon paketi (~/.config/arch-explorer/themes/agnes-tachyon/ veya repo/themes/)
+        crate::theme::ensure_external_theme_packs_installed();
+        let tachyon = load_theme_by_name("agnes-tachyon").expect("agnes-tachyon yüklenebilmeli");
+        assert_eq!(tachyon.colors.accent, "#2de2cf");
+        assert_eq!(tachyon.colors.accent_dim, "#f4b860");
+        assert!(!tachyon.assets.mascot_frame, "3D Chibi maskot kutusuz/çerçevesiz olmalı");
+        assert!(tachyon.assets.resolve_path(&tachyon.assets.wallpaper).is_some(), "Harici wallpaper.jpg çözümlenmeli!");
+        assert!(tachyon.assets.resolve_path(&tachyon.assets.sidebar_image).is_some(), "Harici sidebar_potion.jpg çözümlenmeli!");
+        assert!(tachyon.assets.resolve_path(&tachyon.assets.mascot_gif).is_some(), "Harici tachyon_pulse.gif çözümlenmeli!");
+    }
+
+    #[test]
+    fn test_51_list_view_non_name_double_click_selects_and_selected_click_opens() {
+        use crate::state::{AppState, ViewMode};
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base_dir = std::env::temp_dir().join(format!("aex_list_dbl_{}", uniq));
+        let sub_dir = base_dir.join("alt_klasor");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let sub_path = sub_dir.to_string_lossy().to_string();
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 600.0));
+        let mut state = AppState::new();
+        state.list_columns = crate::state::ListViewColumns::default();
+        state.view_mode = ViewMode::List;
+        state.nav.current_path = base_dir.to_string_lossy().to_string();
+        state.dir.entries = std::sync::Arc::new(vec![crate::backend::fs_ops::FileEntry {
+            name: "alt_klasor".into(),
+            path: sub_path.clone(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "2026-11-29 12:00".into(),
+            created: "2026-11-29 12:00".into(),
+            accessed: "2026-11-29 12:00".into(),
+            permissions: "drwxr-xr-x".into(),
+            mime_type: "inode/directory".into(),
+            extension: String::new(),
+            hidden: false,
+            is_executable: true,
+        }]);
+
+        let theme = crate::theme::defaults::agnes_tachyon();
+        let run_ptr = |ctx: &egui::Context, state: &mut AppState, t: f64, pos: egui::Pos2, pressed: Option<bool>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(down) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    crate::ui::file_grid::render_tagged(ui, &theme, state, "test_pane");
+                });
+            });
+        };
+
+        // İlk kare: düzeni kur ve Row 0'ın gerçek sütun koordinatını oku
+        run_ptr(&ctx, &mut state, 0.05, egui::pos2(0.0, 0.0), None);
+        let row_rect: egui::Rect = ctx.data_mut(|d| {
+            d.get_temp(egui::Id::new(format!("item_rect_test_pane_{}", sub_path)))
+        }).expect("Row 0 rect bulunmalı");
+        let col_pos = egui::pos2((row_rect.right() - 100.0).max(560.0), row_rect.center().y);
+        assert!(state.selection.selected.is_empty());
+
+        // 1. tıklama (seçili değilken): tek tık dosyayı seçmez, boşluk/marquee uyumlu kalır
+        run_ptr(&ctx, &mut state, 0.10, col_pos, Some(true));
+        run_ptr(&ctx, &mut state, 0.12, col_pos, Some(false));
+        assert!(state.selection.selected.is_empty(), "Sütun alanına tek tık seçili olmayan öğeyi seçmemeli");
+
+        // 2. ardışık tıklama (double-click): artık seçili hale getirir, henüz açmaz
+        run_ptr(&ctx, &mut state, 0.18, col_pos, Some(true));
+        run_ptr(&ctx, &mut state, 0.20, col_pos, Some(false));
+        assert!(state.selection.is_selected(&sub_path), "Sütun alanına 2 tık öğeyi seçmeli");
+        assert_eq!(state.nav.current_path, base_dir.to_string_lossy().to_string());
+
+        // 3. Zaten seçili öğenin sütun alanına temiz tek tıklama -> açar!
+        run_ptr(&ctx, &mut state, 1.00, col_pos, Some(true));
+        run_ptr(&ctx, &mut state, 1.02, col_pos, Some(false));
+        assert_eq!(state.nav.current_path, sub_path, "Seçili öğeye tıklanınca açmalı");
+
+        let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn test_52_open_with_no_utf8_panic_and_visible_layers() {
+        use crate::state::AppState;
+
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let sample = std::env::temp_dir().join(format!("aex_ow_test_{}.txt", uniq));
+        std::fs::write(&sample, "merhaba Türkçe açıklama test verisi").unwrap();
+        let sample_str = sample.to_string_lossy().to_string();
+
+        // Çok baytlı UTF-8 karakterleri byte sınırında bölebilecek uzun açıklama ile tüm uygulama listesini simüle et
+        let long_tr_app = crate::backend::open_with::AppEntry {
+            id: "tr_test_app.desktop".into(),
+            name: "Türkçe Uzun Uygulama ŞĞÜİÖÇ".into(),
+            exec: "cat %f".into(),
+            icon: None,
+            comment: Some("Türkçe açıklama metni çok baytlı şğüıöç 48. baytta kesilirse bile panik atmaz!".into()),
+            categories: vec!["Utility".into()],
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("ow_all_apps_cache"), vec![long_tr_app]);
+            d.insert_temp(
+                egui::Id::new(format!("ow_cached_info_{}", sample_str)),
+                crate::backend::open_with::OpenWithInfo {
+                    mime_type: "text/plain".into(),
+                    default_app: None,
+                    apps: vec![],
+                    recommended_apps: vec![],
+                },
+            );
+        });
+
+        let theme = crate::theme::defaults::agnes_tachyon();
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 800.0));
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.05),
+            ..Default::default()
+        }, |c| {
+            crate::ui::open_with::render(c, &theme, &mut state, &sample_str);
+        });
+        let frame1 = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.10),
+            ..Default::default()
+        }, |c| {
+            crate::ui::open_with::render(c, &theme, &mut state, &sample_str);
+        });
+        let row_pos = frame1.shapes.iter().find_map(|cs| {
+            if let egui::epaint::Shape::Text(ts) = &cs.shape {
+                if ts.galley.text().contains("Türkçe Uzun") {
+                    return Some(ts.pos + egui::vec2(24.0, 6.0));
+                }
+            }
+            None
+        }).expect("App row shape bulunmalı");
+
+        for (i, ev_pressed) in [(1, Some(true)), (2, Some(false)), (3, None), (4, None)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1 + i as f64 * 0.03),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(row_pos));
+            if let Some(down) = ev_pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |c| {
+                crate::ui::open_with::render(c, &theme, &mut state, &sample_str);
+            });
+        }
+        let persisted_sel: Option<String> = ctx.data_mut(|d| {
+            d.get_temp::<Option<String>>(egui::Id::new(format!("ow_selected_id_{}", sample_str))).flatten()
+        });
+        assert_eq!(persisted_sel.as_deref(), Some("tr_test_app.desktop"), "Open With seçim sönmemeli, seçili kalmalı!");
+        let _ = std::fs::remove_file(sample);
+    }
+
+    #[test]
+    fn test_53_wayland_drag_card_high_opacity_and_theme_pack_sync() {
+        let _theme_guard = ThemeCfgGuard::acquire();
+        let ctx = egui::Context::default();
+        let theme = crate::theme::defaults::agnes_tachyon();
+
+        // Font atlasını ısıt
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                ui.label("test.txt");
+            });
+        });
+
+        let card = crate::ui::file_grid::build_wayland_drag_card_bgra(
+            &ctx,
+            &theme,
+            &["/tmp/ornek_dosya.txt".into(), "/tmp/ikinci.txt".into()],
+            false,
+        ).expect("Wayland kartı üretilmeli");
+
+        let (w, h, buf) = card;
+        assert!(w >= 130 && h >= 42, "Kart yalnızca boş küçük kutu değil tam rozet boyutunda olmalı: {}x{}", w, h);
+        // Kart merkez pikseli neredeyse tamamen opak olmalı (sadece silik şeffaf görünmemeli!)
+        let mid_idx = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+        assert!(buf[mid_idx + 3] >= 240, "Kart içi yüksek opaklıkta (>=240) olmalı, gerçek: {}", buf[mid_idx + 3]);
+
+        // Agnes Tachyon paketinin kullanıcı/yerel temalarda otomatik hazırlandığını doğrula
+        crate::theme::ensure_external_theme_packs_installed();
+        let list = crate::theme::list_available_themes();
+        assert!(
+            list.iter().any(|m| m.id == "agnes-tachyon" && m.author.contains("SCSS + Lua")),
+            "Agnes Tachyon harici [SCSS + Lua] paketi tema listesinde bulunmalı!"
+        );
+    }
+
+    #[test]
+    fn test_54_opacity_override_persistence_modal_rubberband_block_and_devices_dedup() {
+        use crate::state::{ActivePanel, AppState};
+        use crate::backend::fs_ops::DriveInfo;
+
+        // 1. Settings modalken arkaplanda sürükleme yapılsa bile rubberband ASLA açılmamalı
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 800.0));
+        let mut state = AppState::new();
+        state.panels.active = ActivePanel::Settings;
+        state.nav.current_path = "/tmp".into();
+        let theme = crate::theme::defaults::agnes_tachyon();
+
+        for (step, pressed, pos) in [
+            (0, Some(true), egui::pos2(380.0, 340.0)),
+            (1, None, egui::pos2(540.0, 440.0)),
+            (2, Some(false), egui::pos2(540.0, 440.0)),
+        ] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1 + step as f64 * 0.05),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(d) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: d,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    crate::ui::file_grid::render_tagged(ui, &theme, &mut state, "test_modal_guard");
+                });
+            });
+            assert!(!state.is_rubber_banding, "Settings/modal açıkken rubberband asla açılmamalı!");
+        }
+
+        // 2. Devices view / ve /home aynı NVMe Btrfs aygıtındayken "Dosya Sistemi (/)" iki kez gösterilmemeli
+        let mut dev_state = AppState::new();
+        dev_state.perf_settings.show_system_disks = true;
+        dev_state.sidebar.drives = vec![
+            DriveInfo {
+                device: "/dev/nvme0n1p3".into(),
+                mount_point: "/".into(),
+                total: 1_900_000_000_000,
+                used: 400_000_000_000,
+                available: 1_500_000_000_000,
+                fs_type: "btrfs".into(),
+                name: "Dosya Sistemi (/)".into(),
+            },
+            DriveInfo {
+                device: "/dev/nvme0n1p3".into(),
+                mount_point: "/home".into(),
+                total: 1_900_000_000_000,
+                used: 400_000_000_000,
+                available: 1_500_000_000_000,
+                fs_type: "btrfs".into(),
+                name: "Ana Dizin (/home)".into(),
+            },
+        ];
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let dev_out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::devices_view::render(ui, &theme, &mut dev_state, &tx);
+            });
+        });
+        let mut text_blobs = Vec::new();
+        for clipped in dev_out.shapes {
+            if let egui::epaint::Shape::Text(ts) = clipped.shape {
+                text_blobs.push(ts.galley.text().to_string());
+            }
+        }
+        let sys_fs_count = text_blobs.iter().filter(|s| s.as_str() == "Dosya Sistemi (/)").count();
+        assert_eq!(sys_fs_count, 1, "Dosya Sistemi (/) yalnızca 1 defa görünmeli, 2 defa değil: {:?}", text_blobs);
+
+        // 3. Agnes Tachyon temasında save_active_theme() sonrası hot-reload opaklığı GERİ ALMAMALI!
+        let _theme_guard = ThemeCfgGuard::acquire();
+
+        let mut engine = crate::theme::ThemeEngine::init();
+        engine.switch_to("agnes-tachyon", &ctx);
+        engine.active.effects.window_opacity = 0.55;
+        engine.save_active_theme();
+        engine.tick_hot_reload(&ctx);
+        assert!((engine.active.effects.window_opacity - 0.55).abs() < 0.001, "Hot-reload opaklık slider'ını geri almamalı!");
+        let reloaded = crate::theme::load_theme_by_name("agnes-tachyon").unwrap();
+        assert!((reloaded.effects.window_opacity - 0.55).abs() < 0.001, "Yeniden yüklemede kullanıcı opaklık değeri korunmalı!");
+    }
+
+    #[test]
+    fn test_55_dual_pane_startup_wallpaper_opacity_disk_unmount_and_weekly_sys_deps() {
+        use crate::backend::mounts::BlockDevice;
+        use crate::backend::sys_deps::{
+            build_install_command, check_system_dependencies, parse_distro_from_os_release,
+            should_run_weekly_check_at, DepTier, DistroFamily, SysDepStatus, WEEKLY_INTERVAL_SECS,
+        };
+        use crate::state::{AppState, PaneId, PaneSnapshot, SessionState};
+
+        // 1. Dual Pane session geri yüklemede sağ panel otomatik yükleme işaretlenmeli ve içerik dolmalı
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let right_dir = std::env::temp_dir().join(format!("aex_dp_right_{}", uniq));
+        std::fs::create_dir_all(&right_dir).unwrap();
+        std::fs::write(right_dir.join("sag_panel_dosyasi.txt"), "veri").unwrap();
+
+        let mut dp_state = AppState::new();
+        let sess = SessionState {
+            left_tabs: vec![dp_state.nav.current_path.clone()],
+            left_active_idx: 0,
+            dual_pane: true,
+            right_tabs: Some(vec![right_dir.to_string_lossy().to_string()]),
+            right_active_idx: Some(0),
+            view_mode: None,
+            view_scale: None,
+            media_grid_style: None,
+        };
+        dp_state.restore_from_session_snapshot(&sess);
+
+        assert!(dp_state.dual_pane);
+        let rp = dp_state.right_pane.as_ref().expect("Sağ panel oluşturulmalı");
+        assert!(rp.needs_reload, "Sağ panel açılışta otomatik yüklenmek üzere işaretlenmeli!");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::app::ArchExplorer::load_inactive_pane_directory(&mut dp_state, &tx);
+        let msg = rx.recv_timeout(std::time::Duration::from_secs(3)).expect("Sağ panel dizini arka planda okunmalı");
+        match msg {
+            crate::app::BackendMsg::RightPaneDirectoryLoaded(listing) => {
+                assert!(listing.entries.iter().any(|e| e.name == "sag_panel_dosyasi.txt"), "Sağ panel dosyası açılışta yüklenmeli!");
+            }
+            other => panic!("Beklenmeyen mesaj: {:?}", std::mem::discriminant(&other)),
+        }
+        let _ = std::fs::remove_dir_all(&right_dir);
+
+        // 2. Arka plan (wallpaper_opacity / preview_image_opacity) slider değerleri ThemeOverrides ile korunmalı
+        let _theme_guard = ThemeCfgGuard::acquire();
+        let ctx = egui::Context::default();
+
+        let mut engine = crate::theme::ThemeEngine::init();
+        engine.switch_to("agnes-tachyon", &ctx);
+        engine.active.assets.wallpaper_opacity = 0.62;
+        engine.active.assets.preview_image_opacity = 0.25;
+        engine.save_active_theme();
+        let loaded_again = crate::theme::load_theme_by_name("agnes-tachyon").unwrap();
+        assert!((loaded_again.assets.wallpaper_opacity - 0.62).abs() < 0.001, "Wallpaper opacity korunmalı!");
+        assert!((loaded_again.assets.preview_image_opacity - 0.25).abs() < 0.001, "Preview art opacity korunmalı!");
+        drop(_theme_guard);
+
+        // 3. Dahili bağlı Windows/veri diskleri de USB gibi unmount & rename edilebilir olmalı (kök / hariç)
+        let win_c = BlockDevice {
+            name: "nvme1n1p3".into(),
+            device: "/dev/nvme1n1p3".into(),
+            size: "353.5G".into(),
+            fs_type: "ntfs".into(),
+            label: "".into(),
+            model: "WD PC SN560".into(),
+            part_label: "Basic data partition".into(),
+            is_system: false,
+            mount_point: Some("/run/media/Yerel_Disk_3535_GB".into()),
+            is_mounted: true,
+            is_windows: true,
+            uuid: "TEST-UUID".into(),
+            is_removable: false,
+        };
+        assert!(win_c.is_user_unmountable(), "Bağlı Windows/NTFS diski de çıkarılabilir (unmount) olmalı!");
+        assert!(win_c.can_rename_label(), "Windows/NTFS diski yeniden adlandırılabilir olmalı!");
+
+        let root_dev = BlockDevice {
+            name: "nvme0n1p3".into(),
+            device: "/dev/nvme0n1p3".into(),
+            size: "1.8T".into(),
+            fs_type: "btrfs".into(),
+            label: "".into(),
+            model: "KINGSTON".into(),
+            part_label: "".into(),
+            is_system: true,
+            mount_point: Some("/".into()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "ROOT-UUID".into(),
+            is_removable: false,
+        };
+        assert!(!root_dev.is_user_unmountable(), "Kök / dosya sistemi unmount edilememeli!");
+        assert!(!root_dev.can_rename_label(), "Kök / dosya sistemi rename korumasında olmalı!");
+
+        // 4. Haftalık Arch/Debian paket denetimi (os-release, 7 gün aralığı, kurulum komutu)
+        assert_eq!(parse_distro_from_os_release("ID=arch\nPRETTY_NAME=\"Arch Linux\"").0, DistroFamily::Arch);
+        assert_eq!(parse_distro_from_os_release("ID=cachyos\nID_LIKE=arch").0, DistroFamily::Arch);
+        assert_eq!(parse_distro_from_os_release("ID=ubuntu\nID_LIKE=debian").0, DistroFamily::Debian);
+        assert_eq!(parse_distro_from_os_release("ID=debian").0, DistroFamily::Debian);
+
+        assert!(should_run_weekly_check_at(10_000_000, None));
+        assert!(!should_run_weekly_check_at(10_000_000, Some(10_000_000 - WEEKLY_INTERVAL_SECS + 60)));
+        assert!(should_run_weekly_check_at(10_000_000, Some(10_000_000 - WEEKLY_INTERVAL_SECS)));
+
+        let dummy_miss = SysDepStatus {
+            id: "7zip".into(),
+            purpose: "Arşiv".into(),
+            package_name: "7zip".into(),
+            binaries: vec!["7z".into()],
+            tier: DepTier::Recommended,
+            installed: false,
+        };
+        assert_eq!(
+            build_install_command(DistroFamily::Arch, &[&dummy_miss]).as_deref(),
+            Some("sudo pacman -S --needed 7zip")
+        );
+        assert_eq!(
+            build_install_command(DistroFamily::Debian, &[&dummy_miss]).as_deref(),
+            Some("sudo apt update && sudo apt install -y 7zip")
+        );
+        let live_report = check_system_dependencies(false);
+        assert!(!live_report.items.is_empty());
+        let _ = (PaneId::Left, PaneSnapshot::from_state(&dp_state, PaneId::Right));
     }
 }

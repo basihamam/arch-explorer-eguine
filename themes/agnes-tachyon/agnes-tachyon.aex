@@ -1,0 +1,52 @@
+[meta]
+name        = "Agnes Tachyon"
+author      = "Tachyon Lab"
+version     = "2.1.0"
+description = "Crimson test-tube, amber sweater & cyan lab vials theme with real artwork & transparent 3D Chibi GIF"
+
+[colors]
+bg_base        = "#0f0d16"
+bg_mantle      = "#0a0910"
+bg_crust       = "#06050a"
+bg_surface0    = "#1a1726"
+bg_surface1    = "#252136"
+bg_surface2    = "#352f4d"
+accent         = "#2de2cf"
+accent_dim     = "#f4b860"
+accent_glow    = "#2de2cf34"
+text_primary   = "#f5f2f8"
+text_secondary = "#bab2cc"
+text_hint      = "#7a7191"
+text_disabled  = "#464059"
+success        = "#2de2cf"
+warning        = "#f4b860"
+danger         = "#ff4d6d"
+info           = "#c77dff"
+border         = "#2c2640"
+border_focus   = "#2de2cf"
+
+[effects]
+window_opacity  = 0.88
+sidebar_opacity = 0.84
+panel_opacity   = 0.90
+card_opacity    = 0.85
+toolbar_opacity = 0.84
+blur_radius     = 18
+glass_panels    = true
+
+[assets]
+wallpaper              = "assets/wallpaper.jpg"
+wallpaper_opacity      = 0.30
+wallpaper_tint         = "#0b0912"
+wallpaper_tint_opacity = 0.52
+wallpaper_fit          = "cover"
+sidebar_image          = "assets/sidebar_potion.jpg"
+sidebar_image_opacity  = 0.22
+preview_image          = "assets/sidebar_potion.jpg"
+preview_image_opacity  = 0.12
+mascot_gif             = "assets/tachyon_pulse.gif"
+mascot_position        = "bottom-right"
+mascot_size            = 136.0
+mascot_opacity         = 0.94
+mascot_frame           = false
+banner_image           = "banner.jpg"

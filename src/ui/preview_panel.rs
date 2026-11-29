@@ -2,7 +2,7 @@
 // Dosya önizleme — text, image (base64/svg/gif), dir info, binary hex, disk summary
 use egui::*;
 use egui::load::SizedTexture;
-use crate::backend::preview::{get_file_preview, FilePreview};
+use crate::backend::preview::FilePreview;
 use crate::theme::types::AexTheme;
 use crate::state::AppState;
 use super::{icon, human_size};
@@ -14,8 +14,9 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    // Sidebar/Content sol border
+    // Sidebar/Content sol border & isteğe bağlı önizleme tematik görseli
     let rect = ui.available_rect_before_wrap();
+    crate::ui::theme_assets::render_preview_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
     ui.painter().vline(
         rect.left(),
         rect.top()..=rect.bottom(),
@@ -32,7 +33,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
         ui.spacing_mut().scroll.handle_min_length = 28.0;
         ui.set_max_width(ui.available_width());
         egui::ScrollArea::both()
-            .id_source("preview_panel_main_scroll")
+            .id_salt("preview_panel_main_scroll")
             .auto_shrink([false; 2])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
@@ -97,6 +98,8 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                         if let Some(ref lp) = last_path {
                             d.remove::<GifCache>(Id::new(format!("gif_cache_{}", lp)));
                             d.remove::<std::time::Instant>(Id::new(format!("gif_start_{}", lp)));
+                            d.remove::<bool>(Id::new(format!("gif_req_loading_{}", lp)));
+                            d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
                         }
                         d.insert_temp(tex_path_id, path.clone());
                         d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
@@ -104,20 +107,21 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                     });
                 }
 
-                // 1. Cache kontrolü
-                let cached_opt = state.preview_cache.get(&path).cloned();
-                if let Some(cached_res) = cached_opt {
+                // 1. Cache kontrolü — yüksek boyutlu image_rgba bellek kopyalamamak için geçici çıkarıp geri koy
+                if let Some(cached_res) = state.preview_cache.remove(&path) {
                     match cached_res {
                         Ok(preview) => {
                             render_preview(ui, t, &path, &preview, state);
+                            if !state.preview_cache.contains_key(&path) {
+                                state.preview_cache.insert(path, Ok(preview));
+                            }
                             return;
                         }
                         Err(e) => {
                             // Eğer önbellekte hata varsa ama dosya diskte MEVCUT ise:
-                            // Bu eski/bayat bir hatadır (örneğin dosya taşınırken veya transfer tamamlanmadan
-                            // önce istendiğinde kaydedilmiş hata). Önbellekten temizle ve yeniden yükle!
+                            // Bu eski/bayat bir hatadır; önbellekten temizle ve yeniden yükle!
                             if std::path::Path::new(&path).exists() {
-                                state.preview_cache.remove(&path);
+                                // Silinmiş olarak bırak, altta yeniden yüklenecek
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -141,8 +145,9 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                                 );
                                 ui.add_space(sp.sm);
                                 if ui.button("⟳ Tekrar Dene").clicked() {
-                                    state.preview_cache.remove(&path);
                                     ui.ctx().request_repaint();
+                                } else {
+                                    state.preview_cache.insert(path, Err(e));
                                 }
                                 return;
                             }
@@ -795,7 +800,11 @@ fn render_gif(ui: &mut Ui, t: &AexTheme, path: &str) {
         .size(t.typography.size_xs)
     );
 
-    ui.ctx().request_repaint();
+    let wait_ms = acc.saturating_sub(elapsed_ms).clamp(16, 200);
+    let win_focused = ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    if win_focused {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
+    }
 }
 
 // ── Text ──────────────────────────────────────────────────────────────────────
@@ -843,7 +852,7 @@ fn render_text(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
         .show(ui, |ui| {
             ui.set_max_width(max_w);
             egui::ScrollArea::vertical()
-                .id_source("preview_text_scroll_inner")
+                .id_salt("preview_text_scroll_inner")
                 .max_height(avail_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1051,14 +1060,13 @@ fn render_video_sorcerer(
     let mut frame_drawn = false;
 
     if is_playing {
-        let frame_opt = if let Ok(lock) = state.media_player.latest_frame.lock() {
-            lock.as_ref().map(|f| (f.data.clone(), f.width, f.height))
-        } else {
-            None
-        };
+        let color_img_opt = state.media_player.latest_frame.lock().ok().and_then(|lock| {
+            lock.as_ref()
+                .map(|f| egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.data))
+        });
 
-        if let Some((raw, fw, fh)) = frame_opt {
-            let color_img = egui::ColorImage::from_rgba_unmultiplied([fw, fh], &raw);
+        if let Some(color_img) = color_img_opt {
+            let [fw, fh] = color_img.size;
             let tex_id = egui::Id::new("live_video_tex_cache");
             let mut tex: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(tex_id));
             let tex_handle = match tex.as_mut() {
@@ -1089,16 +1097,16 @@ fn render_video_sorcerer(
     }
 
     if !frame_drawn {
-        // Render poster thumbnail if available
+        // Render poster thumbnail if available (single-slot cache keyed by path to prevent GPU VRAM bloat)
         if let Some((ref raw, w, h)) = preview.image_rgba {
-            let poster_id = egui::Id::new(format!("vid_poster_{}", path));
-            let mut tex: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(poster_id));
-            let tex_handle = match tex.as_mut() {
-                Some(existing) => existing.clone(),
-                None => {
+            let poster_id = egui::Id::new("preview_vid_poster_handle");
+            let cached: Option<(String, egui::TextureHandle)> = ui.ctx().data_mut(|d| d.get_temp(poster_id));
+            let tex_handle = match cached {
+                Some((cached_path, existing)) if cached_path == path => existing,
+                _ => {
                     let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], raw);
                     let created = ui.ctx().load_texture("vid_poster", color_img, egui::TextureOptions::LINEAR);
-                    ui.ctx().data_mut(|d| d.insert_temp(poster_id, created.clone()));
+                    ui.ctx().data_mut(|d| d.insert_temp(poster_id, (path.to_string(), created.clone())));
                     created
                 }
             };
@@ -1485,20 +1493,24 @@ fn render_audio_sorcerer(
         ui.horizontal(|ui| {
             let cover_size = Vec2::splat(68.0);
             if let Some((ref raw, w, h)) = preview.image_rgba {
-                let tex_id = egui::Id::new(format!("audio_cover_{}", path));
-                let cover_handle = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id)).unwrap_or_else(|| {
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        raw,
-                    );
-                    let handle = ui.ctx().load_texture(
-                        format!("audio_cover_{}", path),
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    ui.ctx().data_mut(|d| d.insert_temp(tex_id, handle.clone()));
-                    handle
-                });
+                let tex_id = egui::Id::new("preview_audio_cover_handle");
+                let cached: Option<(String, egui::TextureHandle)> = ui.ctx().data_mut(|d| d.get_temp(tex_id));
+                let cover_handle = match cached {
+                    Some((cached_path, existing)) if cached_path == path => existing,
+                    _ => {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            raw,
+                        );
+                        let handle = ui.ctx().load_texture(
+                            "audio_cover",
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.ctx().data_mut(|d| d.insert_temp(tex_id, (path.to_string(), handle.clone())));
+                        handle
+                    }
+                };
 
                 let (cover_rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
                 // Albüm kapağını yuvarlak köşeli çiz
@@ -2058,7 +2070,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut state = AppState::new();
                 let theme = AexTheme::default();
-                let mut dummy_preview = FilePreview {
+                let dummy_preview = FilePreview {
                     kind: "video".into(),
                     mime_type: "video/mp4".into(),
                     size: 15_000_000,

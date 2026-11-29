@@ -18,7 +18,7 @@ pub fn render(
     ctx: &Context,
     t: &AexTheme,
     state: &mut AppState,
-    tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
+    _tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
     _rt: &tokio::runtime::Runtime,
 ) {
     let Some(ref cm) = state.panels.context_menu.clone() else { return };
@@ -364,8 +364,19 @@ pub fn render(
                                         ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
                                     }
 
-                                    // User commands
-                                    let cmds = crate::backend::commands::load_user_commands();
+                                    // User commands (2sn TTL önbellekten oku — her karede disk TOML parse etme)
+                                    let cmds_cache_id = egui::Id::new("ctx_user_cmds_cache");
+                                    let cmds: Vec<crate::backend::commands::UserCommand> = ui.ctx().data_mut(|d| {
+                                        let cached: Option<(std::time::Instant, Vec<crate::backend::commands::UserCommand>)> = d.get_temp(cmds_cache_id);
+                                        if let Some((ts, loaded)) = cached {
+                                            if ts.elapsed().as_secs() < 2 {
+                                                return loaded;
+                                            }
+                                        }
+                                        let loaded = crate::backend::commands::load_user_commands();
+                                        d.insert_temp(cmds_cache_id, (std::time::Instant::now(), loaded.clone()));
+                                        loaded
+                                    });
                                     let ctx_cmds: Vec<_> = cmds.iter().filter(|c| c.show_in_context_menu).collect();
                                     if !ctx_cmds.is_empty() {
                                         ctx_sep(ui, t);
@@ -754,7 +765,6 @@ fn ctx_item_colored(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shor
 
 fn ctx_item_disabled(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shortcut: Option<&str>) -> Response {
     let c  = &t.colors;
-    let s  = &t.shape;
     let h  = t.context_menu.item_height;
     let w  = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());

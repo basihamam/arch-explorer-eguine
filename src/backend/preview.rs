@@ -1,7 +1,6 @@
 // preview.rs — Dosya önizleme
 // image → base64, text → ilk 100 satır, video/audio → ffprobe, binary → hex dump
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -55,7 +54,7 @@ pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
 
     let p = PathBuf::from(&path);
 
-    let (meta_is_dir, meta_size, is_special) = if p.exists() {
+    let (meta_is_dir, meta_size, _is_special) = if p.exists() {
         if let Ok(meta) = fs::symlink_metadata(&p) {
             #[cfg(unix)]
             {

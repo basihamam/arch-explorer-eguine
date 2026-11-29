@@ -352,6 +352,113 @@ pub fn cache_entry_count() -> usize {
         .map(|d| d.count()).unwrap_or(0)
 }
 
+/// Önceden önbelleğe alınmış veya <=2MB küçük görselden hızlıca thumbnail okur (UI thread'ini bloklamaz).
+pub fn load_cached_or_small_thumb(path: &Path, tw: u32, th: u32) -> Option<image::RgbaImage> {
+    let cached_dst = thumb_path(path, ThumbQuality::Low);
+    if cached_dst.exists() {
+        if let Ok(jpeg) = std::fs::read(&cached_dst) {
+            if let Ok(dyn_img) = image::load_from_memory(&jpeg) {
+                return Some(
+                    dyn_img
+                        .resize_to_fill(tw, th, image::imageops::FilterType::Triangle)
+                        .to_rgba8(),
+                );
+            }
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let file_len = path.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+    if file_len <= 2 * 1024 * 1024
+        && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico")
+    {
+        if let Ok(dyn_img) = image::open(path) {
+            return Some(
+                dyn_img
+                    .resize_to_fill(tw, th, image::imageops::FilterType::Triangle)
+                    .to_rgba8(),
+            );
+        }
+    }
+    None
+}
+
+/// Premultiplied BGRA8888 tamponuna tek piksel alfa harmanlar (Wayland Argb8888 uyumlu).
+#[inline]
+pub fn blend_bgra_pixel(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 || x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = (y as usize * w + x as usize) * 4;
+    if idx + 3 >= buf.len() {
+        return;
+    }
+    let sa = a as f32 / 255.0;
+    let inv = 1.0 - sa;
+    let db = buf[idx] as f32;
+    let dg = buf[idx + 1] as f32;
+    let dr = buf[idx + 2] as f32;
+    let da = buf[idx + 3] as f32;
+    buf[idx] = (b as f32 * sa + db * inv).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 1] = (g as f32 * sa + dg * inv).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 2] = (r as f32 * sa + dr * inv).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 3] = (255.0 * sa + da * inv).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Premultiplied BGRA8888 tamponuna yumuşatılmış kenarlı (anti-aliased) yuvarlatılmış dikdörtgen çizer.
+pub fn draw_rounded_rect_bgra(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    fill: [u8; 4],
+    border: Option<([u8; 4], f32)>,
+) {
+    let min_x = (x0.floor() as i32).max(0);
+    let max_x = ((x0 + rw).ceil() as i32).min(w as i32);
+    let min_y = (y0.floor() as i32).max(0);
+    let max_y = ((y0 + rh).ceil() as i32).min(h as i32);
+    let half_w = rw * 0.5;
+    let half_h = rh * 0.5;
+    let cx = x0 + half_w;
+    let cy = y0 + half_h;
+    let r = radius.min(half_w).min(half_h);
+
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let pxf = px as f32 + 0.5;
+            let pyf = py as f32 + 0.5;
+            let qx = (pxf - cx).abs() - (half_w - r);
+            let qy = (pyf - cy).abs() - (half_h - r);
+            let dx = qx.max(0.0);
+            let dy = qy.max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt() + qx.max(qy).min(0.0) - r;
+            let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            if fill[3] > 0 {
+                let fa = (fill[3] as f32 * outer_cov).round() as u8;
+                blend_bgra_pixel(buf, w, h, px, py, fill[0], fill[1], fill[2], fa);
+            }
+            if let Some((bcol, bw)) = border {
+                if dist > -bw {
+                    let inner_cov = (dist + bw + 0.5).clamp(0.0, 1.0);
+                    let ba = (bcol[3] as f32 * outer_cov * inner_cov).round() as u8;
+                    blend_bgra_pixel(buf, w, h, px, py, bcol[0], bcol[1], bcol[2], ba);
+                }
+            }
+        }
+    }
+}
+
 /// Wayland Drag & Drop için dosyanın gerçek thumbnail'ini veya şık simgesini 64x64 BGRA olarak üretir
 pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>)> {
     if paths.is_empty() { return None; }
@@ -361,21 +468,7 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
     const W: usize = 64;
     const H: usize = 64;
 
-    // 1. Önce görsel veya video önbelleğindeki thumbnail'i dene
-    let mut loaded_img: Option<image::RgbaImage> = None;
-    if let Some(jpeg) = get_thumbnail(first, ThumbQuality::Low) {
-        if let Ok(dyn_img) = image::load_from_memory(&jpeg) {
-            loaded_img = Some(crop_to_fill(dyn_img, W as u32, H as u32).to_rgba8());
-        }
-    }
-    if loaded_img.is_none() {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") {
-            if let Ok(dyn_img) = image::open(path) {
-                loaded_img = Some(crop_to_fill(dyn_img, W as u32, H as u32).to_rgba8());
-            }
-        }
-    }
+    let loaded_img = load_cached_or_small_thumb(path, W as u32, H as u32);
 
     let is_dir = path.is_dir();
     let mut bgra = vec![0u8; W * H * 4];
@@ -399,7 +492,7 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
                     bgra[idx] = 255;     // B
                     bgra[idx + 1] = 140; // G
                     bgra[idx + 2] = 160; // R
-                    bgra[idx + 3] = 240; // A
+                    bgra[idx + 3] = 255; // A
                     continue;
                 }
 
@@ -412,11 +505,11 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
             }
         }
     } else {
-        // Görsel olmayan dosyalar için şık neon dosya/klasör kartı
+        // Görsel olmayan dosyalar için net, premultiplied koyu temalı dosya/klasör kartı
         let (base_b, base_g, base_r) = if is_dir {
-            (40, 180, 240) // Amber klasör sarısı
+            (40u8, 180u8, 240u8) // Amber klasör sarısı
         } else {
-            (240, 100, 130) // Şık mor-mavi belge tonu
+            (240u8, 140u8, 120u8) // Canlı mavi-gökyüzü belge tonu
         };
 
         for y in 0..H {
@@ -434,20 +527,29 @@ pub fn generate_drag_preview_bgra(paths: &[String]) -> Option<(u32, u32, Vec<u8>
                     bgra[idx + 1] = base_g;
                     bgra[idx + 2] = base_r;
                     bgra[idx + 3] = 255;
-                } else if is_dir && y >= 14 && y <= 18 && x >= 8 && x <= 28 {
-                    // Klasör kapağı sekmesi
-                    bgra[idx] = base_b;
-                    bgra[idx + 1] = base_g;
-                    bgra[idx + 2] = base_r;
-                    bgra[idx + 3] = 230;
                 } else {
-                    // Yarı saydam gövde
-                    bgra[idx] = (base_b as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 1] = (base_g as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 2] = (base_r as f32 * 0.25) as u8 + 15;
-                    bgra[idx + 3] = 230;
+                    // Belirgin opak koyu kart gövdesi (alpha=246)
+                    let a = 246u8;
+                    let r = 18u8;
+                    let g = 22u8;
+                    let b = 34u8;
+                    let fa = a as f32 / 255.0;
+                    bgra[idx] = (b as f32 * fa) as u8;
+                    bgra[idx + 1] = (g as f32 * fa) as u8;
+                    bgra[idx + 2] = (r as f32 * fa) as u8;
+                    bgra[idx + 3] = a;
                 }
             }
+        }
+        // Ortada belirgin vektör klasör veya belge simgesi
+        if is_dir {
+            draw_rounded_rect_bgra(&mut bgra, W, H, 14.0, 17.0, 16.0, 8.0, 2.5, [240, 180, 40, 255], None);
+            draw_rounded_rect_bgra(&mut bgra, W, H, 14.0, 21.0, 36.0, 25.0, 4.0, [240, 180, 40, 255], None);
+        } else {
+            draw_rounded_rect_bgra(&mut bgra, W, H, 18.0, 13.0, 28.0, 36.0, 3.5, [235, 240, 250, 255], Some(([base_r, base_g, base_b, 255], 1.5)));
+            draw_rounded_rect_bgra(&mut bgra, W, H, 23.0, 23.0, 18.0, 2.5, 1.0, [base_r, base_g, base_b, 255], None);
+            draw_rounded_rect_bgra(&mut bgra, W, H, 23.0, 30.0, 14.0, 2.5, 1.0, [130, 145, 175, 255], None);
+            draw_rounded_rect_bgra(&mut bgra, W, H, 23.0, 37.0, 16.0, 2.5, 1.0, [130, 145, 175, 255], None);
         }
     }
 

@@ -30,8 +30,18 @@ fn try_forward_to_existing_instance(target_path: &str, new_window: bool) -> bool
     }
 
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(350)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(450)));
         let prefix = if new_window { "WINDOW" } else { "TAB" };
         if writeln!(stream, "{} {}", prefix, target_path).is_ok() {
+            let mut ack = [0u8; 16];
+            if let Ok(n) = std::io::Read::read(&mut stream, &mut ack) {
+                let resp = String::from_utf8_lossy(&ack[..n]);
+                if resp.trim() == "STALLED" {
+                    log::warn!("Mevcut Arch Explorer yanıt vermiyor (STALLED) — bağımsız pencere açılıyor");
+                    return false;
+                }
+            }
             log::info!("Mevcut Arch Explorer sürecine yol iletildi (new_window={}): {}", new_window, target_path);
             return true;
         }
@@ -104,6 +114,17 @@ fn main() -> eframe::Result<()> {
             .with_app_id("arch-explorer"),   // Hyprland windowrulev2 için
 
         renderer: eframe::Renderer::Wgpu,
+
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            // AutoNoVsync (Mailbox / Immediate fallback) prevents Wayland/Hyprland unmapped-workspace swapchain stalls
+            present_mode: if std::env::var("ARCH_EXPLORER_VSYNC").as_deref() == Ok("1") {
+                eframe::wgpu::PresentMode::AutoVsync
+            } else {
+                eframe::wgpu::PresentMode::AutoNoVsync
+            },
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        },
 
         // Persistent egui state (panel boyutları, scroll pozisyonları vs)
         persist_window: true,

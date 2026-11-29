@@ -3,7 +3,7 @@
 use egui::*;
 use crate::theme::types::AexTheme;
 use crate::state::AppState;
-use crate::backend::commands::{UserCommand, load_user_commands, save_user_command, run_user_command};
+use crate::backend::commands::{UserCommand, load_user_commands, save_user_command};
 use super::icon;
 
 #[derive(Clone, PartialEq)]
@@ -171,7 +171,7 @@ fn tab_list(ui: &mut Ui, t: &AexTheme, state: &mut AppState, ps: &mut CmdPanelSt
         egui::Frame { fill: c.bg_crust(), rounding: Rounding::same(s.radius_sm),
             inner_margin: Margin::same(sp.sm), ..Default::default() }
         .show(ui, |ui| {
-            ui.set_width(f32::INFINITY);
+            ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
                 ui.label(RichText::new(out).color(color).size(t.typography.size_xs).monospace());
             });
@@ -188,7 +188,7 @@ fn tab_list(ui: &mut Ui, t: &AexTheme, state: &mut AppState, ps: &mut CmdPanelSt
             egui::Frame { fill: c.bg_surface0(), rounding: Rounding::same(s.radius_md),
                 inner_margin: Margin::same(sp.sm), ..Default::default() }
             .show(ui, |ui| {
-                ui.set_width(f32::INFINITY);
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     // Icon
                     ui.label(RichText::new(icon(t, &cmd.icon)).color(c.accent()).size(16.0));
@@ -376,9 +376,27 @@ mod tests {
         let theme = AexTheme::default();
         let mut state = AppState::new();
         state.panels.open_commands();
-        let _ = ctx.run(Default::default(), |ctx| {
-            render(ctx, &theme, &mut state);
-        });
+        let mut ps = CmdPanelState::new();
+        ps.commands = vec![UserCommand {
+            id: "test_cmd_1".into(),
+            name: "Test".into(),
+            description: "Desc".into(),
+            exec: "echo hi".into(),
+            icon: "terminal".into(),
+            show_in_context_menu: true,
+            show_in_toolbar: false,
+            shortcut: None,
+            working_dir: None,
+            terminal: false,
+            category: "tools".into(),
+        }];
+        ps.last_output = Some((true, "hi".into()));
+        ctx.data_mut(|d| d.insert_temp(Id::new("cmd_panel_state"), ps));
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                render(ctx, &theme, &mut state);
+            });
+        }
     }
 }
 

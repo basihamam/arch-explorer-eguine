@@ -41,7 +41,6 @@ pub fn render_bottom_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppSt
 
 fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let c  = &t.colors;
-    let s  = &t.shape;
     let sp = &t.spacing;
     let bar_rect = ui.max_rect();
 

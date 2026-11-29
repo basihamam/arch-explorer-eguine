@@ -205,9 +205,12 @@ pub struct ListViewColumns {
     pub show_modified: bool,
     #[serde(default = "default_col_order")]
     pub order: Vec<String>,
-    /// Ad sütununun minimum genişliği (sürükleyerek ayarlanır)
+    /// Ad sütununun minimum veya sabitlenmiş genişliği (sürükleyerek ayarlanır)
     #[serde(default = "default_name_col_min_w")]
     pub name_col_min_w: f32,
+    /// Kullanıcı Ad/sütun ayıracını sürüklediğinde Ad sütun genişliğini sabitler (1:1 sürükleme için)
+    #[serde(default)]
+    pub name_col_locked: bool,
 }
 
 fn default_type_w() -> f32 { 90.0 }
@@ -238,6 +241,7 @@ impl Default for ListViewColumns {
             show_modified: true,
             order: default_col_order(),
             name_col_min_w: 140.0,
+            name_col_locked: false,
         }
     }
 }
@@ -305,6 +309,8 @@ pub fn save_list_columns_to_disk(cfg: &ListViewColumns) {
 
 // ── Performance & Memory Optimization Settings ───────────────────────────────
 
+fn default_true() -> bool { true }
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PerfSettings {
     /// Limit background thumbnail generation in huge folders (e.g. max 500 active textures)
@@ -313,6 +319,15 @@ pub struct PerfSettings {
     pub fast_directory_load: bool,
     /// Low memory mode: unload offscreen textures immediately
     pub low_memory_mode: bool,
+    /// Animate all GIFs in the grid without an LRU cap (can be disabled to save RAM/VRAM)
+    #[serde(default = "default_true")]
+    pub animate_grid_gifs: bool,
+    /// Kenar çubuğu ve cihaz görünümünde sistem disklerini (/, Linux OS) göster
+    #[serde(default = "default_true")]
+    pub show_system_disks: bool,
+    /// Gizli/ayrılmış tüm disk bölümlerini (/boot, EFI, Swap, MSR vb.) göster
+    #[serde(default)]
+    pub show_all_disks: bool,
 }
 
 impl Default for PerfSettings {
@@ -321,6 +336,9 @@ impl Default for PerfSettings {
             max_cached_textures: 300,
             fast_directory_load: true,
             low_memory_mode: false,
+            animate_grid_gifs: true,
+            show_system_disks: true,
+            show_all_disks: false,
         }
     }
 }
@@ -1032,6 +1050,13 @@ pub struct SearchState {
     pub query: String,
     pub is_focused: bool,
     pub request_focus: bool,
+    pub filters_open: bool,
+    pub include_hidden: bool,
+    pub include_trash: bool,
+    pub recursive: bool,
+    pub case_sensitive: bool,
+    pub search_in_path: bool,
+    pub type_filter: crate::backend::fs_ops::SearchTypeFilter,
 }
 
 impl SearchState {
@@ -1041,7 +1066,35 @@ impl SearchState {
             query: String::new(),
             is_focused: false,
             request_focus: false,
+            filters_open: false,
+            include_hidden: false,
+            include_trash: false,
+            recursive: true,
+            case_sensitive: false,
+            search_in_path: false,
+            type_filter: crate::backend::fs_ops::SearchTypeFilter::All,
         }
+    }
+
+    pub fn options(&self) -> crate::backend::fs_ops::SearchOptions {
+        crate::backend::fs_ops::SearchOptions {
+            include_hidden: self.include_hidden,
+            include_trash: self.include_trash,
+            recursive: self.recursive,
+            case_sensitive: self.case_sensitive,
+            search_in_path: self.search_in_path,
+            type_filter: self.type_filter,
+            max_depth: 10,
+        }
+    }
+
+    pub fn has_custom_filters(&self) -> bool {
+        self.include_hidden
+            || self.include_trash
+            || !self.recursive
+            || self.case_sensitive
+            || self.search_in_path
+            || self.type_filter != crate::backend::fs_ops::SearchTypeFilter::All
     }
 
     pub fn clear(&mut self) {
@@ -1049,6 +1102,7 @@ impl SearchState {
         self.query.clear();
         self.is_focused = false;
         self.request_focus = false;
+        self.filters_open = false;
     }
 }
 
@@ -1656,6 +1710,23 @@ pub struct AppState {
     pub pending_transfer: Option<TransferRequest>,
     pub last_action: Option<String>,
     pub pending_new_window: Option<Option<String>>,
+    pub disk_rename_dialog: Option<DiskRenameDialogState>,
+    pub disk_properties_dialog: Option<crate::backend::mounts::BlockDevice>,
+    pub sys_deps_report: Option<crate::backend::sys_deps::SysDepsReport>,
+    pub show_sys_deps_modal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiskRenameDialogState {
+    pub device: String,
+    pub fs_type: String,
+    pub current_name: String,
+    pub input_label: String,
+    pub is_mounted: bool,
+    pub password_buf: String,
+    pub needs_password: bool,
+    pub error: Option<String>,
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1856,6 +1927,10 @@ impl AppState {
             pending_transfer:         None,
             last_action:              None,
             pending_new_window:       None,
+            disk_rename_dialog:       None,
+            disk_properties_dialog:   None,
+            sys_deps_report:          None,
+            show_sys_deps_modal:      false,
         };
 
         let init_path = app_state.nav.current_path.clone();
@@ -1888,6 +1963,7 @@ impl AppState {
                 let mut right_snap = PaneSnapshot::from_state(&app_state, PaneId::Right);
                 right_snap.tabs = right_tabs;
                 right_snap.nav = NavigationState::with_path(right_snap.tabs.active().path.clone());
+                right_snap.needs_reload = true;
                 app_state.right_pane = Some(right_snap);
                 app_state.dual_pane = true;
             }
@@ -1975,6 +2051,7 @@ impl AppState {
             let mut right_snap = PaneSnapshot::from_state(self, PaneId::Right);
             right_snap.tabs = right_tabs;
             right_snap.nav = NavigationState::with_path(right_snap.tabs.active().path.clone());
+            right_snap.needs_reload = true;
             self.right_pane = Some(right_snap);
             self.dual_pane = true;
         } else {
@@ -2508,6 +2585,50 @@ impl AppState {
         }
     }
 
+    /// Önizleme önbelleğine bellek/adet bütçesini koruyarak kayıt ekler (maks 24 kayıt ve 64 MB ham RGBA).
+    pub fn insert_preview_cache(
+        &mut self,
+        path: String,
+        result: Result<crate::backend::preview::FilePreview, String>,
+    ) {
+        const MAX_PREVIEW_ENTRIES: usize = 24;
+        const MAX_PREVIEW_RGBA_BYTES: usize = 64 * 1024 * 1024;
+
+        let rgba_bytes = |res: &Result<crate::backend::preview::FilePreview, String>| -> usize {
+            res.as_ref()
+                .ok()
+                .and_then(|p| p.image_rgba.as_ref().map(|(buf, _, _)| buf.len()))
+                .unwrap_or(0)
+        };
+
+        self.preview_cache.remove(&path);
+        let new_bytes = rgba_bytes(&result);
+
+        let mut total_bytes: usize = self.preview_cache.values().map(rgba_bytes).sum();
+        while self.preview_cache.len() >= MAX_PREVIEW_ENTRIES
+            || (new_bytes > 0 && total_bytes + new_bytes > MAX_PREVIEW_RGBA_BYTES && !self.preview_cache.is_empty())
+        {
+            // Önce yüksek bellek kaplayan görsel buffer'larını boşalt, yoksa sıradan çıkar
+            let heavy_key = self
+                .preview_cache
+                .iter()
+                .filter(|(_, v)| rgba_bytes(v) > 0)
+                .max_by_key(|(_, v)| rgba_bytes(v))
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.preview_cache.keys().next().cloned());
+
+            if let Some(k) = heavy_key {
+                if let Some(removed) = self.preview_cache.remove(&k) {
+                    total_bytes = total_bytes.saturating_sub(rgba_bytes(&removed));
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.preview_cache.insert(path, result);
+    }
+
     pub fn set_view_mode_for_current_dir(&mut self, mode: ViewMode) {
         self.view_mode = mode.clone();
         self.tabs.active_mut().view_mode = Some(mode.clone());
@@ -2716,7 +2837,7 @@ impl AppState {
                             self.refresh();
                         }
                     }
-                } else if let Err(e) = crate::backend::clipboard::tracked_rename(old_path.clone(), new_path.clone()) {
+                } else if let Err(_e) = crate::backend::clipboard::tracked_rename(old_path.clone(), new_path.clone()) {
                     // Try fallback fs_ops
                     if let Err(e2) = crate::backend::fs_ops::rename_item(old_path.clone(), new_path) {
                         self.notify.error(format!("Yeniden adlandırma hatası: {}", e2));
@@ -3636,13 +3757,16 @@ mod tests {
         assert_eq!(default_cfg.max_cached_textures, 300);
         assert!(default_cfg.fast_directory_load);
         assert!(!default_cfg.low_memory_mode);
+        assert!(default_cfg.animate_grid_gifs);
 
         let mut modified = default_cfg.clone();
         modified.low_memory_mode = true;
+        modified.animate_grid_gifs = false;
         save_perf_settings_to_disk(&modified);
 
         let loaded = load_perf_settings();
         assert!(loaded.low_memory_mode);
+        assert!(!loaded.animate_grid_gifs);
         assert_eq!(loaded.max_cached_textures, 300);
 
         // Reset to default

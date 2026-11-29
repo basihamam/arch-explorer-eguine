@@ -2,11 +2,81 @@
 // AEX Theme Engine — load, parse, merge with defaults, export to egui::Style
 
 pub mod types;
+pub mod external_style;
 
 pub use types::AexTheme;
 
 use std::path::{Path, PathBuf};
 use std::fs;
+use std::time::SystemTime;
+use serde::{Deserialize, Serialize};
+
+const AGNES_PACK_VERSION: &str = "v3_preview_and_chibi";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct UiThemeOverrides {
+    effects: Option<types::AexEffects>,
+    shape: Option<types::AexShape>,
+    layout: Option<types::AexLayout>,
+    icons_style: Option<types::IconStyle>,
+    accent: Option<String>,
+    accent_dim: Option<String>,
+    bg_base: Option<String>,
+    text_primary: Option<String>,
+    wallpaper_opacity: Option<f32>,
+    wallpaper_tint_opacity: Option<f32>,
+    sidebar_image_opacity: Option<f32>,
+    preview_image_opacity: Option<f32>,
+    mascot_opacity: Option<f32>,
+    mascot_frame: Option<bool>,
+}
+
+fn theme_overrides_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("arch-explorer").join("theme_overrides"))
+}
+
+fn theme_override_path(clean_id: &str) -> Option<PathBuf> {
+    theme_overrides_dir().map(|d| d.join(format!("{}.toml", clean_id)))
+}
+
+fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: Option<SystemTime>) {
+    let Some(ov_path) = theme_override_path(clean_id) else { return; };
+    if !ov_path.exists() {
+        return;
+    }
+    let ov_mt = ov_path.metadata().ok().and_then(|m| m.modified().ok());
+    if let (Some(src_mt), Some(o_mt)) = (latest_pack_mtime, ov_mt) {
+        if src_mt > o_mt {
+            // Harici SCSS/Lua/pack dosyası sonradan elle düzenlenmiş — eski UI override'ını uygulama
+            return;
+        }
+    }
+    let Ok(text) = fs::read_to_string(&ov_path) else { return; };
+    let Ok(ov) = toml::from_str::<UiThemeOverrides>(&text) else { return; };
+    if let Some(eff) = ov.effects {
+        theme.effects = eff;
+    }
+    if let Some(shp) = ov.shape {
+        theme.shape = shp;
+    }
+    if let Some(lay) = ov.layout {
+        theme.layout = lay;
+    }
+    if let Some(icon_st) = ov.icons_style {
+        theme.icons.style = icon_st;
+    }
+    if let Some(v) = ov.accent { if !v.is_empty() { theme.colors.accent = v; } }
+    if let Some(v) = ov.accent_dim { if !v.is_empty() { theme.colors.accent_dim = v; } }
+    if let Some(v) = ov.bg_base { if !v.is_empty() { theme.colors.bg_base = v; } }
+    if let Some(v) = ov.text_primary { if !v.is_empty() { theme.colors.text_primary = v; } }
+    if let Some(v) = ov.wallpaper_opacity { theme.assets.wallpaper_opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = ov.wallpaper_tint_opacity { theme.assets.wallpaper_tint_opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = ov.sidebar_image_opacity { theme.assets.sidebar_image_opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = ov.preview_image_opacity { theme.assets.preview_image_opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = ov.mascot_opacity { theme.assets.mascot_opacity = v.clamp(0.05, 1.0); }
+    if let Some(b) = ov.mascot_frame { theme.assets.mascot_frame = b; }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Theme search paths (öncelik sırasıyla)
@@ -25,10 +95,20 @@ pub fn theme_search_paths() -> Vec<PathBuf> {
         paths.push(data.join("arch-explorer").join("themes"));
     }
 
-    // 3. /usr/share/arch-explorer/themes/ (sistem geneli)
+    // 3. /usr/share/arch-explorer/themes/ ve /home/cikti/themes (sistem & paylaşım)
     paths.push(PathBuf::from("/usr/share/arch-explorer/themes"));
+    let shared_cikti = PathBuf::from("/home/cikti/themes");
+    if shared_cikti.is_dir() {
+        paths.push(shared_cikti);
+    }
 
-    // 4. binary yanındaki themes/ klasörü (geliştirme için)
+    // 4. çalışma dizini / binary yanındaki themes/ klasörü (geliştirme için)
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_themes = cwd.join("themes");
+        if cwd_themes.exists() {
+            paths.push(cwd_themes);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             paths.push(dir.join("themes"));
@@ -63,63 +143,212 @@ pub fn load_theme_file(path: &Path) -> anyhow::Result<AexTheme> {
     Ok(theme)
 }
 
-/// İsme göre tema yükle — arama yollarında "name.aex" dosyasını bulur
-pub fn load_theme_by_name(name: &str) -> Option<AexTheme> {
-    // 1. Built-in temalarda var mı? (catppuccin-mocha, nord, gruvbox, rose-pine vb.)
-    let builtins = defaults::builtin_themes();
-    if let Some(theme) = builtins.get(name) {
-        return Some(theme.clone());
+fn dir_has_external_theme(dir: &Path, id: &str) -> bool {
+    if !dir.is_dir() {
+        return false;
     }
+    let candidates = [
+        "theme.scss",
+        "style.scss",
+        "style.css",
+        "theme.lua",
+        "init.lua",
+        "theme.aex",
+    ];
+    if candidates.iter().any(|f| dir.join(f).exists()) {
+        return true;
+    }
+    dir.join(format!("{}.aex", id)).exists()
+}
 
-    let filename = if name.ends_with(".aex") {
-        name.to_string()
-    } else {
-        format!("{}.aex", name)
-    };
+/// Tema adı için diskteki .aex + harici klasör (.scss / .lua / assets) katmanlarını yükle
+pub fn load_theme_with_watches(name: &str) -> Option<(AexTheme, Vec<(PathBuf, Option<SystemTime>)>)> {
+    let clean_id = name.trim_end_matches(".aex");
+    let builtins = defaults::builtin_themes();
+    let mut theme = builtins.get(clean_id).cloned().unwrap_or_default();
+    let mut found_external = builtins.contains_key(clean_id);
+    let mut watches: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
 
+    let filename = format!("{}.aex", clean_id);
+
+    // Önce tek dosya .aex varsa uygula (yüksek öncelikli ilk eşleşen dizinden)
     for dir in theme_search_paths() {
-        let path = dir.join(&filename);
-        if path.exists() {
-            if let Ok(theme) = load_theme_file(&path) {
-                log::info!("Tema yüklendi: {} ({})", name, path.display());
-                return Some(theme);
+        let aex_path = dir.join(&filename);
+        if aex_path.exists() {
+            if let Ok(ext) = load_theme_file(&aex_path) {
+                theme = ext;
+                theme.assets.base_dir = Some(dir.clone());
+                let mt = aex_path.metadata().ok().and_then(|m| m.modified().ok());
+                watches.push((aex_path, mt));
+                found_external = true;
+                break;
             }
         }
     }
 
-    log::warn!("Tema bulunamadı: {} — built-in default kullanılıyor", name);
-    None
-}
+    let mut latest_pack_mtime: Option<SystemTime> = None;
 
-/// Tüm mevcut .aex dosyalarını listele
-pub fn list_available_themes() -> Vec<ThemeMeta> {
-    let mut themes = vec![];
-    let mut seen = std::collections::HashSet::new();
-
-    // Built-in temalar — HashMap sırası random, BTreeMap ile alfabetik al
-    let mut builtins: Vec<_> = defaults::builtin_themes().into_iter().collect();
-    builtins.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, theme) in builtins {
-        if seen.insert(name.clone()) {
-            themes.push(ThemeMeta {
-                name: theme.meta.name.clone(),
-                id: name,
-                author: theme.meta.author.clone(),
-                description: theme.meta.description.clone(),
-                path: None,
-                builtin: true,
-            });
+    // Ardından klasör paketi (~/.config/arch-explorer/themes/<id>/ veya repo/themes/<id>/) varsa katmanlı uygula!
+    for dir in theme_search_paths() {
+        let pack_dir = dir.join(clean_id);
+        if dir_has_external_theme(&pack_dir, clean_id) {
+            for aex_name in [format!("{}.aex", clean_id), "theme.aex".to_string()] {
+                let p = pack_dir.join(&aex_name);
+                if p.exists() {
+                    if let Ok(ext) = load_theme_file(&p) {
+                        theme = ext;
+                        let mt = p.metadata().ok().and_then(|m| m.modified().ok());
+                        if mt > latest_pack_mtime { latest_pack_mtime = mt; }
+                        watches.push((p, mt));
+                    }
+                    break;
+                }
+            }
+            let style_files = external_style::apply_external_theme_dir(&mut theme, &pack_dir);
+            for sp in style_files {
+                let mt = sp.metadata().ok().and_then(|m| m.modified().ok());
+                if mt > latest_pack_mtime { latest_pack_mtime = mt; }
+                watches.push((sp, mt));
+            }
+            found_external = true;
+            break;
         }
     }
 
-    // Dosya sistemi taraması
+    if found_external {
+        apply_ui_overrides(&mut theme, clean_id, latest_pack_mtime);
+        Some((theme, watches))
+    } else {
+        log::warn!("Tema bulunamadı: {} — built-in default kullanılıyor", name);
+        None
+    }
+}
+
+/// İsme göre tema yükle — harici klasörler (SCSS/Lua/Assets) built-in temaların üstüne katmanlanır
+pub fn load_theme_by_name(name: &str) -> Option<AexTheme> {
+    load_theme_with_watches(name).map(|(t, _)| t)
+}
+
+/// Yerleşik harici tema paketlerini (ör. Agnes Tachyon SCSS+Lua+GIF) kullanıcının
+/// `~/.config/arch-explorer/themes/` klasörüne kurar ve sürüm yükseldiğinde günceller.
+pub fn ensure_external_theme_packs_installed() {
+    let Some(user_themes) = custom_themes_dir() else { return; };
+    let agnes_dir = user_themes.join("agnes-tachyon");
+    let assets_dir = agnes_dir.join("assets");
+    if fs::create_dir_all(&assets_dir).is_err() {
+        return;
+    }
+
+    let version_file = agnes_dir.join(".pack_version");
+    let needs_upgrade = fs::read_to_string(&version_file)
+        .map(|s| s.trim() != AGNES_PACK_VERSION)
+        .unwrap_or(true);
+
+    if needs_upgrade {
+        // Eski v1 tek-dosya .aex ve override cache'ini temizle ki v2 renkler + gerçek görseller aktif olsun
+        let stale_aex = user_themes.join("agnes-tachyon.aex");
+        if stale_aex.exists() {
+            let _ = fs::remove_file(&stale_aex);
+        }
+        if let Some(ov_path) = theme_override_path("agnes-tachyon") {
+            if ov_path.exists() {
+                let _ = fs::remove_file(&ov_path);
+            }
+        }
+    }
+
+    let text_files: &[(&str, &str)] = &[
+        ("theme.scss", include_str!("../../themes/agnes-tachyon/theme.scss")),
+        ("theme.lua", include_str!("../../themes/agnes-tachyon/theme.lua")),
+        ("agnes-tachyon.aex", include_str!("../../themes/agnes-tachyon/agnes-tachyon.aex")),
+        ("README_THEMING.md", include_str!("../../themes/agnes-tachyon/README_THEMING.md")),
+    ];
+    for (rel, content) in text_files {
+        let dst = agnes_dir.join(rel);
+        if needs_upgrade || !dst.exists() {
+            let _ = fs::write(&dst, content.as_bytes());
+        }
+    }
+
+    let wallpaper_bytes = include_bytes!("../../themes/agnes-tachyon/assets/wallpaper.jpg");
+    let banner_bytes = include_bytes!("../../themes/agnes-tachyon/banner.jpg");
+    let bin_files: &[(&str, &[u8])] = &[
+        ("assets/wallpaper.jpg", wallpaper_bytes),
+        ("assets/sidebar_potion.jpg", include_bytes!("../../themes/agnes-tachyon/assets/sidebar_potion.jpg")),
+        ("assets/mascot_base.jpg", include_bytes!("../../themes/agnes-tachyon/assets/mascot_base.jpg")),
+        ("assets/tachyon_pulse.gif", include_bytes!("../../themes/agnes-tachyon/assets/tachyon_pulse.gif")),
+        ("assets/tachyon_lab_anim.gif", include_bytes!("../../themes/agnes-tachyon/assets/tachyon_lab_anim.gif")),
+        ("banner.jpg", banner_bytes),
+        ("preview.jpg", banner_bytes),
+    ];
+    for (rel, bytes) in bin_files {
+        let dst = agnes_dir.join(rel);
+        if needs_upgrade || !dst.exists() {
+            let _ = fs::write(&dst, bytes);
+        }
+    }
+
+    if needs_upgrade {
+        let _ = fs::write(&version_file, AGNES_PACK_VERSION.as_bytes());
+    }
+}
+
+/// Tüm mevcut .aex dosyalarını ve klasör tabanlı harici temaları (SCSS/Lua) listele
+pub fn list_available_themes() -> Vec<ThemeMeta> {
+    ensure_external_theme_packs_installed();
+    let mut themes = vec![];
+    let mut seen = std::collections::HashSet::new();
+
+    // 1a. Önce klasör tabanlı harici tema paketlerini (SCSS + Lua + Assets) tara ki eski .aex gölgelemesin
     for dir in theme_search_paths() {
         let Ok(read) = fs::read_dir(&dir) else { continue };
-        for entry in read.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("aex") { continue; }
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
 
+        for entry in entries {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let id = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if id.is_empty() || !dir_has_external_theme(&path, &id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some((loaded, _)) = load_theme_with_watches(&id) {
+                let has_scss = path.join("theme.scss").exists() || path.join("style.scss").exists() || path.join("style.css").exists();
+                let has_lua = path.join("theme.lua").exists() || path.join("init.lua").exists();
+                let format_tag = match (has_scss, has_lua) {
+                    (true, true) => "SCSS + Lua",
+                    (true, false) => "SCSS",
+                    (false, true) => "Lua",
+                    (false, false) => "AEX Pack",
+                };
+                themes.push(ThemeMeta {
+                    name: loaded.meta.name.clone(),
+                    id,
+                    author: format!("{} [{}]", loaded.meta.author, format_tag),
+                    description: loaded.meta.description.clone(),
+                    path: Some(path),
+                    builtin: false,
+                });
+            }
+        }
+    }
+
+    // 1b. Ardından tekil .aex dosyalarını tara
+    for dir in theme_search_paths() {
+        let Ok(read) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() || path.extension().and_then(|e| e.to_str()) != Some("aex") {
+                continue;
+            }
             let id = path.file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
@@ -136,6 +365,23 @@ pub fn list_available_themes() -> Vec<ThemeMeta> {
                     });
                 }
             }
+        }
+    }
+
+    // 2. Built-in temalar (diskte override edilmemiş olanlar)
+    let mut builtins: Vec<_> = defaults::builtin_themes().into_iter().collect();
+    builtins.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, theme) in builtins {
+        if seen.insert(name.clone()) {
+            themes.push(ThemeMeta {
+                name: theme.meta.name.clone(),
+                id: name,
+                author: theme.meta.author.clone(),
+                description: theme.meta.description.clone(),
+                path: None,
+                builtin: true,
+            });
         }
     }
 
@@ -161,18 +407,19 @@ pub struct ThemeEngine {
     pub active_id: String,
     pub available: Vec<ThemeMeta>,
     last_check: std::time::Instant,
-    watch_path: Option<PathBuf>,
+    watch_files: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 impl ThemeEngine {
     /// Ayar dosyasından tema adını oku ve yükle, yoksa default
     pub fn init() -> Self {
-        // Özel temalar klasörünün (~/.config/arch-explorer/themes/) varlığından emin ol
+        // Özel temalar klasörünün (~/.config/arch-explorer/themes/) varlığından ve harici paketlerden emin ol
         let _ = custom_themes_dir();
+        ensure_external_theme_packs_installed();
 
         let active_id = load_saved_theme_name().unwrap_or_else(|| "default".into());
-        let active = load_theme_by_name(&active_id)
-            .unwrap_or_else(|| defaults::default_theme());
+        let (active, watch_files) = load_theme_with_watches(&active_id)
+            .unwrap_or_else(|| (defaults::default_theme(), Vec::new()));
         let available = list_available_themes();
 
         Self {
@@ -180,14 +427,14 @@ impl ThemeEngine {
             active_id,
             available,
             last_check: std::time::Instant::now(),
-            watch_path: None,
+            watch_files,
         }
     }
 
     /// Tema değiştir
     pub fn switch_to(&mut self, id: &str, ctx: &egui::Context) {
-        let theme = load_theme_by_name(id)
-            .unwrap_or_else(|| defaults::default_theme());
+        let (theme, watch_files) = load_theme_with_watches(id)
+            .unwrap_or_else(|| (defaults::default_theme(), Vec::new()));
 
         // egui style'ı güncelle
         ctx.set_style(egui_bridge::aex_to_egui_style(&theme));
@@ -197,21 +444,46 @@ impl ThemeEngine {
 
         self.active = theme;
         self.active_id = id.to_string();
+        self.watch_files = watch_files;
         save_theme_name(id);
 
         log::info!("Tema değiştirildi: {}", id);
     }
 
-    /// Hot-reload: .aex dosyası değiştiyse yeniden yükle (2 saniyede bir kontrol)
+    /// Hot-reload: .aex / .scss / .lua dosyaları değiştiyse canlı yeniden yükle (eww daemon benzeri)
     pub fn tick_hot_reload(&mut self, ctx: &egui::Context) {
-        if self.last_check.elapsed().as_secs() < 2 { return; } // FIX: was `!x >= 2` (bitwise NOT, always skipped)
+        if self.watch_files.is_empty() || self.last_check.elapsed().as_secs_f32() < 1.5 {
+            return;
+        }
         self.last_check = std::time::Instant::now();
 
-        if let Some(path) = &self.watch_path.clone() {
-            if let Ok(theme) = load_theme_file(path) {
+        let mut any_changed = false;
+        let mut style_file_changed = false;
+        for (path, old_mt) in &self.watch_files {
+            let cur_mt = path.metadata().ok().and_then(|m| m.modified().ok());
+            if cur_mt != *old_mt {
+                any_changed = true;
+                if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("scss" | "css" | "lua")
+                ) {
+                    style_file_changed = true;
+                }
+            }
+        }
+
+        if any_changed {
+            if style_file_changed {
+                if let Some(ov_path) = theme_override_path(self.active_id.trim_end_matches(".aex")) {
+                    let _ = fs::remove_file(ov_path);
+                }
+            }
+            if let Some((theme, new_watches)) = load_theme_with_watches(&self.active_id) {
                 ctx.set_style(egui_bridge::aex_to_egui_style(&theme));
                 self.active = theme;
-                log::debug!("Hot-reload: tema güncellendi");
+                self.watch_files = new_watches;
+                ctx.request_repaint();
+                log::info!("Hot-reload: harici tema dosyası güncellendi ({})", self.active_id);
             }
         }
     }
@@ -232,8 +504,9 @@ impl ThemeEngine {
         ctx.set_style(egui_bridge::aex_to_egui_style(&self.active));
     }
 
-    /// Aktif tema ayarlarını (opaklık, efektler, renkler) diske ~/.config/arch-explorer/themes/{id}.aex olarak kaydeder
-    pub fn save_active_theme(&self) {
+    /// Aktif tema ayarlarını (opaklık, efektler, renkler) diske ~/.config/arch-explorer/themes/{id}.aex
+    /// ve UI override yan dosyasına (`theme_overrides/{id}.toml`) kaydeder.
+    pub fn save_active_theme(&mut self) {
         let toml_str = match toml::to_string_pretty(&self.active) {
             Ok(s) => s,
             Err(e) => {
@@ -252,10 +525,51 @@ impl ThemeEngine {
             return;
         }
 
-        let theme_file = user_themes_dir.join(format!("{}.aex", self.active_id));
+        let clean_id = self.active_id.trim_end_matches(".aex").to_string();
+        let theme_file = user_themes_dir.join(format!("{}.aex", clean_id));
         if let Err(e) = fs::write(&theme_file, toml_str) {
             log::error!("Tema dosyası kaydedilemedi {}: {}", theme_file.display(), e);
         } else {
+            // Kendi yazımımız tick_hot_reload'ı tetikleyip slider değerini sıfırlamasın!
+            let new_mt = theme_file.metadata().ok().and_then(|m| m.modified().ok());
+            let mut updated_watch = false;
+            for (wp, old_mt) in &mut self.watch_files {
+                if wp == &theme_file {
+                    *old_mt = new_mt;
+                    updated_watch = true;
+                }
+            }
+            if !updated_watch {
+                self.watch_files.push((theme_file.clone(), new_mt));
+            }
+            self.last_check = std::time::Instant::now();
+
+            // SCSS/Lua tema paketleri de aktifken Settings opaklık/yerleşim değişikliklerini koru
+            if let Some(ov_path) = theme_override_path(&clean_id) {
+                if let Some(parent) = ov_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let ov = UiThemeOverrides {
+                    effects: Some(self.active.effects.clone()),
+                    shape: Some(self.active.shape.clone()),
+                    layout: Some(self.active.layout.clone()),
+                    icons_style: Some(self.active.icons.style.clone()),
+                    accent: Some(self.active.colors.accent.clone()),
+                    accent_dim: Some(self.active.colors.accent_dim.clone()),
+                    bg_base: Some(self.active.colors.bg_base.clone()),
+                    text_primary: Some(self.active.colors.text_primary.clone()),
+                    wallpaper_opacity: Some(self.active.assets.wallpaper_opacity),
+                    wallpaper_tint_opacity: Some(self.active.assets.wallpaper_tint_opacity),
+                    sidebar_image_opacity: Some(self.active.assets.sidebar_image_opacity),
+                    preview_image_opacity: Some(self.active.assets.preview_image_opacity),
+                    mascot_opacity: Some(self.active.assets.mascot_opacity),
+                    mascot_frame: Some(self.active.assets.mascot_frame),
+                };
+                if let Ok(ov_str) = toml::to_string_pretty(&ov) {
+                    let _ = fs::write(&ov_path, ov_str);
+                }
+            }
+
             log::info!("Tema ayarları diske kaydedildi: {}", theme_file.display());
             save_theme_name(&self.active_id);
         }
@@ -796,31 +1110,31 @@ pub mod defaults {
         let mut t = AexTheme::default();
         t.meta.name = "Agnes Tachyon".into();
         t.meta.author = "Uma Musume / Tachyon Lab".into();
-        t.meta.description = "Bioluminescent electric cyan & potion amber theme for the eccentric mad scientist".into();
-        t.colors.bg_base        = "#0e1117".into();
-        t.colors.bg_mantle      = "#0a0d14".into();
-        t.colors.bg_crust       = "#06080d".into();
-        t.colors.bg_surface0    = "#1b1e2e".into();
-        t.colors.bg_surface1    = "#262a40".into();
-        t.colors.bg_surface2    = "#363c5a".into();
-        t.colors.accent         = "#00f5d4".into(); // bioluminescent electric cyan
-        t.colors.accent_dim     = "#ff9e00".into(); // glowing amber test-tube potion
-        t.colors.accent_glow    = "#00f5d430".into();
-        t.colors.text_primary   = "#f0f3f8".into();
-        t.colors.text_secondary = "#a6b0cf".into();
-        t.colors.text_hint      = "#677196".into();
-        t.colors.text_disabled  = "#3e4460".into();
-        t.colors.success        = "#00f5d4".into();
-        t.colors.warning        = "#ff9e00".into();
-        t.colors.danger         = "#ff3366".into();
-        t.colors.info           = "#b5179e".into(); // neon purple/violet
-        t.colors.border         = "#262a40".into();
-        t.colors.border_focus   = "#00f5d4".into();
+        t.meta.description = "Crimson test-tube, amber sweater & cyan lab vials theme for Agnes Tachyon".into();
+        t.colors.bg_base        = "#0f0d16".into();
+        t.colors.bg_mantle      = "#0a0910".into();
+        t.colors.bg_crust       = "#06050a".into();
+        t.colors.bg_surface0    = "#1a1726".into();
+        t.colors.bg_surface1    = "#252136".into();
+        t.colors.bg_surface2    = "#352f4d".into();
+        t.colors.accent         = "#2de2cf".into(); // bioluminescent lab vial cyan
+        t.colors.accent_dim     = "#f4b860".into(); // warm amber sweater & tungsten lamp
+        t.colors.accent_glow    = "#2de2cf34".into();
+        t.colors.text_primary   = "#f5f2f8".into();
+        t.colors.text_secondary = "#bab2cc".into();
+        t.colors.text_hint      = "#7a7191".into();
+        t.colors.text_disabled  = "#464059".into();
+        t.colors.success        = "#2de2cf".into();
+        t.colors.warning        = "#f4b860".into();
+        t.colors.danger         = "#ff4d6d".into(); // glowing crimson test tube
+        t.colors.info           = "#c77dff".into(); // reactive reagent violet
+        t.colors.border         = "#2c2640".into();
+        t.colors.border_focus   = "#2de2cf".into();
         t.effects.window_opacity  = 0.88;
-        t.effects.sidebar_opacity = 0.78;
+        t.effects.sidebar_opacity = 0.84;
         t.effects.panel_opacity   = 0.90;
-        t.effects.card_opacity    = 0.84;
-        t.effects.toolbar_opacity = 0.82;
+        t.effects.card_opacity    = 0.85;
+        t.effects.toolbar_opacity = 0.84;
         t
     }
 
@@ -1026,13 +1340,13 @@ mod tests {
         let builtins = defaults::builtin_themes();
         let agnes = builtins.get("agnes-tachyon").expect("agnes-tachyon theme must be present");
         assert_eq!(agnes.meta.name, "Agnes Tachyon");
-        assert_eq!(agnes.colors.accent, "#00f5d4");
-        assert_eq!(agnes.colors.accent_dim, "#ff9e00");
-        assert_eq!(agnes.colors.bg_base, "#0e1117");
+        assert_eq!(agnes.colors.accent, "#2de2cf");
+        assert_eq!(agnes.colors.accent_dim, "#f4b860");
+        assert_eq!(agnes.colors.bg_base, "#0f0d16");
         assert_eq!(agnes.effects.window_opacity, 0.88);
-        assert_eq!(agnes.effects.sidebar_opacity, 0.78);
+        assert_eq!(agnes.effects.sidebar_opacity, 0.84);
         assert_eq!(agnes.effects.panel_opacity, 0.90);
-        assert_eq!(agnes.effects.card_opacity, 0.84);
-        assert_eq!(agnes.effects.toolbar_opacity, 0.82);
+        assert_eq!(agnes.effects.card_opacity, 0.85);
+        assert_eq!(agnes.effects.toolbar_opacity, 0.84);
     }
 }

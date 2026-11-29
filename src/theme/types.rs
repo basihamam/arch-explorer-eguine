@@ -80,6 +80,9 @@ pub struct AexTheme {
 
     #[serde(default)]
     pub keybinds: AexKeybinds,
+
+    #[serde(default)]
+    pub assets: AexAssets,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,6 +90,7 @@ pub struct AexTheme {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexMeta {
     pub name: String,
     pub author: String,
@@ -110,6 +114,7 @@ impl Default for AexMeta {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexColors {
     // Backgrounds
     pub bg_base:     String,   // en derin arka plan
@@ -196,6 +201,7 @@ impl AexColors {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexTypography {
     pub font_ui:       String,
     pub font_mono:     String,
@@ -229,6 +235,7 @@ impl Default for AexTypography {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexSpacing {
     pub xs:  f32,   // 2
     pub sm:  f32,   // 4
@@ -249,6 +256,7 @@ impl Default for AexSpacing {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexShape {
     pub radius_none: f32,
     pub radius_sm:   f32,
@@ -281,6 +289,7 @@ fn default_card_opacity() -> f32 { 0.85 }
 fn default_toolbar_opacity() -> f32 { 0.80 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexEffects {
     pub window_opacity: f32,   // 0.0–1.0
     #[serde(default = "default_sidebar_opacity")]
@@ -326,6 +335,7 @@ impl Default for AexEffects {
 fn default_show_breadcrumb() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexLayout {
     pub sidebar_width:    f32,
     pub sidebar_visible:  bool,
@@ -374,6 +384,7 @@ impl Default for IconStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexIcons {
     pub style:   IconStyle,
     pub size_sm: f32,
@@ -406,6 +417,7 @@ impl Default for EasingStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexAnimations {
     pub enabled:          bool,
     pub fps_target:       u32,
@@ -449,6 +461,7 @@ impl Default for SeparatorStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexSidebar {
     pub show_drives:    bool,
     pub show_bookmarks: bool,
@@ -498,6 +511,7 @@ impl Default for SortBy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexFileGrid {
     pub default_view:      ViewMode,
     pub show_hidden:       bool,
@@ -533,6 +547,7 @@ impl Default for AexFileGrid {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexContextMenu {
     pub show_shortcuts: bool,
     pub show_icons:     bool,
@@ -550,6 +565,7 @@ impl Default for AexContextMenu {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AexKeybinds {
     pub back:           String,
     pub forward:        String,
@@ -600,6 +616,118 @@ impl Default for AexKeybinds {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Theme Assets (Wallpaper, Sidebar Art, Animated GIF Mascots — Harici Tema Dosyaları)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn default_wallpaper_opacity() -> f32 { 0.22 }
+fn default_wallpaper_tint_opacity() -> f32 { 0.58 }
+fn default_sidebar_image_opacity() -> f32 { 0.18 }
+fn default_preview_image_opacity() -> f32 { 0.14 }
+fn default_mascot_size() -> f32 { 132.0 }
+fn default_mascot_opacity() -> f32 { 0.88 }
+fn default_mascot_frame() -> bool { true }
+fn default_card_glow_opacity() -> f32 { 0.18 }
+fn default_wallpaper_tint() -> String { "#0a0d14".into() }
+fn default_wallpaper_fit() -> String { "cover".into() }
+fn default_mascot_pos() -> String { "bottom-right".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AexAssets {
+    pub wallpaper: String,
+    #[serde(default = "default_wallpaper_opacity")]
+    pub wallpaper_opacity: f32,
+    #[serde(default = "default_wallpaper_tint")]
+    pub wallpaper_tint: String,
+    #[serde(default = "default_wallpaper_tint_opacity")]
+    pub wallpaper_tint_opacity: f32,
+    #[serde(default = "default_wallpaper_fit")]
+    pub wallpaper_fit: String,
+    pub sidebar_image: String,
+    #[serde(default = "default_sidebar_image_opacity")]
+    pub sidebar_image_opacity: f32,
+    pub preview_image: String,
+    #[serde(default = "default_preview_image_opacity")]
+    pub preview_image_opacity: f32,
+    pub mascot_gif: String,
+    #[serde(default = "default_mascot_pos")]
+    pub mascot_position: String,
+    #[serde(default = "default_mascot_size")]
+    pub mascot_size: f32,
+    #[serde(default = "default_mascot_opacity")]
+    pub mascot_opacity: f32,
+    #[serde(default = "default_mascot_frame")]
+    pub mascot_frame: bool,
+    pub banner_image: String,
+    #[serde(default = "default_card_glow_opacity")]
+    pub card_glow_opacity: f32,
+    #[serde(skip)]
+    pub base_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for AexAssets {
+    fn default() -> Self {
+        Self {
+            wallpaper: String::new(),
+            wallpaper_opacity: default_wallpaper_opacity(),
+            wallpaper_tint: default_wallpaper_tint(),
+            wallpaper_tint_opacity: default_wallpaper_tint_opacity(),
+            wallpaper_fit: default_wallpaper_fit(),
+            sidebar_image: String::new(),
+            sidebar_image_opacity: default_sidebar_image_opacity(),
+            preview_image: String::new(),
+            preview_image_opacity: default_preview_image_opacity(),
+            mascot_gif: String::new(),
+            mascot_position: default_mascot_pos(),
+            mascot_size: default_mascot_size(),
+            mascot_opacity: default_mascot_opacity(),
+            mascot_frame: default_mascot_frame(),
+            banner_image: String::new(),
+            card_glow_opacity: default_card_glow_opacity(),
+            base_dir: None,
+        }
+    }
+}
+
+impl AexAssets {
+    /// Göreli varlık yollarını (`assets/wallpaper.jpg`, `~/...`) tema klasörüne göre mutlak yola çevirir
+    pub fn resolve_path(&self, raw: &str) -> Option<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let cleaned = trimmed
+            .trim_start_matches("url(")
+            .trim_end_matches(')')
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Some(rest) = cleaned.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                let p = home.join(rest);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        let pb = std::path::PathBuf::from(cleaned);
+        if pb.is_absolute() {
+            return if pb.exists() { Some(pb) } else { None };
+        }
+        if let Some(ref base) = self.base_dir {
+            let joined = base.join(&pb);
+            if joined.exists() {
+                return Some(joined);
+            }
+        }
+        None
+    }
+}
+
 // AexTheme için Default impl — tüm sub-struct Default'larını çağırır
 impl Default for AexTheme {
     fn default() -> Self {
@@ -617,6 +745,7 @@ impl Default for AexTheme {
             file_grid:    AexFileGrid::default(),
             context_menu: AexContextMenu::default(),
             keybinds:     AexKeybinds::default(),
+            assets:       AexAssets::default(),
         }
     }
 }

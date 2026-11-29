@@ -1,7 +1,6 @@
 // src/ui/file_grid.rs
 // Ana dosya görünümü — Grid ve List modları, çoklu seçim, drag-drop, thumbnail
 use egui::*;
-use image; // GIF decoding in draw_grid_thumbnail
 use crate::theme::types::AexTheme;
 use crate::state::{AppState, ViewMode, MediaGridStyle, ContextMenuState, ActivePanel};
 use crate::backend::fs_ops::FileEntry;
@@ -96,65 +95,73 @@ pub struct ListTableLayout {
 
 impl ListTableLayout {
     pub fn compute(avail_w: f32, prefix_w: f32, state: &AppState) -> Self {
+        Self::compute_with_columns(avail_w, prefix_w, &state.list_columns)
+    }
+
+    pub fn compute_with_columns(
+        avail_w: f32,
+        prefix_w: f32,
+        list_columns: &crate::state::ListViewColumns,
+    ) -> Self {
         let mut columns = Vec::new();
-        for col in &state.list_columns.order {
+        for col in &list_columns.order {
             match col.as_str() {
-                "type" if state.list_columns.show_type => {
+                "type" if list_columns.show_type => {
                     columns.push(ListColumnInfo {
                         key: "type".into(),
                         label: "Tür".into(),
                         sort: crate::state::SortBy::Type,
-                        width: state.list_columns.type_w.clamp(50.0, 300.0),
+                        width: list_columns.type_w.clamp(50.0, 300.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
                 }
-                "size" if state.list_columns.show_size => {
+                "size" if list_columns.show_size => {
                     columns.push(ListColumnInfo {
                         key: "size".into(),
                         label: "Boyut".into(),
                         sort: crate::state::SortBy::Size,
-                        width: state.list_columns.size_w.clamp(60.0, 300.0),
+                        width: list_columns.size_w.clamp(60.0, 300.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
                 }
-                "perm" if state.list_columns.show_perm => {
+                "perm" if list_columns.show_perm => {
                     columns.push(ListColumnInfo {
                         key: "perm".into(),
                         label: "İzinler".into(),
                         sort: crate::state::SortBy::Permissions,
-                        width: state.list_columns.perm_w.clamp(60.0, 300.0),
+                        width: list_columns.perm_w.clamp(60.0, 300.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
                 }
-                "created" if state.list_columns.show_created => {
+                "created" if list_columns.show_created => {
                     columns.push(ListColumnInfo {
                         key: "created".into(),
                         label: "Oluşturulma".into(),
                         sort: crate::state::SortBy::Created,
-                        width: state.list_columns.created_w.clamp(80.0, 400.0),
+                        width: list_columns.created_w.clamp(80.0, 400.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
                 }
-                "accessed" if state.list_columns.show_accessed => {
+                "accessed" if list_columns.show_accessed => {
                     columns.push(ListColumnInfo {
                         key: "accessed".into(),
                         label: "Son Erişim".into(),
                         sort: crate::state::SortBy::Accessed,
-                        width: state.list_columns.accessed_w.clamp(80.0, 400.0),
+                        width: list_columns.accessed_w.clamp(80.0, 400.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
                 }
-                "modified" if state.list_columns.show_modified => {
+                "modified" if list_columns.show_modified => {
                     columns.push(ListColumnInfo {
                         key: "modified".into(),
                         label: "Değiştirilme".into(),
                         sort: crate::state::SortBy::Modified,
-                        width: state.list_columns.modified_w.clamp(80.0, 400.0),
+                        width: list_columns.modified_w.clamp(80.0, 400.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -165,11 +172,14 @@ impl ListTableLayout {
 
         let sum_cols_w: f32 = columns.iter().map(|c| c.width).sum();
         let right_pad = 24.0;
-        // name_col_min_w: kullanıcının Ad sütununu sürükleyerek ayarladığı minimum genişlik
-        let name_col_min = state.list_columns.name_col_min_w.clamp(80.0, 1200.0);
+        let name_col_min = list_columns.name_col_min_w.clamp(140.0, 1400.0);
         let min_w = prefix_w + name_col_min + sum_cols_w + right_pad;
         let total_w = avail_w.max(min_w);
-        let name_w = (total_w - prefix_w - sum_cols_w - right_pad).max(name_col_min);
+        let name_w = if list_columns.name_col_locked {
+            name_col_min
+        } else {
+            (total_w - prefix_w - sum_cols_w - right_pad).max(name_col_min)
+        };
         let name_x_start = prefix_w;
         let name_x_end = prefix_w + name_w;
 
@@ -188,6 +198,52 @@ impl ListTableLayout {
             columns,
         }
     }
+}
+
+/// Modal/açılır pencere veya başka katmandaki widget (ör. Ayarlar slider'ları) etkileşimdeyken
+/// tuval arkaplan seçimi / rubberband açılmasını kesin olarak engeller.
+fn canvas_allows_pointer(
+    ui: &Ui,
+    state: &AppState,
+    press_origin: Option<Pos2>,
+    is_primary_down: bool,
+    pane_tag: &str,
+) -> bool {
+    let blocked_origin_id = Id::new(format!("rb_blocked_origin_{}", pane_tag));
+    if !is_primary_down {
+        ui.ctx().data_mut(|d| d.remove::<Pos2>(blocked_origin_id));
+    }
+
+    let modal_open = !matches!(state.panels.active, ActivePanel::None | ActivePanel::Preview)
+        || state.panels.context_menu.is_some()
+        || state.rename_target.is_some();
+
+    // Not: kart iç boşluğunda başlayan rubberband sürüklemesinde (ör. 22,22) kartın pasif
+    // widget'ı egui tarafından dragged_id() alabilir; bu yüzden yalnızca modal/katman
+    // ve imleç kaynağının başka pencereye ait olup olmadığını kontrol ediyoruz.
+    let top_layer_blocks = press_origin.map_or(false, |o| {
+        ui.ctx()
+            .layer_id_at(o)
+            .map_or(false, |top_layer| top_layer.order != ui.layer_id().order)
+    });
+
+    if modal_open || top_layer_blocks {
+        if is_primary_down {
+            if let Some(o) = press_origin {
+                ui.ctx().data_mut(|d| d.insert_temp(blocked_origin_id, o));
+            }
+        }
+        return false;
+    }
+
+    if let Some(o) = press_origin {
+        let was_blocked: Option<Pos2> = ui.ctx().data_mut(|d| d.get_temp(blocked_origin_id));
+        if was_blocked == Some(o) {
+            return false;
+        }
+    }
+
+    true
 }
 
 impl GridHitArea {
@@ -217,6 +273,61 @@ pub fn format_nemo_size(bytes: u64) -> String {
     }
 }
 
+/// Klasör boyutu ve öğe sayısını ızgara / liste görünümlerinde tutarlı biçimde biçimlendirir.
+/// Alt klasörler varken yanıltıcı sığ byte toplamını ("· 73 B") göstermez; gerçek recursive `du`
+/// hesaplandığında aynı biçimde ("X öğe · 4.2 GB") gösterir.
+pub fn format_dir_size_label(
+    state: &AppState,
+    entry_path: &str,
+    ctx: &egui::Context,
+    list_style: bool,
+) -> String {
+    format_dir_size_label_from_map(&state.du_sizes, entry_path, ctx, list_style)
+}
+
+pub fn format_dir_size_label_from_map(
+    du_sizes: &std::collections::HashMap<String, u64>,
+    entry_path: &str,
+    ctx: &egui::Context,
+    list_style: bool,
+) -> String {
+    let rec_size = du_sizes
+        .get(entry_path)
+        .copied()
+        .or_else(|| crate::backend::du_cache::get_cached_size(entry_path));
+
+    if let Some(sz) = rec_size {
+        if list_style {
+            return human_size(sz);
+        }
+        return match crate::backend::du_cache::get_dir_item_count(entry_path) {
+            Some(0) => "0 öğe".to_string(),
+            Some(cnt) => format!("{} öğe · {}", cnt, format_nemo_size(sz)),
+            None => {
+                crate::backend::du_cache::request_dir_info(entry_path, ctx.clone());
+                format_nemo_size(sz)
+            }
+        };
+    }
+
+    if let Some((cnt, shallow_sz, has_subdirs)) = crate::backend::du_cache::get_dir_info_full(entry_path) {
+        if cnt == 0 {
+            return "0 öğe".to_string();
+        }
+        if !has_subdirs && shallow_sz > 0 {
+            return if list_style {
+                human_size(shallow_sz)
+            } else {
+                format!("{} öğe · {}", cnt, format_nemo_size(shallow_sz))
+            };
+        }
+        return format!("{} öğe", cnt);
+    }
+
+    crate::backend::du_cache::request_dir_info(entry_path, ctx.clone());
+    if list_style { "…".to_string() } else { "Klasör".to_string() }
+}
+
 pub fn entry_type_label(entry: &FileEntry) -> &'static str {
     if entry.is_dir {
         return "Folder";
@@ -229,7 +340,7 @@ pub fn entry_type_label(entry: &FileEntry) -> &'static str {
         "pdf" => "PDF Document",
         "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" => "Archive",
         "txt" | "md" | "rst" | "log" => "Plain Text",
-        "rs" | "c" | "cpp" | "h" | "hpp" | "py" | "js" | "ts" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" => "Document",
+        "rs" | "c" | "cpp" | "h" | "hpp" | "py" | "js" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" => "Document",
         "doc" | "docx" | "odt" => "Document",
         "xls" | "xlsx" | "ods" | "csv" => "Spreadsheet",
         "ppt" | "pptx" | "odp" => "Presentation",
@@ -278,6 +389,10 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
     let c         = &t.colors;
     let sp        = &t.spacing;
     let s         = &t.shape;
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new("perf_animate_grid_gifs"), state.perf_settings.animate_grid_gifs);
+    });
 
     let item_size = (t.layout.grid_item_size * state.view_scale).clamp(40.0, 240.0);
     let gap       = t.layout.grid_gap.max(12.0);
@@ -347,11 +462,12 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
+            let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
                 state.selection.clear();
             }
-            if ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -361,8 +477,8 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let rb_rel_y_id = Id::new(format!("rubber_band_rel_y_grid_{}", pane_tag));
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_grid_{}", pane_tag));
 
-            // Only start rubber-band if press was NOT on any file item, NOT on preview/sidebar resize handle, NOT on scrollbars/column resizer, and NOT dragging files
-            if is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            // Only start rubber-band if press was NOT on any file item, NOT over a modal/slider, NOT on resize handles, and NOT dragging files
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if safe_bg_rect.contains(origin) {
                         let drag_delta = cur_pos - origin;
@@ -380,7 +496,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -786,7 +902,10 @@ fn masonry_grid_item(
             painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.0_f32, hover_stroke_col));
         }
 
-        let drew_thumb = if is_media {
+        let animate_gifs: bool = ui.ctx().data_mut(|d| {
+            d.get_temp(egui::Id::new("perf_animate_grid_gifs")).unwrap_or(true)
+        });
+        let drew_thumb = if is_media && !(animate_gifs && entry.extension.eq_ignore_ascii_case("gif")) {
             let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
             let thumb_id = egui::Id::new(&cache_key);
             let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(thumb_id));
@@ -854,20 +973,7 @@ fn masonry_grid_item(
 
         if has_badge {
             let badge_text = if entry.is_dir {
-                if let Some(&sz) = state.du_sizes.get(&entry.path) {
-                    format_nemo_size(sz)
-                } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
-                    format_nemo_size(sz)
-                } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
-                    if sz > 0 {
-                        format!("{} öğe · {}", cnt, format_nemo_size(sz))
-                    } else {
-                        format!("{} öğe", cnt)
-                    }
-                } else {
-                    crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
-                    "klasör".into()
-                }
+                format_dir_size_label(state, &entry.path, ui.ctx(), false)
             } else {
                 format_nemo_size(entry.size)
             };
@@ -940,42 +1046,15 @@ fn masonry_grid_item(
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
     let drag_originated_on_item = press_origin.map_or(false, |p| hit_area.contains(p));
 
-    if resp.drag_started() && drag_originated_on_item {
-        if !state.selection.is_selected(&entry.path) {
-            state.selection.select_only(entry.path.clone());
-        }
-        let sources = state.selected_paths();
-        let copy = ui.input(|i| i.modifiers.ctrl);
-        spawn_native_drag(&sources);
-        state.drag.start(sources, copy);
+    if should_begin_item_drag(ui, state, &resp, drag_originated_on_item, is_renaming) {
+        begin_item_drag(ui, t, state, entry, Some(idx));
     }
 
-    // Drop target handling for folders
     let is_pointer_over = ui.ctx().pointer_interact_pos()
         .or_else(|| ui.ctx().pointer_hover_pos())
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
-
-    let is_self_dragged = state.drag.sources.iter().any(|s| {
-        s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
-    });
-
-    if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
-        state.drag.target_dir = Some(entry.path.clone());
-        ui.painter().rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(2.5_f32, c.accent()));
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_md),
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 55));
-
-        if ui.input(|i| i.pointer.any_released()) {
-            let dest = entry.path.clone();
-            let sources = state.drag.sources.clone();
-            let copy = state.drag.copy_mode;
-            state.drag.cancel();
-            if !sources.contains(&dest) {
-                state.start_transfer_drag(sources, dest, copy);
-            }
-        }
-    }
+    handle_folder_drop_target(ui, t, state, entry, rect, s.radius_md, is_pointer_over);
 
     hit_area
 }
@@ -1281,20 +1360,7 @@ fn grid_item(
 
         // Lines 2 & 3: Nemo-style size and type labels (reference screenshot matching)
         let size_str = if entry.is_dir {
-            if let Some(&sz) = state.du_sizes.get(&entry.path) {
-                format_nemo_size(sz)
-            } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
-                format_nemo_size(sz)
-            } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
-                if sz > 0 {
-                    format!("{} öğe · {}", cnt, format_nemo_size(sz))
-                } else {
-                    format!("{} öğe", cnt)
-                }
-            } else {
-                crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
-                "Klasör".to_string()
-            }
+            format_dir_size_label(state, &entry.path, ui.ctx(), false)
         } else {
             format_nemo_size(entry.size)
         };
@@ -1405,44 +1471,15 @@ fn grid_item(
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
     let drag_originated_on_item = press_origin.map_or(false, |p| hit_area.contains(p));
 
-    if resp.drag_started() && drag_originated_on_item {
-        if !state.selection.is_selected(&entry.path) {
-            state.selection.select_only(entry.path.clone());
-        }
-        let sources = state.selected_paths();
-        let copy = ui.input(|i| i.modifiers.ctrl);
-        // Sürükle-bırak panoyu (clipboard) kirletmez; doğrudan yerel Wayland DnD motorunu başlatır
-        spawn_native_drag(&sources);
-        state.drag.start(sources, copy);
+    if should_begin_item_drag(ui, state, &resp, drag_originated_on_item, is_renaming) {
+        begin_item_drag(ui, t, state, entry, Some(idx));
     }
 
-    // Drop target handling for folders
     let is_pointer_over = ui.ctx().pointer_interact_pos()
         .or_else(|| ui.ctx().pointer_hover_pos())
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
-
-    let is_self_dragged = state.drag.sources.iter().any(|s| {
-        s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
-    });
-
-    if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
-        state.drag.target_dir = Some(entry.path.clone());
-        // Prominent glowing border & tint for drop target
-        ui.painter().rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(2.5_f32, c.accent()));
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_md),
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 55));
-
-        if ui.input(|i| i.pointer.any_released()) {
-            let dest = entry.path.clone();
-            let sources = state.drag.sources.clone();
-            let copy = state.drag.copy_mode;
-            state.drag.cancel();
-            if !sources.contains(&dest) {
-                state.start_transfer_drag(sources, dest, copy);
-            }
-        }
-    }
+    handle_folder_drop_target(ui, t, state, entry, rect, s.radius_md, is_pointer_over);
 
     hit_area
 }
@@ -1478,23 +1515,30 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             };
 
             // Column headers sticky inside scroll area
-            list_headers_with_layout(ui, t, state, &layout, pane_tag);
+            let head_rect = list_headers_with_layout(ui, t, state, &layout, pane_tag);
 
             let bg_rect = ui.clip_rect();
             let ptr_clicked  = ui.ctx().input(|i| i.pointer.primary_clicked());
             let ptr_sec      = ui.ctx().input(|i| i.pointer.secondary_clicked());
             let ptr_pos      = ui.ctx().input(|i| i.pointer.interact_pos());
-            let ptr_in_bg    = ptr_pos.map(|p| bg_rect.contains(p)).unwrap_or(false);
+            let ptr_in_bg    = ptr_pos.map(|p| bg_rect.contains(p) && p.y > head_rect.bottom()).unwrap_or(false);
 
             let rb_id = Id::new(format!("rubber_band_start_list_{}", pane_tag));
             let is_primary_down = ui.ctx().input(|i| i.pointer.primary_down());
             let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+            let pressed_in_header = press_origin.map_or(false, |o| head_rect.expand2(Vec2::new(4.0, 4.0)).contains(o) || o.y <= head_rect.bottom() + 2.0);
 
             let rects_cache_id = Id::new(format!("rendered_rects_list_{}", pane_tag));
             let prev_hits: Vec<ListHitArea> = ui.ctx().data_mut(|d| d.get_temp(rects_cache_id)).unwrap_or_default();
             // Sol kenardaki boşluk payı (16px) veya satırın solunda tıklandığında öğe üzerine basılmamış sayılır -> şeffaf seçim açılır!
             let pressed_on_item = press_origin.map(|origin| {
                 origin.x >= bg_rect.min.x + 22.0 && prev_hits.iter().any(|h| h.item_hit.contains(origin))
+            }).unwrap_or(false);
+            let pressed_on_any_row = press_origin.map(|origin| {
+                origin.x >= bg_rect.min.x + 16.0 && prev_hits.iter().any(|h| h.row_rect.contains(origin))
+            }).unwrap_or(false);
+            let clicked_on_any_row = ptr_pos.map(|p| {
+                p.x >= bg_rect.min.x + 16.0 && prev_hits.iter().any(|h| h.row_rect.contains(p))
             }).unwrap_or(false);
 
             let is_resizing_preview: bool = state.is_resizing_preview;
@@ -1506,17 +1550,18 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let safe_left_margin = 16.0;
             let safe_bottom_margin = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin).max(18.0) + 6.0;
             let safe_bg_rect = Rect::from_min_max(
-                Pos2::new(bg_rect.min.x + safe_left_margin, bg_rect.min.y),
-                Pos2::new(bg_rect.max.x - safe_right_margin, bg_rect.max.y - safe_bottom_margin),
+                Pos2::new(bg_rect.min.x + safe_left_margin, (head_rect.bottom() + 2.0).max(bg_rect.min.y)),
+                Pos2::new(bg_rect.max.x - safe_right_margin, (bg_rect.max.y - safe_bottom_margin).max(head_rect.bottom() + 4.0)),
             );
 
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
+            let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift && !state.is_rubber_banding {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !pressed_on_any_row && !clicked_on_any_row && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift && !state.is_rubber_banding {
                 state.selection.clear();
             }
-            if ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -1526,8 +1571,8 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let rb_rel_y_id = Id::new(format!("rubber_band_rel_y_list_{}", pane_tag));
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_list_{}", pane_tag));
 
-            // Only start rubber-band if press was NOT on preview/sidebar resize handle, NOT on scrollbars/column resizers, and NOT dragging files
-            if is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            // Only start rubber-band if press was NOT on modal/slider, NOT on resize handle, NOT on column headers/resizers, and NOT dragging files
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if safe_bg_rect.contains(origin) {
                         let drag_delta = cur_pos - origin;
@@ -1543,7 +1588,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || pressed_in_header || is_resizing_preview || is_resizing_sidebar || is_resizing_column {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -1812,35 +1857,40 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             }
                         }
                     } else {
-                        // Max visible characters for Name inside its dedicated column
-                        let max_name_w = (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(40.0);
-                        let mut name_text = entry.name.clone();
-                        // Truncate if overly long for available name width
-                        let approx_char_w = 8.0_f32;
-                        let max_chars = (max_name_w / approx_char_w).floor() as usize;
-                        if name_text.chars().count() > max_chars && max_chars > 3 {
-                            let truncated: String = name_text.chars().take(max_chars.saturating_sub(1)).collect();
-                            name_text = format!("{}…", truncated);
-                        }
-
+                        // Max visible width for Name strictly clipped inside its dedicated column
+                        let name_right_edge = rect.min.x + layout.name_x_end - 8.0;
+                        let max_name_w = (name_right_edge - actual_name_x).max(24.0);
                         let name_font_sz = (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0);
-                        ui.painter().text(
-                            Pos2::new(actual_name_x, rect.min.y + row_h / 2.0),
-                            Align2::LEFT_CENTER,
-                            &name_text,
-                            FontId::new(name_font_sz, FontFamily::Proportional),
+                        let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
+                        let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
+                        let avail_label_w = (max_name_w - sym_reserve).max(16.0);
+                        let name_text = truncate_to_width(ui, &entry.name, &name_font_id, avail_label_w);
+
+                        let name_clip = Rect::from_min_max(
+                            Pos2::new(actual_name_x - 2.0, rect.min.y),
+                            Pos2::new(name_right_edge, rect.max.y),
+                        );
+                        let name_painter = ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect()));
+                        let galley = name_painter.layout_no_wrap(
+                            name_text.clone(),
+                            name_font_id.clone(),
                             if is_sel { c.text_primary() } else { c.text_secondary() },
                         );
+                        let text_w_real = galley.size().x;
+                        name_painter.galley(
+                            Pos2::new(actual_name_x, rect.min.y + (row_h - galley.size().y) / 2.0),
+                            galley,
+                            Color32::TRANSPARENT,
+                        );
 
-                        // Symlink rozeti: İsim yanında Nerd Font link ikonu (🔗)
+                        // Symlink rozeti: İsim yanında Nerd Font link ikonu
                         if entry.is_symlink {
-                            let text_len = name_text.chars().count() as f32;
-                            let sym_x = (actual_name_x + (text_len * name_font_sz * 0.58) + 6.0).min(rect.min.x + layout.name_x_end - 24.0);
-                            ui.painter().text(
+                            let sym_x = (actual_name_x + text_w_real + 6.0).min(name_right_edge - 16.0);
+                            name_painter.text(
                                 Pos2::new(sym_x, rect.min.y + row_h / 2.0),
                                 Align2::LEFT_CENTER,
                                 icon(t, "symlink"),
-                                FontId::new(name_font_sz * 1.1, FontFamily::Monospace),
+                                FontId::new(name_font_sz * 1.05, FontFamily::Monospace),
                                 c.accent(),
                             );
                         }
@@ -1863,97 +1913,17 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                     }
 
-                    // Dynamically position columns based on layout:
-                    for col in &layout.columns {
-                        let cell_right_x = rect.min.x + col.x_end - 8.0;
-                        let cell_center_y = rect.min.y + row_h / 2.0;
-                        match col.key.as_str() {
-                            "type" => {
-                                let type_str = if entry.is_dir {
-                                    "Klasör".to_string()
-                                } else if !entry.extension.is_empty() {
-                                    format!("{} Dosyası", entry.extension.to_uppercase())
-                                } else {
-                                    "Dosya".to_string()
-                                };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    type_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
-                                    c.text_hint(),
-                                );
-                            }
-                            "size" => {
-                                let size_display = if entry.is_dir {
-                                    if let Some(&sz) = state.du_sizes.get(&entry.path) {
-                                        human_size(sz)
-                                    } else if let Some(sz) = crate::backend::du_cache::get_cached_size(&entry.path) {
-                                        human_size(sz)
-                                    } else if let Some((cnt, sz)) = crate::backend::du_cache::get_dir_info(&entry.path) {
-                                        if sz > 0 {
-                                            format!("{} öğe ({})", cnt, human_size(sz))
-                                        } else {
-                                            format!("{} öğe", cnt)
-                                        }
-                                    } else {
-                                        crate::backend::du_cache::request_dir_info(&entry.path, ui.ctx().clone());
-                                        "…".into()
-                                    }
-                                } else {
-                                    human_size(entry.size)
-                                };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    size_display,
-                                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
-                                    c.text_hint(),
-                                );
-                            }
-                            "perm" => {
-                                let perm_str = if entry.permissions.is_empty() { "—" } else { &entry.permissions };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    perm_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                            }
-                            "created" => {
-                                let cr_str = if entry.created.is_empty() { "—" } else { &entry.created };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    cr_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                            }
-                            "accessed" => {
-                                let acc_str = if entry.accessed.is_empty() { "—" } else { &entry.accessed };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    acc_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                            }
-                            "modified" => {
-                                let mod_str = if entry.modified.is_empty() { "—" } else { &entry.modified };
-                                ui.painter().text(
-                                    Pos2::new(cell_right_x, cell_center_y),
-                                    Align2::RIGHT_CENTER,
-                                    mod_str,
-                                    FontId::new(t.typography.size_sm, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
+                    // Dynamically position & STRICTLY CLIP every metadata column so texts never overlap:
+                    draw_list_metadata_columns(
+                        ui,
+                        c,
+                        t.typography.size_sm,
+                        rect,
+                        row_h,
+                        &layout.columns,
+                        entry,
+                        &state.du_sizes,
+                    );
 
                     // Row separator
                     ui.painter().hline(
@@ -1987,29 +1957,52 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 }
 
                 // Interactions
-                if resp.clicked() && !is_renaming && !state.is_rubber_banding {
+                let is_clean_tap = press_origin
+                    .zip(click_pos)
+                    .map_or(true, |(a, b)| a.distance(b) < 4.5);
+                if !is_renaming && !state.is_rubber_banding && is_clean_tap {
                     let mods = ui.input(|i| i.modifiers);
                     let is_ctrl = mods.ctrl || mods.command;
                     let is_shift = mods.shift;
+                    let dbl = resp.double_clicked();
+                    let sgl = resp.clicked() && !dbl;
+
                     if clicked_on_item {
-                        if is_ctrl && !is_shift {
-                            state.selection.toggle(entry.path.clone());
-                        } else if is_shift {
-                            let anchor = state.selection.anchor.clone()
-                                .or_else(|| state.selection.last_clicked.clone())
-                                .unwrap_or_else(|| entry.path.clone());
-                            state.selection.select_range(entries, &anchor, &entry.path, is_ctrl);
-                        } else {
-                            state.selection.select_only(entry.path.clone());
+                        if sgl {
+                            if is_ctrl && !is_shift {
+                                state.selection.toggle(entry.path.clone());
+                            } else if is_shift {
+                                let anchor = state.selection.anchor.clone()
+                                    .or_else(|| state.selection.last_clicked.clone())
+                                    .unwrap_or_else(|| entry.path.clone());
+                                state.selection.select_range(entries, &anchor, &entry.path, is_ctrl);
+                            } else {
+                                state.selection.select_only(entry.path.clone());
+                            }
+                            state.set_action_paths("Seçildi", &[entry.path.clone()]);
+                        } else if dbl {
+                            open_entry(state, entry);
                         }
-                        state.set_action_paths("Seçildi", &[entry.path.clone()]);
-                    } else if !is_ctrl && !is_shift {
-                        state.selection.clear();
-                        state.last_action = None;
+                    } else {
+                        // İsim sütunu dışındaki sütunlarda:
+                        // - Seçili değilken tek tık -> mevcut gibi (seçimi temizler / sürüklenirse şeffaf çoklu seçim kutusu açılır)
+                        // - Seçili değilken ardı ardına 2 tık -> dosyayı seçer
+                        // - Zaten seçiliyken temiz tık -> açar
+                        if dbl && !is_sel {
+                            if is_ctrl && !is_shift {
+                                state.selection.toggle(entry.path.clone());
+                            } else {
+                                state.selection.select_only(entry.path.clone());
+                            }
+                            state.set_action_paths("Seçildi", &[entry.path.clone()]);
+                        } else if (sgl || dbl) && is_sel && !is_ctrl && !is_shift {
+                            open_entry(state, entry);
+                        } else if sgl && !is_ctrl && !is_shift {
+                            state.selection.clear();
+                            state.last_action = None;
+                        }
                     }
                 }
-
-                if resp.double_clicked() && !is_renaming && clicked_on_item { open_entry(state, entry); }
 
                 if resp.secondary_clicked() {
                     let pos = ui.ctx().pointer_interact_pos()
@@ -2032,15 +2025,8 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 }
 
                 // Drag start — if not selected, select it immediately and start dragging
-                if resp.drag_started() && drag_originated_on_item && !state.is_rubber_banding {
-                    if !state.selection.is_selected_at(&entry.path, idx) {
-                        state.selection.select_only(entry.path.clone());
-                    }
-                    let sources = state.selected_paths();
-                    let copy = ui.input(|i| i.modifiers.ctrl);
-                    // Sürükle-bırak panoyu (clipboard) kirletmez; doğrudan yerel Wayland DnD motorunu başlatır
-                    spawn_native_drag(&sources);
-                    state.drag.start(sources, copy);
+                if should_begin_item_drag(ui, state, &resp, drag_originated_on_item, is_renaming) {
+                    begin_item_drag(ui, t, state, entry, Some(idx));
                 }
 
                 // Drop target handling for folders
@@ -2048,28 +2034,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     .or_else(|| ui.ctx().pointer_hover_pos())
                     .map(|p| rect.contains(p))
                     .unwrap_or(false);
-
-                let is_self_dragged = state.drag.sources.iter().any(|s| {
-                    s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
-                });
-
-                if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
-                    state.drag.target_dir = Some(entry.path.clone());
-                    // Highlighting for drop target
-                    ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(2.0_f32, c.accent()));
-                    ui.painter().rect_filled(rect, Rounding::same(s.radius_sm),
-                        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 50));
-
-                    if ui.input(|i| i.pointer.any_released()) {
-                        let dest = entry.path.clone();
-                        let sources = state.drag.sources.clone();
-                        let copy = state.drag.copy_mode;
-                        state.drag.cancel();
-                        if !sources.contains(&dest) {
-                            state.start_transfer_drag(sources, dest, copy);
-                        }
-                    }
-                }
+                handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
             }
 
             let bottom_spacer = (total_count.saturating_sub(end_idx)) as f32 * row_h;
@@ -2116,10 +2081,51 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 fn list_headers(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let w = ui.available_width().max(200.0);
     let layout = ListTableLayout::compute(w, t.spacing.md + 26.0, state);
-    list_headers_with_layout(ui, t, state, &layout, "single");
+    let _ = list_headers_with_layout(ui, t, state, &layout, "single");
 }
 
-fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, layout: &ListTableLayout, pane_tag: &str) {
+fn reorder_column_before_or_after(order: &mut Vec<String>, drag_key: &str, target_key: &str, insert_after: bool) -> bool {
+    let Some(from_idx) = order.iter().position(|k| k == drag_key) else { return false; };
+    if drag_key == target_key {
+        return false;
+    }
+    let key_owned = order.remove(from_idx);
+    if let Some(mut to_idx) = order.iter().position(|k| k == target_key) {
+        if insert_after {
+            to_idx += 1;
+        }
+        order.insert(to_idx.min(order.len()), key_owned);
+        true
+    } else {
+        order.push(key_owned);
+        true
+    }
+}
+
+fn compute_column_drop_target<'a>(columns: &'a [ListColumnInfo], head_left: f32, ptr_x: f32, drag_key: &str) -> Option<(usize, f32, &'a str, bool)> {
+    if columns.is_empty() {
+        return None;
+    }
+    for (idx, col) in columns.iter().enumerate() {
+        let mid_x = head_left + (col.x_start + col.x_end) / 2.0;
+        let left_x = head_left + col.x_start;
+        let right_x = head_left + col.x_end;
+        if ptr_x <= mid_x && col.key != drag_key {
+            return Some((idx, left_x, col.key.as_str(), false));
+        }
+        if ptr_x <= right_x && col.key != drag_key {
+            return Some((idx + 1, right_x, col.key.as_str(), true));
+        }
+    }
+    if let Some(last) = columns.last() {
+        if last.key != drag_key {
+            return Some((columns.len(), head_left + last.x_end, last.key.as_str(), true));
+        }
+    }
+    None
+}
+
+fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, layout: &ListTableLayout, pane_tag: &str) -> Rect {
     let c = &t.colors;
 
     let (head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
@@ -2127,55 +2133,42 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
     let mut is_resizing_any = false;
 
     // ── Sütun sürükleme (reorder) state ──────────────────────────────────────
-    // Kullanıcı sütun ORTASINI (kenar değil) basılı tutup sürüklerse sütunu taşır
     let drag_col_id   = Id::new(format!("col_drag_key_{}", pane_tag));
-    let drag_col_orig = Id::new(format!("col_drag_orig_{}", pane_tag)); // sürüklemenin başladığı x
-    let drag_col_key: Option<String> = ui.ctx().data_mut(|d| d.get_temp(drag_col_id));
-    let is_col_drag_active = drag_col_key.is_some();
+    let drag_col_orig = Id::new(format!("col_drag_orig_{}", pane_tag));
+    let mut drag_col_key: Option<String> = ui.ctx().data_mut(|d| d.get_temp(drag_col_id));
 
     // Sürükleme bitti mi?
-    if is_col_drag_active && ui.input(|i| !i.pointer.primary_down()) {
-        // Drop: imlecin olduğu konuma göre sıraya koy
-        if let (Some(drag_key), Some(ptr)) = (
-            drag_col_key.clone(),
-            ui.input(|i| i.pointer.interact_pos()),
-        ) {
-            // Hangi sütunun üzerine bırakıldı?
-            for col in &layout.columns {
-                let col_center_x = head_rect.min.x + (col.x_start + col.x_end) / 2.0;
-                if ptr.x < col_center_x + col.width / 2.0 && &col.key != &drag_key {
-                    // drag_key'i col.key'in soluna taşı
+    if let Some(ref drag_key) = drag_col_key.clone() {
+        if ui.input(|i| !i.pointer.primary_down()) {
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) {
+                if let Some((_, _, target_key, insert_after)) =
+                    compute_column_drop_target(&layout.columns, head_rect.min.x, ptr.x, drag_key)
+                {
                     state.list_columns.ensure_all_columns();
-                    let order = &mut state.list_columns.order;
-                    if let Some(from) = order.iter().position(|k| k == &drag_key) {
-                        order.remove(from);
-                        if let Some(to) = order.iter().position(|k| k == &col.key) {
-                            order.insert(to, drag_key.clone());
-                        } else {
-                            order.push(drag_key.clone());
-                        }
+                    if reorder_column_before_or_after(&mut state.list_columns.order, drag_key, target_key, insert_after) {
                         changed = true;
                     }
-                    break;
                 }
             }
+            ui.ctx().data_mut(|d| {
+                d.remove::<String>(drag_col_id);
+                d.remove::<f32>(drag_col_orig);
+            });
+            drag_col_key = None;
         }
-        ui.ctx().data_mut(|d| {
-            d.remove::<String>(drag_col_id);
-            d.remove::<f32>(drag_col_orig);
-        });
     }
+    let is_col_drag_active = drag_col_key.is_some();
 
     // 1. Name column header
     let name_header_rect = Rect::from_min_max(
         Pos2::new(head_rect.min.x + layout.name_x_start, head_rect.min.y),
-        Pos2::new(head_rect.min.x + layout.name_x_end - 4.0, head_rect.max.y),
+        Pos2::new((head_rect.min.x + layout.name_x_end - 5.0).max(head_rect.min.x + layout.name_x_start + 12.0), head_rect.max.y),
     );
     let name_resp = ui.interact(name_header_rect, Id::new(format!("hdr_name_{}", pane_tag)), Sense::click());
-    if name_resp.hovered() {
-        ui.painter().rect_filled(name_header_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+    if name_resp.hovered() && !is_col_drag_active {
+        ui.painter().rect_filled(name_header_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
     }
-    if name_resp.clicked() {
+    if name_resp.clicked() && !is_col_drag_active {
         let (new_by, new_asc) = if state.dir.sort_by == crate::state::SortBy::Name {
             (crate::state::SortBy::Name, !state.dir.sort_asc)
         } else {
@@ -2189,19 +2182,22 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
     } else {
         "Ad".to_string()
     };
-    ui.painter().text(
-        Pos2::new(head_rect.min.x + layout.name_x_start + 4.0, head_rect.center().y),
+    let name_hdr_font = FontId::new(t.typography.size_xs, FontFamily::Proportional);
+    let name_hdr_painter = ui.painter().with_clip_rect(name_header_rect.intersect(ui.clip_rect()));
+    let fitted_name_lbl = truncate_to_width(ui, &name_label, &name_hdr_font, (name_header_rect.width() - 8.0).max(8.0));
+    name_hdr_painter.text(
+        Pos2::new(name_header_rect.min.x + 4.0, head_rect.center().y),
         Align2::LEFT_CENTER,
-        name_label,
-        FontId::new(t.typography.size_xs, FontFamily::Proportional),
+        fitted_name_lbl,
+        name_hdr_font,
         if state.dir.sort_by == crate::state::SortBy::Name { c.accent() } else { c.text_hint() },
     );
 
-    // Ad sütunu sağ kenara resize handle (name_col_min_w ayarlar)
+    // Ad sütunu sağ kenar resize handle — 1:1 doğal genişlik kontrolü (çift tık auto-fit)
     let name_div_x = head_rect.min.x + layout.name_x_end;
     let name_div_rect = Rect::from_min_max(
-        Pos2::new(name_div_x - 4.0, head_rect.min.y),
-        Pos2::new(name_div_x + 4.0, head_rect.max.y),
+        Pos2::new(name_div_x - 5.0, head_rect.min.y),
+        Pos2::new(name_div_x + 5.0, head_rect.max.y),
     );
     let name_div_resp = ui.interact(
         name_div_rect,
@@ -2211,106 +2207,57 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
     if name_div_resp.hovered() || name_div_resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
     }
+    if name_div_resp.double_clicked() {
+        state.list_columns.name_col_locked = false;
+        state.list_columns.name_col_min_w = 140.0;
+        changed = true;
+    }
+    if name_div_resp.drag_started() && !state.list_columns.name_col_locked {
+        state.list_columns.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
+        state.list_columns.name_col_locked = true;
+    }
     if name_div_resp.dragged() {
         is_resizing_any = true;
         let delta = name_div_resp.drag_delta().x;
-        state.list_columns.name_col_min_w = (state.list_columns.name_col_min_w + delta).clamp(80.0, 1200.0);
+        let cur_w = if state.list_columns.name_col_locked {
+            state.list_columns.name_col_min_w
+        } else {
+            layout.name_x_end - layout.name_x_start
+        };
+        state.list_columns.name_col_locked = true;
+        state.list_columns.name_col_min_w = (cur_w + delta).clamp(140.0, 1400.0);
         changed = true;
     }
     let name_div_active = name_div_resp.hovered() || name_div_resp.dragged();
-    let name_div_col = if name_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
-    ui.painter().vline(name_div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if name_div_active { 2.0 } else { 1.0 }, name_div_col));
+    let name_div_col = if name_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 140) };
+    ui.painter().vline(name_div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if name_div_active { 2.5 } else { 1.0 }, name_div_col));
 
-    // 2. Each column header & divider
+    // Drop indicator across active column reorder
+    let active_drop_x = if let Some(ref drag_key) = drag_col_key {
+        ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+            .and_then(|ptr| compute_column_drop_target(&layout.columns, head_rect.min.x, ptr.x, drag_key))
+            .map(|(_, line_x, _, _)| line_x)
+    } else {
+        None
+    };
+
+    // 2. Each column header & right-edge resize divider
     for col in &layout.columns {
-        let col_rect = Rect::from_min_max(
-            Pos2::new(head_rect.min.x + col.x_start + 4.0, head_rect.min.y),
-            Pos2::new(head_rect.min.x + col.x_end - 4.0, head_rect.max.y),
-        );
-        // Sütun header'ı: kenar bölgesini (son/ilk 6px) HARIÇ tut, orta kısım drag ile taşıma
-        let edge_zone = 6.0;
-        let col_mid_rect = Rect::from_min_max(
-            Pos2::new(col_rect.min.x + edge_zone, col_rect.min.y),
-            Pos2::new(col_rect.max.x - edge_zone, col_rect.max.y),
-        );
-
-        // Click+drag — ama yalnızca orta bölgede sürüklemeye izin ver
-        let resp = ui.interact(col_rect, Id::new(format!("hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
-        if resp.hovered() {
-            ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
-        }
-
-        // Sütun taşıma: orta kısımda drag başladıysa ve kenar değilse
-        let drag_started_mid = resp.drag_started() && ui.input(|i| {
-            i.pointer.press_origin().map(|o| col_mid_rect.contains(o)).unwrap_or(false)
-        });
-        if drag_started_mid && !is_col_drag_active && !name_div_resp.dragged() {
-            ui.ctx().data_mut(|d| d.insert_temp(drag_col_id, col.key.clone()));
-        }
-
-        // Aktif drag ghost: bu sütun sürükleniyorsa opaklık düşür
-        let this_is_dragged = drag_col_key.as_deref() == Some(&col.key);
-
-        // Sürükleme devam ediyorsa ghost çiz
-        if this_is_dragged {
-            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                // Orijinal header pozisyonuna yarı-şeffaf ghost
-                ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 30));
-                ui.painter().rect_stroke(col_rect, Rounding::same(3.0), Stroke::new(1.0, c.accent()));
-                // Drop indicator: imleç hangi sütunun üzerindeyse orayı işaretle
-                for other in &layout.columns {
-                    let other_center_x = head_rect.min.x + (other.x_start + other.x_end) / 2.0;
-                    if &other.key != &col.key && (ptr.x - other_center_x).abs() < other.width / 2.0 {
-                        let ind_x = head_rect.min.x + other.x_start;
-                        ui.painter().vline(ind_x, head_rect.min.y..=head_rect.max.y, Stroke::new(2.0, c.accent()));
-                        break;
-                    }
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-
-        // Sütun üst ortasında sürükleme imleci (edge olmayan yerde)
-        if resp.hovered() && !name_div_resp.dragged() {
-            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                if col_mid_rect.contains(ptr) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                }
-            }
-        }
-
-        if !this_is_dragged {
-            if resp.clicked() {
-                let (new_by, new_asc) = if state.dir.sort_by == col.sort {
-                    (col.sort, !state.dir.sort_asc)
-                } else {
-                    (col.sort, true)
-                };
-                state.set_sort_for_current_dir(new_by, new_asc);
-                changed = true;
-            }
-        }
-
-        let is_active_sort = state.dir.sort_by == col.sort;
-        let lbl_text = if is_active_sort {
-            format!("{} {}", col.label, if state.dir.sort_asc { "↑" } else { "↓" })
-        } else {
-            col.label.clone()
-        };
-        ui.painter().text(
-            Pos2::new(head_rect.min.x + col.x_end - 8.0, head_rect.center().y),
-            Align2::RIGHT_CENTER,
-            lbl_text,
-            FontId::new(t.typography.size_xs, FontFamily::Proportional),
-            if is_active_sort { c.accent() } else { c.text_hint() },
-        );
-
-        // Divider on right edge of column (resize)
+        // Divider önce etkileşime girer — kenarda yeniden boyutlandırma öncelikli!
         let div_x = head_rect.min.x + col.x_end;
-        let div_rect = Rect::from_min_max(Pos2::new(div_x - 4.0, head_rect.min.y), Pos2::new(div_x + 4.0, head_rect.max.y));
+        let div_rect = Rect::from_min_max(Pos2::new(div_x - 5.0, head_rect.min.y), Pos2::new(div_x + 5.0, head_rect.max.y));
         let div_resp = ui.interact(div_rect, Id::new(format!("div_hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
         if div_resp.hovered() || div_resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        }
+        if div_resp.drag_started() && !state.list_columns.name_col_locked {
+            // Sağ sütun boyutlandırılırken Ad sütunu mevcut genişliğini korur, böylece ayraç imleçle 1:1 kayar
+            state.list_columns.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
+            state.list_columns.name_col_locked = true;
+        }
+        if div_resp.double_clicked() {
+            state.list_columns.name_col_locked = false;
+            changed = true;
         }
         if div_resp.dragged() {
             is_resizing_any = true;
@@ -2326,12 +2273,84 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
             }
             changed = true;
         }
+
+        let col_rect = Rect::from_min_max(
+            Pos2::new(head_rect.min.x + col.x_start + 5.0, head_rect.min.y),
+            Pos2::new((head_rect.min.x + col.x_end - 5.0).max(head_rect.min.x + col.x_start + 8.0), head_rect.max.y),
+        );
+
+        let resp = ui.interact(col_rect, Id::new(format!("hdr_{}_{}", col.key, pane_tag)), Sense::click_and_drag());
+        if resp.hovered() && !is_col_drag_active && !is_resizing_any && !div_resp.hovered() {
+            ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+        }
+
+        // Sütun taşıma: orta bölgede drag başladığında hemen kilitle
+        let drag_started_mid = resp.drag_started() && ui.input(|i| {
+            i.pointer.press_origin().map(|o| col_rect.contains(o)).unwrap_or(false)
+        });
+        if drag_started_mid && !is_col_drag_active && !is_resizing_any && !name_div_resp.dragged() && !div_resp.dragged() {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(drag_col_id, col.key.clone());
+                d.insert_temp(drag_col_orig, col.x_start);
+            });
+            drag_col_key = Some(col.key.clone());
+        }
+
+        let this_is_dragged = drag_col_key.as_deref() == Some(&col.key);
+
+        if this_is_dragged {
+            ui.painter().rect_filled(col_rect, Rounding::same(3.0), Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 30));
+            ui.painter().rect_stroke(col_rect, Rounding::same(3.0), Stroke::new(1.0, c.accent()));
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) {
+                let ghost_rect = Rect::from_center_size(Pos2::new(ptr.x, head_rect.center().y), Vec2::new(col.width.clamp(60.0, 150.0), 22.0));
+                let ghost_painter = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, Id::new(format!("col_ghost_{}", pane_tag))));
+                ghost_painter.rect_filled(ghost_rect, Rounding::same(4.0), Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 235));
+                ghost_painter.rect_stroke(ghost_rect, Rounding::same(4.0), Stroke::new(1.2, c.accent()));
+                ghost_painter.text(ghost_rect.center(), Align2::CENTER_CENTER, &col.label, FontId::new(t.typography.size_xs, FontFamily::Proportional), c.text_primary());
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            ui.ctx().request_repaint();
+        } else if resp.hovered() && !name_div_resp.dragged() && !is_resizing_any && !div_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        if !this_is_dragged && !is_col_drag_active && resp.clicked() {
+            let (new_by, new_asc) = if state.dir.sort_by == col.sort {
+                (col.sort, !state.dir.sort_asc)
+            } else {
+                (col.sort, true)
+            };
+            state.set_sort_for_current_dir(new_by, new_asc);
+            changed = true;
+        }
+
+        let is_active_sort = state.dir.sort_by == col.sort;
+        let lbl_text = if is_active_sort {
+            format!("{} {}", col.label, if state.dir.sort_asc { "↑" } else { "↓" })
+        } else {
+            col.label.clone()
+        };
+        let hdr_font = FontId::new(t.typography.size_xs, FontFamily::Proportional);
+        let col_painter = ui.painter().with_clip_rect(col_rect.intersect(ui.clip_rect()));
+        let fitted_lbl = truncate_to_width(ui, &lbl_text, &hdr_font, (col_rect.width() - 6.0).max(6.0));
+        col_painter.text(
+            Pos2::new(col_rect.max.x - 3.0, head_rect.center().y),
+            Align2::RIGHT_CENTER,
+            fitted_lbl,
+            hdr_font,
+            if is_active_sort { c.accent() } else { c.text_hint() },
+        );
+
         let is_div_active = div_resp.hovered() || div_resp.dragged();
-        let stroke_col = if is_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 120) };
-        ui.painter().vline(div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if is_div_active { 2.0 } else { 1.0 }, stroke_col));
+        let stroke_col = if is_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 140) };
+        ui.painter().vline(div_x, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(if is_div_active { 2.5 } else { 1.0 }, stroke_col));
     }
 
-    if is_resizing_any {
+    if let Some(ind_x) = active_drop_x {
+        ui.painter().vline(ind_x, head_rect.min.y + 1.0..=head_rect.max.y - 1.0, Stroke::new(3.0, c.accent()));
+    }
+
+    if is_resizing_any || drag_col_key.is_some() {
         ui.ctx().data_mut(|d| d.insert_temp(Id::new(format!("is_resizing_column_{}", pane_tag)), true));
     } else if ui.input(|i| !i.pointer.any_down()) {
         ui.ctx().data_mut(|d| d.remove::<bool>(Id::new(format!("is_resizing_column_{}", pane_tag))));
@@ -2346,6 +2365,8 @@ fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, lay
         head_rect.bottom(),
         Stroke::new(1.0_f32, c.border()),
     );
+
+    head_rect
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2396,11 +2417,12 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
 
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
+            let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
                 state.selection.clear();
             }
-            if ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -2410,7 +2432,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
             let rb_rel_y_id = Id::new(format!("rubber_band_rel_y_compact_{}", pane_tag));
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_compact_{}", pane_tag));
 
-            if is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if bg_rect.contains(origin) && origin.x > bg_rect.min.x + 16.0 {
                         let drag_delta = cur_pos - origin;
@@ -2428,7 +2450,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         }
                     }
                 }
-            } else if !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -2537,9 +2559,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                 |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
                             let mut drew_thumb = false;
                             if is_media {
-                                let th_id = egui::Id::new(format!("thumb_{}_lo", entry.path));
-                                let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(th_id));
-                                if let Some(ref h) = handle {
+                                if let Some(ref h) = ensure_list_thumbnail(ui, &entry.path, 300) {
                                     let tex_sz = h.size();
                                     let aspect = if tex_sz[1] > 0 { tex_sz[0] as f32 / tex_sz[1] as f32 } else { 1.0 };
                                     let (fit_w, fit_h) = if aspect >= 1.0 {
@@ -2552,60 +2572,6 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                     painter.image(h.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                     painter.rect_stroke(tr, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
                                     drew_thumb = true;
-                                } else {
-                                    // Asynchronously request low-quality thumbnail
-                                    use crate::backend::thumbnails::{get_thumbnail, jpeg_to_color_image, ThumbQuality};
-                                    let req = egui::Id::new(format!("lstreq_{}", entry.path));
-                                    let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
-                                    if !loading {
-                                        let p = entry.path.clone();
-                                        let ctx2 = ui.ctx().clone();
-                                        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
-                                            if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
-                                                if let Some(ci) = jpeg_to_color_image(&j) {
-                                                    ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
-                                                    ctx2.request_repaint();
-                                                }
-                                            }
-                                        });
-                                        if spawned {
-                                            ui.ctx().data_mut(|d| d.insert_temp(req, true));
-                                        }
-                                    }
-                                    let raw: Option<(egui::ColorImage, String)> =
-                                        ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));
-                                    if let Some((ci, p)) = raw {
-                                        let h = ui.ctx().load_texture(format!("lthumb_{}", p), ci, egui::TextureOptions::LINEAR);
-                                        let tex_sz = h.size();
-                                        let aspect = if tex_sz[1] > 0 { tex_sz[0] as f32 / tex_sz[1] as f32 } else { 1.0 };
-                                        let (fit_w, fit_h) = if aspect >= 1.0 {
-                                            (icon_sz, (icon_sz / aspect).max(1.0))
-                                        } else {
-                                            ((icon_sz * aspect).max(1.0), icon_sz)
-                                        };
-                                        let tr = Rect::from_center_size(icon_rect.center(), Vec2::new(fit_w, fit_h));
-                                        painter.rect_filled(tr, Rounding::same(s.radius_sm), Color32::from_black_alpha(25));
-                                        painter.image(h.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                                        painter.rect_stroke(tr, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
-                                        drew_thumb = true;
-
-                                        ui.ctx().data_mut(|d| {
-                                            let th_key = format!("thumb_{}_lo", p);
-                                            d.insert_temp(egui::Id::new(&th_key), h);
-                                            d.remove::<(egui::ColorImage, String)>(egui::Id::new(format!("lstraw_{}", p)));
-
-                                            let lru_id = egui::Id::new("list_thumb_lru_keys");
-                                            let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
-                                            lru.push_back(th_key);
-                                            while lru.len() > 300 {
-                                                if let Some(old_key) = lru.pop_front() {
-                                                    d.remove::<egui::TextureHandle>(egui::Id::new(&old_key));
-                                                }
-                                            }
-                                            d.insert_temp(lru_id, lru);
-                                        });
-                                        ui.ctx().request_repaint();
-                                    }
                                 }
                             }
                             if !drew_thumb {
@@ -2736,14 +2702,10 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             });
                         }
 
-                        if resp.drag_started() {
-                            if !state.selection.is_selected(&entry.path) {
-                                state.selection.select_only(entry.path.clone());
-                            }
-                            let sources = state.selected_paths();
-                            let copy = ui.input(|i| i.modifiers.ctrl);
-                            spawn_native_drag(&sources);
-                            state.drag.start(sources, copy);
+                        let press_orig = ui.ctx().input(|i| i.pointer.press_origin());
+                        let compact_drag_orig = press_orig.map_or(false, |p| rect.contains(p));
+                        if should_begin_item_drag(ui, state, &resp, compact_drag_orig, is_renaming) {
+                            begin_item_drag(ui, t, state, entry, None);
                         }
 
                         // Drop target for folders
@@ -2751,24 +2713,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                             .or_else(|| ui.ctx().pointer_hover_pos())
                             .map(|p| rect.contains(p))
                             .unwrap_or(false);
-
-                        let is_self_dragged = state.drag.sources.iter().any(|s| {
-                            s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
-                        });
-
-                        if state.drag.dragging && entry.is_dir && is_pointer_over && !is_self_dragged {
-                            state.drag.target_dir = Some(entry.path.clone());
-                            ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(2.0_f32, c.accent()));
-                            if ui.input(|i| i.pointer.any_released()) {
-                                let dest = entry.path.clone();
-                                let sources = state.drag.sources.clone();
-                                let copy = state.drag.copy_mode;
-                                state.drag.cancel();
-                                if !sources.contains(&dest) {
-                                    state.start_transfer_drag(sources, dest, copy);
-                                }
-                            }
-                        }
+                        handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
                     }
                 });
                 ui.add_space(row_gap);
@@ -2813,10 +2758,380 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
         });
 }
 
+fn should_begin_item_drag(
+    ui: &Ui,
+    state: &AppState,
+    resp: &Response,
+    drag_originated_on_item: bool,
+    is_renaming: bool,
+) -> bool {
+    if !resp.drag_started()
+        || !drag_originated_on_item
+        || is_renaming
+        || state.is_rubber_banding
+        || state.is_resizing_preview
+        || state.is_resizing_sidebar
+    {
+        return false;
+    }
+    // 1-2px yanlışlıkla titremeleri engelle: en az ~4px hareket bekle
+    ui.ctx().input(|i| {
+        if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.interact_pos().or(i.pointer.latest_pos())) {
+            (cur - orig).length() >= 4.0
+        } else {
+            true
+        }
+    })
+}
+
+fn begin_item_drag(ui: &Ui, t: &AexTheme, state: &mut AppState, entry: &FileEntry, idx_opt: Option<usize>) {
+    let selected = if let Some(idx) = idx_opt {
+        state.selection.is_selected_at(&entry.path, idx)
+    } else {
+        state.selection.is_selected(&entry.path)
+    };
+    if !selected {
+        state.selection.select_only(entry.path.clone());
+    }
+    let sources = state.selected_paths();
+    let copy = ui.input(|i| i.modifiers.ctrl);
+    // Sürükle-bırak panoyu kirletmez; pencere dışına taşındığında net ve okunur kartlı Wayland DnD motorunu başlatır
+    spawn_native_drag_card(ui.ctx(), t, &sources, copy);
+    state.drag.start(sources, copy);
+}
+
+fn handle_folder_drop_target(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    entry: &FileEntry,
+    rect: Rect,
+    rounding: f32,
+    is_pointer_over: bool,
+) {
+    if !state.drag.dragging || !entry.is_dir || !is_pointer_over {
+        return;
+    }
+    let is_self_dragged = state.drag.sources.iter().any(|s| {
+        s == &entry.path || std::path::Path::new(&entry.path).starts_with(std::path::Path::new(s))
+    });
+    if is_self_dragged {
+        return;
+    }
+    // Kaynakların tamamı zaten bu klasörün içindeyse gereksiz hedef göstergesi çizme
+    let all_already_inside = !state.drag.sources.is_empty()
+        && state.drag.sources.iter().all(|s| {
+            std::path::Path::new(s)
+                .parent()
+                .map_or(false, |p| p == std::path::Path::new(&entry.path))
+        });
+    if all_already_inside && !state.drag.copy_mode {
+        return;
+    }
+
+    let c = &t.colors;
+    state.drag.target_dir = Some(entry.path.clone());
+    let hl_col = if state.drag.copy_mode { c.accent() } else { c.info() };
+    ui.painter().rect_stroke(rect, Rounding::same(rounding), Stroke::new(2.2_f32, hl_col));
+    ui.painter().rect_filled(
+        rect,
+        Rounding::same(rounding),
+        Color32::from_rgba_unmultiplied(hl_col.r(), hl_col.g(), hl_col.b(), 48),
+    );
+
+    if ui.input(|i| i.pointer.any_released()) {
+        let dest = entry.path.clone();
+        let sources = state.drag.sources.clone();
+        let copy = state.drag.copy_mode;
+        state.drag.cancel();
+        if !sources.contains(&dest) {
+            state.start_transfer_drag(sources, dest, copy);
+        }
+    }
+}
+
 pub fn spawn_native_drag(sources: &[String]) {
     if sources.is_empty() { return; }
     // Wayland için dosyanın gerçek thumbnail'i veya şık koyu tema kartı önizlemesi üretilip verilir
     let preview = crate::backend::thumbnails::generate_drag_preview_bgra(sources);
+    winit::start_drag_files(sources.to_vec(), preview);
+}
+
+fn blit_galley_to_bgra(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    font_img: &egui::FontImage,
+    galley: &egui::Galley,
+    origin_x: f32,
+    origin_y: f32,
+    rgb: [u8; 3],
+    clip_max_x: f32,
+) {
+    let fw = font_img.size[0];
+    let fh = font_img.size[1];
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    for row in &galley.rows {
+        for glyph in &row.glyphs {
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            let dx0 = origin_x + glyph.pos.x + glyph.uv_rect.offset.x;
+            let dy0 = origin_y + glyph.pos.y + glyph.uv_rect.offset.y;
+            let gw = glyph.uv_rect.size.x;
+            let gh = glyph.uv_rect.size.y;
+            if gw <= 0.0 || gh <= 0.0 || dx0 >= clip_max_x {
+                continue;
+            }
+            let u0 = glyph.uv_rect.min[0] as f32;
+            let v0 = glyph.uv_rect.min[1] as f32;
+            let uw = (glyph.uv_rect.max[0].saturating_sub(glyph.uv_rect.min[0])) as f32;
+            let vh = (glyph.uv_rect.max[1].saturating_sub(glyph.uv_rect.min[1])) as f32;
+            if uw <= 0.0 || vh <= 0.0 {
+                continue;
+            }
+            let x_start = (dx0.floor() as i32).max(0);
+            let x_end = ((dx0 + gw).min(clip_max_x).ceil() as i32).min(w as i32);
+            let y_start = (dy0.floor() as i32).max(0);
+            let y_end = ((dy0 + gh).ceil() as i32).min(h as i32);
+
+            for py in y_start..y_end {
+                let ty = ((py as f32 + 0.5 - dy0) / gh).clamp(0.0, 0.9999);
+                let sy = ((v0 + ty * vh) as usize).min(fh - 1);
+                for px in x_start..x_end {
+                    let tx = ((px as f32 + 0.5 - dx0) / gw).clamp(0.0, 0.9999);
+                    let sx = ((u0 + tx * uw) as usize).min(fw - 1);
+                    let cov = font_img.pixels[sy * fw + sx].clamp(0.0, 1.0);
+                    let a = (cov * 255.0).round() as u8;
+                    if a > 2 {
+                        crate::backend::thumbnails::blend_bgra_pixel(buf, w, h, px, py, rgb[0], rgb[1], rgb[2], a);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pencere dışına sürüklemede şeffaf boş kutu yerine Net İkon + Dosya Adı + Sayaç Kartı üretir
+pub fn build_wayland_drag_card_bgra(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    sources: &[String],
+    copy_mode: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if sources.is_empty() {
+        return None;
+    }
+    let first = &sources[0];
+    let p = std::path::Path::new(first);
+    let is_dir = p.is_dir();
+    let count = sources.len();
+    let raw_name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| first.clone());
+    let trunc_name = if raw_name.chars().count() > 22 {
+        format!("{}…", raw_name.chars().take(21).collect::<String>())
+    } else {
+        raw_name.clone()
+    };
+
+    let (icon_str, icon_col) = if is_dir {
+        (super::icon(t, "folder"), Color32::from_rgb(250, 200, 60))
+    } else {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+        let entry = FileEntry {
+            name: raw_name,
+            path: first.clone(),
+            is_dir: false,
+            is_symlink: p.is_symlink(),
+            size: 0,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: String::new(),
+            mime_type: String::new(),
+            extension: ext,
+            hidden: false,
+            is_executable: false,
+        };
+        (super::file_icon(t, &entry), super::icon_color_for_entry(t, &entry))
+    };
+
+    let (icon_galley, name_galley, count_galley, font_img) = ctx.fonts(|f| {
+        let ig = f.layout_no_wrap(icon_str.to_string(), FontId::new(18.0, FontFamily::Monospace), Color32::WHITE);
+        let ng = f.layout_no_wrap(trunc_name.clone(), FontId::new(12.5, FontFamily::Proportional), Color32::WHITE);
+        let cg = if count > 1 {
+            Some(f.layout_no_wrap(format!("+{}", count - 1), FontId::new(10.5, FontFamily::Proportional), Color32::WHITE))
+        } else {
+            None
+        };
+        let img = f.image();
+        (ig, ng, cg, img)
+    });
+
+    let pill_w = count_galley.as_ref().map(|g| g.size().x + 12.0).unwrap_or(0.0);
+    let text_w = name_galley.size().x.min(185.0);
+    let card_w_f = (8.0 + 30.0 + 8.0 + text_w + if pill_w > 0.0 { 8.0 + pill_w } else { 0.0 } + 12.0).clamp(130.0, 310.0);
+    let card_h_f = 42.0_f32;
+    let stack = if count > 1 { 4usize } else { 0usize };
+    let w = (card_w_f.ceil() as usize) + stack;
+    let h = (card_h_f.ceil() as usize) + stack;
+
+    let mut bgra = vec![0u8; w * h * 4];
+    let bg = t.colors.bg_crust();
+    let surf = t.colors.bg_surface1();
+    let accent = t.colors.accent();
+    let txt = t.colors.text_primary();
+    let border_col = if copy_mode { accent } else { t.colors.border_focus() };
+
+    if count > 1 {
+        crate::backend::thumbnails::draw_rounded_rect_bgra(
+            &mut bgra,
+            w,
+            h,
+            stack as f32,
+            stack as f32,
+            card_w_f,
+            card_h_f,
+            9.0,
+            [surf.r(), surf.g(), surf.b(), 235],
+            Some(([t.colors.border().r(), t.colors.border().g(), t.colors.border().b(), 235], 1.0)),
+        );
+    }
+
+    // Ana opak koyu kart gövdesi (alpha = 250 -> pencere dışında asla silik şeffaf görünmez!)
+    crate::backend::thumbnails::draw_rounded_rect_bgra(
+        &mut bgra,
+        w,
+        h,
+        0.0,
+        0.0,
+        card_w_f,
+        card_h_f,
+        9.0,
+        [bg.r(), bg.g(), bg.b(), 250],
+        Some(([border_col.r(), border_col.g(), border_col.b(), 255], 1.6)),
+    );
+
+    // Sol küçük önizleme veya dosya/klasör simgesi (30x30)
+    if let Some(rgba) = crate::backend::thumbnails::load_cached_or_small_thumb(p, 30, 30) {
+        let tx0 = 6i32;
+        let ty0 = 6i32;
+        for py in 0..30usize {
+            for px in 0..30usize {
+                let rx = if px < 5 { 5 - px } else if px >= 25 { px - 24 } else { 0 };
+                let ry = if py < 5 { 5 - py } else if py >= 25 { py - 24 } else { 0 };
+                if rx * rx + ry * ry > 25 {
+                    continue;
+                }
+                let pix = rgba.get_pixel(px as u32, py as u32);
+                crate::backend::thumbnails::blend_bgra_pixel(
+                    &mut bgra,
+                    w,
+                    h,
+                    tx0 + px as i32,
+                    ty0 + py as i32,
+                    pix[0],
+                    pix[1],
+                    pix[2],
+                    pix[3],
+                );
+            }
+        }
+        crate::backend::thumbnails::draw_rounded_rect_bgra(
+            &mut bgra,
+            w,
+            h,
+            6.0,
+            6.0,
+            30.0,
+            30.0,
+            5.0,
+            [0, 0, 0, 0],
+            Some(([border_col.r(), border_col.g(), border_col.b(), 210], 1.0)),
+        );
+    } else {
+        crate::backend::thumbnails::draw_rounded_rect_bgra(
+            &mut bgra,
+            w,
+            h,
+            6.0,
+            6.0,
+            30.0,
+            30.0,
+            6.0,
+            [surf.r(), surf.g(), surf.b(), 240],
+            None,
+        );
+        let ix = 6.0 + (30.0 - icon_galley.size().x) * 0.5;
+        let iy = 6.0 + (30.0 - icon_galley.size().y) * 0.5;
+        blit_galley_to_bgra(
+            &mut bgra,
+            w,
+            h,
+            &font_img,
+            &icon_galley,
+            ix,
+            iy,
+            [icon_col.r(), icon_col.g(), icon_col.b()],
+            36.0,
+        );
+    }
+
+    // Dosya / klasör adı metni
+    let text_x = 44.0_f32;
+    let text_max_x = if pill_w > 0.0 {
+        card_w_f - 10.0 - pill_w - 6.0
+    } else {
+        card_w_f - 10.0
+    };
+    let text_y = (card_h_f - name_galley.size().y) * 0.5;
+    blit_galley_to_bgra(
+        &mut bgra,
+        w,
+        h,
+        &font_img,
+        &name_galley,
+        text_x,
+        text_y,
+        [txt.r(), txt.g(), txt.b()],
+        text_max_x,
+    );
+
+    // Çoklu seçim (+N) rozeti
+    if let Some(ref cg) = count_galley {
+        let px0 = card_w_f - 10.0 - pill_w;
+        let py0 = (card_h_f - 18.0) * 0.5;
+        crate::backend::thumbnails::draw_rounded_rect_bgra(
+            &mut bgra,
+            w,
+            h,
+            px0,
+            py0,
+            pill_w,
+            18.0,
+            9.0,
+            [accent.r(), accent.g(), accent.b(), 255],
+            None,
+        );
+        let cx = px0 + (pill_w - cg.size().x) * 0.5;
+        let cy = (card_h_f - cg.size().y) * 0.5;
+        blit_galley_to_bgra(&mut bgra, w, h, &font_img, cg, cx, cy, [16, 20, 28], card_w_f - 8.0);
+    }
+
+    Some((w as u32, h as u32, bgra))
+}
+
+pub fn spawn_native_drag_card(ctx: &egui::Context, t: &AexTheme, sources: &[String], copy_mode: bool) {
+    if sources.is_empty() {
+        return;
+    }
+    let preview = build_wayland_drag_card_bgra(ctx, t, sources, copy_mode)
+        .or_else(|| crate::backend::thumbnails::generate_drag_preview_bgra(sources));
     winit::start_drag_files(sources.to_vec(), preview);
 }
 
@@ -3438,9 +3753,60 @@ fn empty_view(ui: &mut Ui, t: &AexTheme, is_search: bool) {
 
 use crate::backend::thumbnails::{get_thumbnail, jpeg_to_color_image};
 
+/// Shared low-quality thumbnail loader with bounded LRU eviction across list, compact, and column views.
+fn ensure_list_thumbnail(ui: &mut Ui, path: &str, max_lru: usize) -> Option<egui::TextureHandle> {
+    use crate::backend::thumbnails::{get_thumbnail, jpeg_to_color_image, ThumbQuality};
+    let th_key = format!("thumb_{}_lo", path);
+    if let Some(h) = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new(&th_key))) {
+        return Some(h);
+    }
+
+    let req = egui::Id::new(format!("lstreq_{}", path));
+    let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
+    if !loading {
+        let p = path.to_string();
+        let ctx2 = ui.ctx().clone();
+        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
+            if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
+                if let Some(ci) = jpeg_to_color_image(&j) {
+                    ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
+                    ctx2.request_repaint();
+                }
+            }
+        });
+        if spawned {
+            ui.ctx().data_mut(|d| d.insert_temp(req, true));
+        }
+    }
+
+    let raw: Option<(egui::ColorImage, String)> =
+        ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", path))));
+    if let Some((ci, p)) = raw {
+        let h = ui.ctx().load_texture(format!("lthumb_{}", p), ci, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| {
+            let store_key = format!("thumb_{}_lo", p);
+            d.insert_temp(egui::Id::new(&store_key), h.clone());
+            d.remove::<(egui::ColorImage, String)>(egui::Id::new(format!("lstraw_{}", p)));
+
+            let lru_id = egui::Id::new("list_thumb_lru_keys");
+            let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
+            lru.push_back(store_key);
+            while lru.len() > max_lru {
+                if let Some(old_key) = lru.pop_front() {
+                    d.remove::<egui::TextureHandle>(egui::Id::new(&old_key));
+                }
+            }
+            d.insert_temp(lru_id, lru);
+        });
+        ui.ctx().request_repaint();
+        return Some(h);
+    }
+    None
+}
+
 fn draw_grid_thumbnail(
     ui: &mut Ui,
-    t: &AexTheme,
+    _t: &AexTheme,
     entry: &FileEntry,
     rect: Rect,
     item_w: f32,
@@ -3467,8 +3833,11 @@ fn draw_grid_thumbnail(
     let tint = Color32::from_rgba_unmultiplied(255, 255, 255,
         if is_cut { 102 } else { (255.0 * opacity) as u8 });
 
-    // ── GIF: animated frames ─────────────────────────────────────────────
-    if is_gif {
+    // ── GIF: animated frames (unbounded when enabled in Performance Settings) ─
+    let animate_gifs: bool = ui.ctx().data_mut(|d| {
+        d.get_temp(egui::Id::new("perf_animate_grid_gifs")).unwrap_or(true)
+    });
+    if is_gif && animate_gifs {
         let gif_id  = egui::Id::new(format!("gif_cache_{}", entry.path));
         let time_id = egui::Id::new(format!("gif_time_{}", entry.path));
 
@@ -3504,7 +3873,11 @@ fn draw_grid_thumbnail(
             ui.painter().image(h.id(), tr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
             ui.painter().rect_stroke(tr, Rounding::same(4.0), Stroke::new(1.0_f32, Color32::from_white_alpha(35)));
-            ui.ctx().request_repaint();
+            let wait_ms = acc.saturating_sub(elapsed).clamp(16, 200);
+            let win_focused = ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+            if win_focused {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
+            }
             return true;
         } else {
             // Load GIF frames in background
@@ -3517,8 +3890,8 @@ fn draw_grid_thumbnail(
                 std::thread::spawn(move || {
                     let frames = crate::ui::preview_panel::load_gif_frames(&path_c);
                     if !frames.is_empty() {
-                        let mut delays: Vec<u64> = Vec::new();
-                        let mut raw: Vec<egui::ColorImage> = Vec::new();
+                        let mut delays: Vec<u64> = Vec::with_capacity(frames.len());
+                        let mut raw: Vec<egui::ColorImage> = Vec::with_capacity(frames.len());
                         for frame in frames {
                             delays.push(frame.delay_ms);
                             raw.push(egui::ColorImage::from_rgba_unmultiplied(
@@ -3549,6 +3922,12 @@ fn draw_grid_thumbnail(
                     d.insert_temp(egui::Id::new(format!("gif_cache_{}", p)), handles);
                     d.insert_temp(egui::Id::new(format!("gif_delays_{}", p)), delays);
                     d.remove::<RawGif>(egui::Id::new(format!("gif_raw_{}", p)));
+
+                    // Track loaded GIF paths so manual "Clear RAM" in Settings can purge them on demand
+                    let keys_id = egui::Id::new("grid_gif_keys");
+                    let mut keys: std::collections::HashSet<String> = d.get_temp(keys_id).unwrap_or_default();
+                    keys.insert(p);
+                    d.insert_temp(keys_id, keys);
                 });
                 ui.ctx().request_repaint();
             }
@@ -3631,6 +4010,143 @@ fn draw_grid_thumbnail(
 // Inactive Pane Snapshot Rendering (100% pixel and font-identical to active pane)
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn draw_list_metadata_columns(
+    ui: &Ui,
+    c: &crate::theme::types::AexColors,
+    font_size_sm: f32,
+    rect: Rect,
+    row_h: f32,
+    columns: &[ListColumnInfo],
+    entry: &FileEntry,
+    du_sizes: &std::collections::HashMap<String, u64>,
+) {
+    for col in columns {
+        let cell_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x + col.x_start + 6.0, rect.min.y),
+            Pos2::new(rect.min.x + col.x_end - 8.0, rect.max.y),
+        );
+        if cell_rect.width() <= 6.0 {
+            continue;
+        }
+        let cell_right_x = cell_rect.max.x;
+        let cell_center_y = rect.min.y + row_h / 2.0;
+        let cell_painter = ui.painter().with_clip_rect(cell_rect.intersect(ui.clip_rect()));
+
+        let draw_right = |text_val: &str, family: FontFamily| {
+            let font_id = FontId::new(font_size_sm, family);
+            let fitted = truncate_to_width(ui, text_val, &font_id, cell_rect.width());
+            cell_painter.text(
+                Pos2::new(cell_right_x, cell_center_y),
+                Align2::RIGHT_CENTER,
+                fitted,
+                font_id,
+                c.text_hint(),
+            );
+        };
+
+        match col.key.as_str() {
+            "type" => {
+                let type_str = if entry.is_dir {
+                    "Klasör".to_string()
+                } else if !entry.extension.is_empty() {
+                    format!("{} Dosyası", entry.extension.to_uppercase())
+                } else {
+                    "Dosya".to_string()
+                };
+                draw_right(&type_str, FontFamily::Proportional);
+            }
+            "size" => {
+                let size_display = if entry.is_dir {
+                    format_dir_size_label_from_map(du_sizes, &entry.path, ui.ctx(), true)
+                } else {
+                    human_size(entry.size)
+                };
+                draw_right(&size_display, FontFamily::Proportional);
+            }
+            "perm" => {
+                let perm_str = if entry.permissions.is_empty() { "—" } else { &entry.permissions };
+                draw_right(perm_str, FontFamily::Monospace);
+            }
+            "created" => {
+                let cr_str = if entry.created.is_empty() { "—" } else { &entry.created };
+                draw_right(cr_str, FontFamily::Monospace);
+            }
+            "accessed" => {
+                let acc_str = if entry.accessed.is_empty() { "—" } else { &entry.accessed };
+                draw_right(acc_str, FontFamily::Monospace);
+            }
+            "modified" => {
+                let mod_str = if entry.modified.is_empty() { "—" } else { &entry.modified };
+                draw_right(mod_str, FontFamily::Monospace);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn list_headers_readonly(
+    ui: &mut Ui,
+    t: &AexTheme,
+    layout: &ListTableLayout,
+    sort_by: crate::state::SortBy,
+    sort_asc: bool,
+) -> Rect {
+    let c = &t.colors;
+    let (head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
+
+    let name_header_rect = Rect::from_min_max(
+        Pos2::new(head_rect.min.x + layout.name_x_start, head_rect.min.y),
+        Pos2::new((head_rect.min.x + layout.name_x_end - 5.0).max(head_rect.min.x + layout.name_x_start + 12.0), head_rect.max.y),
+    );
+    let name_label = if sort_by == crate::state::SortBy::Name {
+        format!("Ad {}", if sort_asc { "↑" } else { "↓" })
+    } else {
+        "Ad".to_string()
+    };
+    let hdr_font = FontId::new(t.typography.size_xs, FontFamily::Proportional);
+    let name_painter = ui.painter().with_clip_rect(name_header_rect.intersect(ui.clip_rect()));
+    let fitted_name = truncate_to_width(ui, &name_label, &hdr_font, (name_header_rect.width() - 8.0).max(8.0));
+    name_painter.text(
+        Pos2::new(name_header_rect.min.x + 4.0, head_rect.center().y),
+        Align2::LEFT_CENTER,
+        fitted_name,
+        hdr_font.clone(),
+        if sort_by == crate::state::SortBy::Name { c.accent() } else { c.text_hint() },
+    );
+    let div_col = Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 140);
+    ui.painter().vline(head_rect.min.x + layout.name_x_end, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(1.0, div_col));
+
+    for col in &layout.columns {
+        let col_rect = Rect::from_min_max(
+            Pos2::new(head_rect.min.x + col.x_start + 5.0, head_rect.min.y),
+            Pos2::new((head_rect.min.x + col.x_end - 5.0).max(head_rect.min.x + col.x_start + 8.0), head_rect.max.y),
+        );
+        let is_active_sort = sort_by == col.sort;
+        let lbl_text = if is_active_sort {
+            format!("{} {}", col.label, if sort_asc { "↑" } else { "↓" })
+        } else {
+            col.label.clone()
+        };
+        let col_painter = ui.painter().with_clip_rect(col_rect.intersect(ui.clip_rect()));
+        let fitted = truncate_to_width(ui, &lbl_text, &hdr_font, (col_rect.width() - 6.0).max(6.0));
+        col_painter.text(
+            Pos2::new(col_rect.max.x - 3.0, head_rect.center().y),
+            Align2::RIGHT_CENTER,
+            fitted,
+            hdr_font.clone(),
+            if is_active_sort { c.accent() } else { c.text_hint() },
+        );
+        ui.painter().vline(head_rect.min.x + col.x_end, head_rect.min.y + 4.0..=head_rect.max.y - 4.0, Stroke::new(1.0, div_col));
+    }
+
+    ui.painter().hline(
+        head_rect.left()..=head_rect.right(),
+        head_rect.bottom(),
+        Stroke::new(1.0_f32, c.border()),
+    );
+    head_rect
+}
+
 pub fn render_snapshot(
     ui: &mut Ui,
     t: &AexTheme,
@@ -3645,6 +4161,23 @@ pub fn render_snapshot_tagged(
     snap: &crate::state::PaneSnapshot,
     pane_tag: &str,
 ) {
+    let default_cols = crate::state::ListViewColumns::default();
+    render_snapshot_styled(ui, t, snap, pane_tag, &default_cols, true);
+}
+
+/// Pasif (odakta olmayan) Dual Pane panelini aktif panelle BİREBİR aynı ızgara/liste/kompakt
+/// yerleşim ve ScrollArea kimlikleriyle çizer; tıklamada ani zıplama veya kayma oluşmaz.
+pub fn render_snapshot_styled(
+    ui: &mut Ui,
+    t: &AexTheme,
+    snap: &crate::state::PaneSnapshot,
+    pane_tag: &str,
+    list_columns: &crate::state::ListViewColumns,
+    animate_gifs: bool,
+) {
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new("perf_animate_grid_gifs"), animate_gifs);
+    });
     ui.push_id(pane_tag, |ui| {
         let c  = &t.colors;
         let s  = &t.shape;
@@ -3654,6 +4187,11 @@ pub fn render_snapshot_tagged(
             .filter(|e| snap.dir.show_hidden || !e.hidden)
             .collect();
 
+        if snap.dir.is_loading && entries.is_empty() {
+            loading_view(ui, t);
+            return;
+        }
+
         if entries.is_empty() {
             empty_view(ui, t, false);
             return;
@@ -3662,13 +4200,9 @@ pub fn render_snapshot_tagged(
         match snap.view_mode {
             ViewMode::Grid => {
                 let item_size = (t.layout.grid_item_size * snap.view_scale).clamp(40.0, 240.0);
-                let gap = t.layout.grid_gap;
+                let gap = t.layout.grid_gap.max(12.0);
                 let available_w = ui.available_width();
                 let cols = ((available_w + gap) / (item_size + gap)).max(1.0) as usize;
-
-                let icon_font  = (item_size * 0.36).clamp(16.0, 64.0);
-                let name_font  = (item_size * 0.115).clamp(9.0, 14.0);
-                let badge_font = (item_size * 0.085).clamp(8.0, 11.0);
 
                 let thumb_q = if item_size < 100.0 {
                     crate::backend::thumbnails::ThumbQuality::Low
@@ -3678,225 +4212,417 @@ pub fn render_snapshot_tagged(
                     crate::backend::thumbnails::ThumbQuality::High
                 };
 
-                // Pane-tagged ID: Sol/Sağ panel geçişinde scroll asla sıfırlanmaz
+                let scroll_id = Id::new(format!("file_grid_{}", pane_tag)).with(&snap.nav.current_path);
+                let is_media_dir = entries.iter().any(|e| is_media_entry(e));
+
                 egui::ScrollArea::vertical()
-                    .id_salt(Id::new(format!("file_grid_{}", pane_tag)).with(&snap.nav.current_path))
+                    .id_salt(scroll_id)
                     .auto_shrink([false; 2])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                        let item_w = item_size;
-                        let item_h = (item_size * 1.18).round();
-                        egui::Frame::none().inner_margin(Margin::same(gap)).show(ui, |ui| {
-                            egui::Grid::new(format!("inactive_file_grid_{}", pane_tag))
-                                .min_col_width(item_w)
-                                .max_col_width(item_w)
-                                .spacing(Vec2::splat(gap))
-                                .show(ui, |ui| {
-                                for (idx, entry) in entries.iter().enumerate() {
-                                    if idx > 0 && idx % cols == 0 {
-                                        ui.end_row();
-                                    }
-                                    let is_sel = snap.selection.is_selected(&entry.path);
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(item_w, item_h),
-                                        Sense::hover(),
-                                    );
-                                    if ui.is_rect_visible(rect) {
-                                        let bg = if is_sel {
-                                            Color32::from_rgba_unmultiplied(
-                                                c.accent().r(), c.accent().g(), c.accent().b(), 38,
-                                            )
-                                        } else if resp.hovered() {
-                                            Color32::from_rgba_unmultiplied(
-                                                c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 95,
-                                            )
+                        if is_media_dir && snap.media_grid_style == crate::state::MediaGridStyle::Masonry {
+                            let col_w = ((available_w - (cols.saturating_sub(1)) as f32 * gap) / cols as f32).max(60.0);
+                            let mut col_assignments: Vec<Vec<usize>> = vec![Vec::new(); cols];
+                            let mut col_heights: Vec<f32> = vec![0.0; cols];
+
+                            for (idx, entry) in entries.iter().enumerate() {
+                                let shortest_col = col_heights.iter().enumerate().min_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap_or(0);
+                                col_assignments[shortest_col].push(idx);
+                                let est_h = if is_media_entry(entry) {
+                                    let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
+                                    let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(&cache_key)));
+                                    let aspect = handle.as_ref().map(|h| (h.size_vec2().x / h.size_vec2().y).clamp(0.4, 2.4)).unwrap_or(1.25);
+                                    ((col_w - 6.0) / aspect).clamp(col_w * 0.45, col_w * 1.5).round() + 42.0
+                                } else {
+                                    col_w * 1.05
+                                };
+                                col_heights[shortest_col] += est_h + gap;
+                            }
+
+                            ui.columns(cols, |columns| {
+                                for (col_i, col_ui) in columns.iter_mut().enumerate() {
+                                    col_ui.spacing_mut().item_spacing = Vec2::new(0.0, gap);
+                                    for &idx in &col_assignments[col_i] {
+                                        let entry = entries[idx];
+                                        let can_expand = col_assignments[col_i].last() == Some(&idx);
+                                        let is_sel = snap.selection.is_selected(&entry.path);
+                                        let is_media = is_media_entry(entry);
+                                        let thumb_h = if is_media {
+                                            let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
+                                            let handle: Option<egui::TextureHandle> = col_ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(&cache_key)));
+                                            let aspect = handle.as_ref().map(|h| (h.size_vec2().x / h.size_vec2().y).clamp(0.4, 2.4)).unwrap_or(1.25);
+                                            ((col_w - 6.0) / aspect).clamp(col_w * 0.45, col_w * 1.5).round()
                                         } else {
-                                            Color32::TRANSPARENT
+                                            (col_w * 0.65).round()
                                         };
+                                        let name_font = (col_w * 0.102).clamp(9.5, 12.5);
+                                        let badge_font = (col_w * 0.080).clamp(8.0, 10.5);
+                                        let font_id = FontId::new(name_font, FontFamily::Proportional);
+                                        let max_text_w = (col_w - 2.0).max(20.0);
+                                        let max_lines = if can_expand { 20 } else { 3 };
+                                        let name_lines = wrap_name_multiline_measured(col_ui, &entry.name, &font_id, max_text_w, max_lines);
+                                        let line_spacing = name_font * 1.20;
+                                        let label_h = if can_expand {
+                                            (name_lines.len() as f32 * line_spacing + 4.0).max(16.0)
+                                        } else {
+                                            (name_lines.len() as f32 * line_spacing + 4.0).clamp(16.0, 52.0)
+                                        };
+                                        let has_badge = entry.is_dir || entry.size > 0;
+                                        let badge_h = if has_badge { badge_font + 6.0 } else { 0.0 };
+                                        let total_card_h = thumb_h + label_h + badge_h + 12.0;
 
-                                        ui.painter().rect_filled(rect, Rounding::same(s.radius_md), bg);
-                                        if is_sel {
-                                            ui.painter().rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.5_f32, c.accent()));
-                                        }
-
-                                        let visual_center = rect.min + Vec2::new(item_w / 2.0, item_h * 0.35);
-                                        let drew_thumb = draw_grid_thumbnail(ui, t, entry, rect, item_w, item_h, thumb_q, false, 1.0);
-
-                                        if !drew_thumb {
-                                            let icon_str = file_icon(t, entry);
-                                            let icon_color = icon_color_for(t, entry);
-
-                                            ui.painter().text(
-                                                visual_center,
-                                                Align2::CENTER_CENTER,
-                                                icon_str,
-                                                FontId::new(icon_font, FontFamily::Proportional),
-                                                icon_color,
-                                            );
-                                        }
-
-                                        if entry.is_symlink {
-                                            ui.painter().text(
-                                                rect.min + Vec2::new(item_size * 0.76, item_size * 0.18),
-                                                Align2::CENTER_CENTER,
-                                                icon(t, "symlink"),
-                                                FontId::new(badge_font, FontFamily::Monospace),
-                                                c.info(),
-                                            );
-                                        }
-
-                                        let has_badge = !entry.is_dir && entry.size > 0 && item_size >= 60.0;
-                                        let name_center_y = if has_badge { item_size * 0.72 } else { item_size * 0.76 };
-                                        let name_rect_center = rect.min + Vec2::new(item_size / 2.0, name_center_y);
-
-                                        let max_chars = ((item_size - 10.0) / (name_font * 0.60)).max(6.0) as usize;
-                                        let name = truncate_name(&entry.name, max_chars);
-                                        ui.painter().text(
-                                            name_rect_center,
-                                            Align2::CENTER_CENTER,
-                                            &name,
-                                            FontId::new(name_font, FontFamily::Proportional),
-                                            c.text_primary(),
-                                        );
-
-                                        if has_badge {
-                                            let badge_center = rect.min + Vec2::new(item_size / 2.0, item_size * 0.88);
-                                            ui.painter().text(
-                                                badge_center,
-                                                Align2::CENTER_CENTER,
-                                                &human_size(entry.size),
-                                                FontId::new(badge_font, FontFamily::Proportional),
-                                                c.text_hint(),
-                                            );
+                                        let (rect, resp) = col_ui.allocate_exact_size(Vec2::new(col_w, total_card_h), Sense::hover());
+                                        if col_ui.is_rect_visible(rect) {
+                                            let painter = col_ui.painter().with_clip_rect(rect.intersect(col_ui.clip_rect()));
+                                            if is_sel {
+                                                let sel_bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38);
+                                                painter.rect_filled(rect, Rounding::same(s.radius_md), sel_bg);
+                                                painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.5_f32, c.accent()));
+                                            } else if resp.hovered() {
+                                                let hov_bg = Color32::from_rgba_unmultiplied(c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 95);
+                                                painter.rect_filled(rect, Rounding::same(s.radius_md), hov_bg);
+                                            }
+                                            let drew_thumb = draw_grid_thumbnail(col_ui, t, entry, rect, col_w, thumb_h, thumb_q, false, 1.0);
+                                            let label_top_y = rect.min.y + thumb_h + 6.0;
+                                            if !drew_thumb {
+                                                let icon_font = (col_w * 0.46).clamp(24.0, 60.0);
+                                                let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
+                                                painter.text(icon_center, Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
+                                            }
+                                            let name_center_y = label_top_y + label_h / 2.0;
+                                            let start_y = name_center_y - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
+                                            let text_col = if is_sel { c.accent() } else { c.text_primary() };
+                                            for (li, line) in name_lines.iter().enumerate() {
+                                                let ly = start_y + li as f32 * line_spacing;
+                                                let disp = if li + 1 == name_lines.len() { truncate_to_width(col_ui, line, &font_id, max_text_w) } else { line.clone() };
+                                                painter.text(Pos2::new(rect.center().x, ly), Align2::CENTER_CENTER, disp, font_id.clone(), text_col);
+                                            }
+                                            if has_badge {
+                                                let badge_text = if entry.is_dir {
+                                                    format_dir_size_label_from_map(&snap.du_sizes, &entry.path, col_ui.ctx(), false)
+                                                } else {
+                                                    format_nemo_size(entry.size)
+                                                };
+                                                let b_font = FontId::new(badge_font, FontFamily::Proportional);
+                                                let trunc = truncate_to_width(col_ui, &badge_text, &b_font, max_text_w);
+                                                painter.text(Pos2::new(rect.center().x, rect.max.y - 6.0), Align2::CENTER_CENTER, trunc, b_font, c.text_hint());
+                                            }
                                         }
                                     }
                                 }
                             });
-                    });
-                });
-        }
-        _ => {
-            let row_h = (t.layout.item_height * snap.view_scale).clamp(18.0, 80.0);
-            let show_thumb = row_h >= 24.0;
-            egui::ScrollArea::vertical()
-                .id_salt(Id::new(format!("file_list_{}", pane_tag)).with(&snap.nav.current_path))
-                .auto_shrink([false; 2])
-                .drag_to_scroll(false)
-                .show(ui, |ui| {
-                    for entry in entries {
-                        let is_sel = snap.selection.is_selected(&entry.path);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), row_h),
-                            Sense::hover(),
-                        );
-                        if ui.is_rect_visible(rect) {
-                            let bg = if is_sel {
-                                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38)
-                            } else if resp.hovered() {
-                                Color32::from_rgba_unmultiplied(c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 95)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
-                            if is_sel {
-                                ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, c.accent()));
-                            }
+                            ui.add_space(60.0);
+                        } else {
+                            let bg_rect = ui.clip_rect();
+                            let content_top_y = ui.cursor().min.y;
+                            let total_count = entries.len();
+                            let total_rows = (total_count + cols - 1) / cols;
+                            let item_w = item_size;
+                            let item_h = (item_size * 1.25).max(item_size + 38.0).round();
+                            let row_h = item_h + gap;
 
-                            let icon_x  = rect.min.x + sp.md + 4.0;
-                            let icon_cx = icon_x + t.icons.size_sm / 2.0;
+                            let view_top = (bg_rect.min.y - content_top_y).max(0.0);
+                            let view_bottom = (bg_rect.max.y - content_top_y).max(0.0);
+                            let first_row = if row_h > 0.0 { ((view_top / row_h).floor() as usize).min(total_rows) } else { 0 };
+                            let last_row = if row_h > 0.0 { (((view_bottom / row_h).ceil() as usize) + 1).min(total_rows) } else { total_rows };
+                            let start_row = first_row.saturating_sub(4);
+                            let end_row = (last_row + 4).min(total_rows);
 
-                            let ext = entry.extension.to_lowercase();
-                            let is_media = !entry.is_dir && matches!(ext.as_str(),
-                                "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg"
-                                |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"
-                                |"mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
-                            let mut drew_thumb = false;
+                            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                            let top_spacer = start_row as f32 * row_h;
+                            if top_spacer > 0.0 { ui.add_space(top_spacer); }
 
-                            if is_media && show_thumb {
-                                let th_sz  = (row_h - 4.0).max(16.0);
-                                let th_id  = egui::Id::new(format!("thumb_{}_lo", entry.path));
-                                let handle: Option<egui::TextureHandle> =
-                                    ui.ctx().data_mut(|d| d.get_temp(th_id));
-                                if let Some(ref h) = handle {
-                                    let tex_sz = h.size();
-                                    let aspect = if tex_sz[1] > 0 { tex_sz[0] as f32 / tex_sz[1] as f32 } else { 1.0 };
-                                    let (fit_w, fit_h) = if aspect >= 1.0 {
-                                        (th_sz, (th_sz / aspect).max(1.0))
-                                    } else {
-                                        ((th_sz * aspect).max(1.0), th_sz)
-                                    };
-                                    let tr = Rect::from_center_size(
-                                        Pos2::new(icon_cx, rect.center().y), Vec2::new(fit_w, fit_h));
-                                    ui.painter().image(h.id(), tr,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                                    drew_thumb = true;
-                                } else {
-                                    use crate::backend::thumbnails::{get_thumbnail, jpeg_to_color_image, ThumbQuality};
-                                    let req = egui::Id::new(format!("lstreq_{}", entry.path));
-                                    let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req).unwrap_or(false));
-                                    if !loading {
-                                        let p = entry.path.clone();
-                                        let ctx2 = ui.ctx().clone();
-                                        let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
-                                            if let Some(j) = get_thumbnail(&p, ThumbQuality::Low) {
-                                                if let Some(ci) = jpeg_to_color_image(&j) {
-                                                    ctx2.data_mut(|d| d.insert_temp(egui::Id::new(format!("lstraw_{}", p)), (ci, p.clone())));
-                                                    ctx2.request_repaint();
+                            for row_idx in start_row..end_row {
+                                let row_start = row_idx * cols;
+                                let row_end = (row_start + cols).min(total_count);
+                                let is_last_row = (row_idx + 1) >= total_rows;
+
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                                    for idx in row_start..row_end {
+                                        let entry = entries[idx];
+                                        let has_item_below = (idx + cols) < total_count;
+                                        let can_expand = is_last_row && !has_item_below;
+                                        let is_sel = snap.selection.is_selected(&entry.path);
+
+                                        let max_text_w = (item_w - 2.0).max(20.0);
+                                        let name_font = (item_w * 0.096).clamp(9.5, 12.5);
+                                        let sub_font = (name_font * 0.86).clamp(8.5, 10.5);
+                                        let name_font_id = FontId::new(name_font, FontFamily::Proportional);
+                                        let sub_font_id = FontId::new(sub_font, FontFamily::Proportional);
+                                        let line_spacing = name_font * 1.20;
+                                        let sub_line_step = sub_font * 1.25;
+                                        let max_lines = if can_expand { 20 } else { 3 };
+                                        let name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
+
+                                        let icon_area_h = (item_h * 0.52).round();
+                                        let label_top_y_offset = icon_area_h + 3.0;
+                                        let total_card_h = if !can_expand {
+                                            item_h
+                                        } else {
+                                            let name_pill_h = name_lines.len() as f32 * line_spacing + 4.0;
+                                            let needed_h = if item_h >= 105.0 {
+                                                label_top_y_offset + name_pill_h + sub_font * 0.7 + 2.0 + sub_line_step + sub_font * 0.7 + 8.0
+                                            } else {
+                                                label_top_y_offset + name_pill_h + 8.0
+                                            };
+                                            needed_h.max(item_h)
+                                        };
+
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(item_w, total_card_h), Sense::hover());
+                                        if ui.is_rect_visible(rect) {
+                                            let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                                            if is_sel {
+                                                let sel_bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38);
+                                                painter.rect_filled(rect, Rounding::same(s.radius_md), sel_bg);
+                                                painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.5_f32, c.accent()));
+                                            } else if resp.hovered() {
+                                                let hov_bg = Color32::from_rgba_unmultiplied(c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 95);
+                                                painter.rect_filled(rect, Rounding::same(s.radius_md), hov_bg);
+                                            }
+
+                                            let label_top_y = rect.min.y + label_top_y_offset;
+                                            let drew_thumb = draw_grid_thumbnail(ui, t, entry, rect, item_w, item_h, thumb_q, false, 1.0);
+                                            if !drew_thumb {
+                                                let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
+                                                let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
+                                                painter.text(icon_center, Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
+                                            }
+                                            if entry.is_symlink {
+                                                painter.text(rect.min + Vec2::new(item_w * 0.76, item_h * 0.16), Align2::CENTER_CENTER, icon(t, "symlink"), FontId::new(sub_font, FontFamily::Monospace), c.info());
+                                            }
+
+                                            let label_avail_h = (rect.min.y + item_h - 3.0 - label_top_y).max(18.0);
+                                            let pill_h = if !can_expand {
+                                                (name_lines.len() as f32 * line_spacing + 4.0).min(label_avail_h - 2.0)
+                                            } else {
+                                                name_lines.len() as f32 * line_spacing + 4.0
+                                            };
+                                            let y_name = label_top_y + pill_h / 2.0;
+                                            let y_size = y_name + pill_h / 2.0 + sub_font * 0.7 + 2.0;
+                                            let y_type = y_size + sub_line_step;
+                                            let show_details = item_h >= 105.0 && (!can_expand && (y_size + sub_font * 0.7 <= rect.min.y + item_h - 2.0) || can_expand);
+
+                                            let text_col = if is_sel { Color32::WHITE } else { c.text_primary() };
+                                            if is_sel {
+                                                let text_w = name_lines.iter().map(|l| ui.painter().layout_no_wrap(l.clone(), name_font_id.clone(), Color32::WHITE).size().x).fold(0.0_f32, f32::max);
+                                                let pill_rect = Rect::from_center_size(Pos2::new(rect.center().x, y_name), Vec2::new((text_w + 8.0).clamp(24.0, max_text_w), pill_h));
+                                                painter.rect_filled(pill_rect.intersect(rect.shrink(2.0)), Rounding::same(3.0), c.accent());
+                                            }
+                                            let start_y = y_name - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
+                                            for (li, line) in name_lines.iter().enumerate() {
+                                                let ly = start_y + li as f32 * line_spacing;
+                                                let disp = if li + 1 == name_lines.len() { truncate_to_width(ui, line, &name_font_id, max_text_w) } else { line.clone() };
+                                                painter.text(Pos2::new(rect.center().x, ly), Align2::CENTER_CENTER, disp, name_font_id.clone(), text_col);
+                                            }
+
+                                            if show_details {
+                                                let size_str = if entry.is_dir {
+                                                    format_dir_size_label_from_map(&snap.du_sizes, &entry.path, ui.ctx(), false)
+                                                } else {
+                                                    format_nemo_size(entry.size)
+                                                };
+                                                let disp_size = truncate_to_width(ui, &size_str, &sub_font_id, max_text_w);
+                                                painter.text(Pos2::new(rect.center().x, y_size), Align2::CENTER_CENTER, disp_size, sub_font_id.clone(), c.text_hint());
+                                                if y_type + sub_font * 0.7 <= rect.max.y - 1.0 {
+                                                    let disp_type = truncate_to_width(ui, entry_type_label(entry), &sub_font_id, max_text_w);
+                                                    painter.text(Pos2::new(rect.center().x, y_type), Align2::CENTER_CENTER, disp_type, sub_font_id, c.text_hint());
                                                 }
                                             }
-                                        });
-                                        if spawned {
-                                            ui.ctx().data_mut(|d| d.insert_temp(req, true));
                                         }
                                     }
-                                    let raw: Option<(egui::ColorImage, String)> =
-                                        ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(format!("lstraw_{}", entry.path))));
-                                    if let Some((ci, p)) = raw {
-                                        let h = ui.ctx().load_texture(format!("lthumb_{}", p), ci, egui::TextureOptions::LINEAR);
-                                        ui.ctx().data_mut(|d| {
-                                            d.insert_temp(egui::Id::new(format!("thumb_{}_lo", p)), h);
-                                            d.remove::<(egui::ColorImage, String)>(egui::Id::new(format!("lstraw_{}", p)));
-                                        });
-                                        ui.ctx().request_repaint();
+                                });
+                                ui.add_space(gap);
+                            }
+
+                            let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_h;
+                            if bottom_spacer > 0.0 { ui.add_space(bottom_spacer); }
+                            ui.add_space(60.0);
+                        }
+                    });
+            }
+            ViewMode::Compact => {
+                let col_w_base = (220.0 * snap.view_scale).clamp(160.0, 360.0);
+                let row_h = (28.0 * (snap.view_scale * 0.4 + 0.6)).clamp(22.0, 42.0);
+                let col_gap = 10.0;
+                let row_gap = 2.0;
+                let available_w = ui.available_width();
+                let cols = ((available_w + col_gap) / (col_w_base + col_gap)).max(1.0) as usize;
+                let actual_col_w = ((available_w - (cols.saturating_sub(1) as f32 * col_gap)) / cols as f32).max(120.0);
+
+                let scroll_id = Id::new(format!("file_compact_{}", pane_tag)).with(&snap.nav.current_path);
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .auto_shrink([false; 2])
+                    .drag_to_scroll(false)
+                    .show(ui, |ui| {
+                        let total_count = entries.len();
+                        let total_rows = (total_count + cols - 1) / cols;
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        for row_idx in 0..total_rows {
+                            let row_start = row_idx * cols;
+                            let row_end = (row_start + cols).min(total_count);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(col_gap, 0.0);
+                                for idx in row_start..row_end {
+                                    let entry = entries[idx];
+                                    let is_sel = snap.selection.is_selected(&entry.path);
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(actual_col_w, row_h), Sense::hover());
+                                    if ui.is_rect_visible(rect) {
+                                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                                        if is_sel {
+                                            let sel_bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 40);
+                                            painter.rect_filled(rect, Rounding::same(s.radius_sm), sel_bg);
+                                            painter.rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, c.accent()));
+                                        } else if resp.hovered() {
+                                            painter.rect_filled(rect, Rounding::same(s.radius_sm), c.bg_surface0());
+                                        }
+
+                                        let icon_sz = (row_h - 6.0).clamp(18.0, 24.0);
+                                        let icon_rect = Rect::from_center_size(Pos2::new(rect.min.x + 4.0 + icon_sz / 2.0, rect.center().y), Vec2::splat(icon_sz));
+                                        let ext = entry.extension.to_lowercase();
+                                        let is_media = !entry.is_dir && matches!(ext.as_str(), "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg"|"tiff"|"avif"|"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
+                                        let mut drew_thumb = false;
+                                        if is_media {
+                                            if let Some(ref h) = ensure_list_thumbnail(ui, &entry.path, 300) {
+                                                let tex_sz = h.size();
+                                                let aspect = if tex_sz[1] > 0 { tex_sz[0] as f32 / tex_sz[1] as f32 } else { 1.0 };
+                                                let (fit_w, fit_h) = if aspect >= 1.0 { (icon_sz, (icon_sz / aspect).max(1.0)) } else { ((icon_sz * aspect).max(1.0), icon_sz) };
+                                                let tr = Rect::from_center_size(icon_rect.center(), Vec2::new(fit_w, fit_h));
+                                                painter.image(h.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                                drew_thumb = true;
+                                            }
+                                        }
+                                        if !drew_thumb {
+                                            painter.text(icon_rect.center(), Align2::CENTER_CENTER, file_icon(t, entry), FontId::monospace(icon_sz * 0.85), icon_color_for(t, entry));
+                                        }
+
+                                        let size_font = FontId::proportional((row_h * 0.38).clamp(9.5, 11.5));
+                                        let size_text = if entry.is_dir {
+                                            format_dir_size_label_from_map(&snap.du_sizes, &entry.path, ui.ctx(), false)
+                                        } else {
+                                            format_nemo_size(entry.size)
+                                        };
+                                        let size_w = if !size_text.is_empty() {
+                                            let galley = ui.painter().layout_no_wrap(size_text.clone(), size_font.clone(), c.text_hint());
+                                            let sw = galley.size().x;
+                                            painter.text(Pos2::new(rect.max.x - 6.0, rect.center().y), Align2::RIGHT_CENTER, size_text, size_font, c.text_hint());
+                                            sw + 8.0
+                                        } else { 0.0 };
+
+                                        let name_font = FontId::proportional((row_h * 0.42).clamp(10.5, 13.0));
+                                        let name_left = icon_rect.max.x + 6.0;
+                                        let avail_name_w = (rect.max.x - size_w - 6.0 - name_left).max(20.0);
+                                        let display_name = truncate_to_width(ui, &entry.name, &name_font, avail_name_w);
+                                        painter.text(Pos2::new(name_left, rect.center().y), Align2::LEFT_CENTER, display_name, name_font, if is_sel { c.accent() } else { c.text_primary() });
                                     }
                                 }
-                            }
+                            });
+                            ui.add_space(row_gap);
+                        }
+                        ui.add_space(60.0);
+                    });
+            }
+            ViewMode::List | ViewMode::Columns => {
+                let row_h = (t.layout.item_height * snap.view_scale).clamp(18.0, 80.0);
+                let show_thumb = row_h >= 28.0;
+                let prefix_w = sp.md + 26.0;
+                let initial_avail_w = ui.available_width();
+                let initial_layout = ListTableLayout::compute_with_columns(initial_avail_w, prefix_w, list_columns);
 
-                            if !drew_thumb {
-                                ui.painter().text(
-                                    Pos2::new(icon_cx, rect.center().y),
-                                    Align2::CENTER_CENTER,
-                                    file_icon(t, entry),
-                                    FontId::new(t.icons.size_sm, FontFamily::Monospace),
-                                    icon_color_for(t, entry),
-                                );
-                            }
+                egui::ScrollArea::both()
+                    .id_salt(Id::new(format!("file_list_scroll_{}", pane_tag)).with(&snap.nav.current_path))
+                    .auto_shrink([false; 2])
+                    .drag_to_scroll(false)
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width().max(initial_layout.total_w);
+                        ui.set_min_width(avail_w);
+                        let layout = if (avail_w - initial_layout.total_w).abs() > 1.0 {
+                            ListTableLayout::compute_with_columns(avail_w, prefix_w, list_columns)
+                        } else {
+                            initial_layout
+                        };
 
-                            // Name
-                            ui.painter().text(
-                                rect.min + Vec2::new(sp.md + 26.0, rect.height() / 2.0),
-                                Align2::LEFT_CENTER,
-                                &entry.name,
-                                FontId::new(t.typography.size_sm, FontFamily::Proportional),
-                                if is_sel { c.text_primary() } else { c.text_secondary() },
-                            );
+                        let _head_rect = list_headers_readonly(ui, t, &layout, snap.dir.sort_by, snap.dir.sort_asc);
 
-                            // Size
-                            if !entry.is_dir && entry.size > 0 {
-                                ui.painter().text(
-                                    rect.max - Vec2::new(sp.md + 20.0, rect.height() / 2.0),
-                                    Align2::RIGHT_CENTER,
-                                    &human_size(entry.size),
-                                    FontId::new(t.typography.size_xs, FontFamily::Monospace),
-                                    c.text_hint(),
-                                );
+                        let bg_rect = ui.clip_rect();
+                        let list_top_y = ui.cursor().min.y;
+                        let view_top = (bg_rect.min.y - list_top_y).max(0.0);
+                        let view_bottom = (bg_rect.max.y - list_top_y).max(0.0);
+                        let total_count = entries.len();
+                        let first_idx = if row_h > 0.0 { ((view_top / row_h).floor() as usize).min(total_count) } else { 0 };
+                        let last_idx = if row_h > 0.0 { (((view_bottom / row_h).ceil() as usize) + 1).min(total_count) } else { total_count };
+                        let start_idx = first_idx.saturating_sub(4);
+                        let end_idx = (last_idx + 4).min(total_count);
+
+                        let top_spacer = start_idx as f32 * row_h;
+                        if top_spacer > 0.0 { ui.add_space(top_spacer); }
+
+                        for idx in start_idx..end_idx {
+                            let entry = entries[idx];
+                            let is_sel = snap.selection.is_selected(&entry.path);
+                            let w = avail_w.max(ui.available_width());
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                            let th_sz = (row_h - 4.0).clamp(16.0, 72.0);
+                            let icon_display_sz = (row_h * 0.60).clamp(15.0, 48.0);
+                            let icon_cx = rect.min.x + sp.md + 4.0 + (th_sz.max(icon_display_sz) / 2.0);
+                            let actual_name_x = (icon_cx + (th_sz.max(icon_display_sz) / 2.0) + 8.0).max(rect.min.x + layout.prefix_w);
+
+                            if ui.is_rect_visible(rect) {
+                                if is_sel {
+                                    let bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 36);
+                                    ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+                                    ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height())), Rounding::same(1.0), c.accent());
+                                } else if resp.hovered() {
+                                    let bg = Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 80);
+                                    ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+                                }
+
+                                let ext = entry.extension.to_lowercase();
+                                let is_media = !entry.is_dir && matches!(ext.as_str(),
+                                    "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg"
+                                    |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"
+                                    |"mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
+                                let mut drew_thumb = false;
+                                if is_media && show_thumb {
+                                    if let Some(ref h) = ensure_list_thumbnail(ui, &entry.path, 300) {
+                                        let tex_sz = h.size();
+                                        let aspect = if tex_sz[1] > 0 { tex_sz[0] as f32 / tex_sz[1] as f32 } else { 1.0 };
+                                        let (fit_w, fit_h) = if aspect >= 1.0 { (th_sz, (th_sz / aspect).max(1.0)) } else { ((th_sz * aspect).max(1.0), th_sz) };
+                                        let tr = Rect::from_center_size(Pos2::new(icon_cx, rect.center().y), Vec2::new(fit_w, fit_h));
+                                        ui.painter().image(h.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                        drew_thumb = true;
+                                    }
+                                }
+                                if !drew_thumb {
+                                    ui.painter().text(Pos2::new(icon_cx, rect.center().y), Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_display_sz, FontFamily::Monospace), icon_color_for(t, entry));
+                                }
+
+                                let name_right_edge = rect.min.x + layout.name_x_end - 8.0;
+                                let max_name_w = (name_right_edge - actual_name_x).max(24.0);
+                                let name_font_sz = (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0);
+                                let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
+                                let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
+                                let avail_label_w = (max_name_w - sym_reserve).max(16.0);
+                                let name_text = truncate_to_width(ui, &entry.name, &name_font_id, avail_label_w);
+                                let name_clip = Rect::from_min_max(Pos2::new(actual_name_x - 2.0, rect.min.y), Pos2::new(name_right_edge, rect.max.y));
+                                let name_painter = ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect()));
+                                let galley = name_painter.layout_no_wrap(name_text, name_font_id, if is_sel { c.text_primary() } else { c.text_secondary() });
+                                name_painter.galley(Pos2::new(actual_name_x, rect.min.y + (row_h - galley.size().y) / 2.0), galley, Color32::TRANSPARENT);
+
+                                draw_list_metadata_columns(ui, c, t.typography.size_sm, rect, row_h, &layout.columns, entry, &snap.du_sizes);
+
+                                ui.painter().hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(0.5_f32, c.border()));
                             }
                         }
-                    }
-                });
+
+                        let bottom_spacer = (total_count.saturating_sub(end_idx)) as f32 * row_h;
+                        if bottom_spacer > 0.0 { ui.add_space(bottom_spacer); }
+                        ui.add_space(60.0);
+                    });
+            }
         }
-    }
     });
 }
 
@@ -4012,6 +4738,7 @@ mod tests {
 
         // Extreme length wraps with ellipsis
         let (l1, l2) = wrap_name_two_lines("super_hyper_extremely_long_unreasonably_extended_filename_for_test.txt", 12);
+        assert!(!l1.is_empty());
         assert!(l2.is_some());
         let l2_str = l2.unwrap();
         assert!(l2_str.ends_with('…'));

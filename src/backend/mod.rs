@@ -11,3 +11,4 @@ pub mod thumbnails;
 pub mod git;
 pub mod checksum;
 pub mod adb;
+pub mod sys_deps;

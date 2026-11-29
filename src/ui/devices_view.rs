@@ -13,42 +13,92 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    // Başlık
+    // Başlık + Disk Filtre Seçenekleri
     ui.add_space(sp.lg);
     ui.horizontal(|ui| {
         ui.add_space(sp.xl);
         ui.label(
-            RichText::new(format!("{} Devices", icon(t, "drive")))
+            RichText::new(format!("{} Diskler & Cihazlar", icon(t, "drive")))
                 .color(c.text_primary())
                 .size(t.typography.size_xl)
                 .strong()
         );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(sp.xl);
+            let mut all_d = state.perf_settings.show_all_disks;
+            if ui.checkbox(&mut all_d, RichText::new("Tüm Gizli Bölümler (EFI/Swap)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                state.perf_settings.show_all_disks = all_d;
+                state.save_perf_settings();
+            }
+            ui.add_space(sp.md);
+            let mut sys_d = state.perf_settings.show_system_disks;
+            if ui.checkbox(&mut sys_d, RichText::new("Sistem Diskleri (/)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                state.perf_settings.show_system_disks = sys_d;
+                state.save_perf_settings();
+            }
+        });
     });
     ui.add_space(sp.md);
 
-    let mut drives = state.sidebar.drives.clone();
-    // Sort mounted drives: Root "/" first, then by mount_point / name
-    drives.sort_by(|a, b| {
-        if a.mount_point == "/" {
-            std::cmp::Ordering::Less
-        } else if b.mount_point == "/" {
-            std::cmp::Ordering::Greater
-        } else {
-            a.mount_point.cmp(&b.mount_point)
-        }
-    });
+    let show_sys = state.perf_settings.show_system_disks;
+    let show_all = state.perf_settings.show_all_disks;
+    let blocks = crate::backend::mounts::filter_and_sort_block_devices(
+        &state.sidebar.block_devices,
+        show_sys,
+        show_all,
+    );
 
-    let mut blocks = state.sidebar.block_devices.clone();
-    blocks.sort_by(|a, b| {
-        let a_root = a.mount_point.as_deref() == Some("/");
-        let b_root = b.mount_point.as_deref() == Some("/");
-        if a_root != b_root {
-            return if a_root { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+    let raw_drives: Vec<DriveInfo> = state.sidebar.drives.iter().filter(|d| {
+        if show_all {
+            return true;
         }
-        if a.is_mounted != b.is_mounted {
-            return if a.is_mounted { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        let is_util = matches!(d.mount_point.as_str(), "/boot" | "/boot/efi" | "/efi")
+            || d.mount_point.starts_with("/boot/")
+            || d.mount_point.starts_with("/var/")
+            || d.mount_point.starts_with("/snap");
+        if is_util {
+            return false;
         }
-        a.label.cmp(&b.label)
+        if !show_sys && d.mount_point == "/" {
+            return false;
+        }
+        true
+    }).cloned().collect();
+
+    // Aynı blok aygıtını (/ ve /home gibi Btrfs alt birimleri) "Dosya Sistemi (/)" olarak iki kez gösterme!
+    let mut drives: Vec<DriveInfo> = Vec::with_capacity(raw_drives.len());
+    let mut seen_devs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mount_prio = |mp: &str| -> u8 {
+        if mp == "/" { 0 }
+        else if mp.starts_with("/run/media/") || mp.starts_with("/media/") { 1 }
+        else if mp == "/home" { 2 }
+        else { 3 }
+    };
+    for d in raw_drives {
+        if d.device.starts_with("/dev/") {
+            if let Some(&prev_idx) = seen_devs.get(&d.device) {
+                if mount_prio(&d.mount_point) < mount_prio(&drives[prev_idx].mount_point) {
+                    drives[prev_idx] = d;
+                }
+                continue;
+            }
+            seen_devs.insert(d.device.clone(), drives.len());
+        }
+        drives.push(d);
+    }
+
+    // Sort mounted drives cleanly: Removable/USB -> Root / -> /home -> other mounted by friendly name
+    drives.sort_by(|a, b| {
+        let rank = |d: &DriveInfo| -> u8 {
+            if d.mount_point.starts_with("/run/media/") || d.mount_point.starts_with("/media/") { 0 }
+            else if d.mount_point == "/" { 1 }
+            else if d.mount_point == "/home" { 2 }
+            else if !d.mount_point.starts_with("/boot") && !d.mount_point.starts_with("/var") { 3 }
+            else { 4 }
+        };
+        rank(a).cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
     });
 
     let adb_devices = state.sidebar.adb_devices.clone();
@@ -118,7 +168,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(sp.md);
                     for dev in &unmounted {
-                        unmounted_card(ui, t, state, dev, card_w, card_h);
+                        unmounted_card(ui, t, state, dev, card_w, card_h, tx);
                     }
                 });
             }
@@ -185,8 +235,18 @@ fn drive_card(
                 Color32::from_rgb(0, 120, 215));
         }
 
-        // İsim
-        let name = truncate(&drive.name, 22);
+        let friendly_name = if drive.mount_point == "/" {
+            "Dosya Sistemi (/)".to_string()
+        } else if drive.mount_point == "/home" {
+            "Ana Dizin (/home)".to_string()
+        } else {
+            state.sidebar.block_devices.iter()
+                .find(|b| b.mount_point.as_deref() == Some(drive.mount_point.as_str()))
+                .or_else(|| state.sidebar.block_devices.iter().find(|b| b.device == drive.device))
+                .map(|b| b.friendly_name())
+                .unwrap_or_else(|| drive.name.clone())
+        };
+        let name = truncate(&friendly_name, 26);
         ui.painter().text(
             rect.min + Vec2::new(pad, pad + 30.0), Align2::LEFT_TOP, &name,
             FontId::new(t.typography.size_sm, FontFamily::Proportional), c.text_primary(),
@@ -229,44 +289,71 @@ fn drive_card(
         );
     }
 
+    // Sağ üstte hızlı Çıkar / Unmount (⏏) butonu + tıkla gezin / sağ tık menüsü
+    let can_eject = !matches!(
+        drive.mount_point.as_str(),
+        "/" | "/home" | "/boot" | "/boot/efi" | "/efi"
+    ) && !drive.mount_point.starts_with("/var/")
+      && !drive.mount_point.starts_with("/boot/");
+
+    let mut ejected_click = false;
+    if can_eject {
+        let eject_rect = Rect::from_center_size(
+            Pos2::new(rect.right() - sp.md - 6.0, rect.top() + sp.md + 8.0),
+            Vec2::splat(22.0),
+        );
+        let eject_resp = ui.interact(
+            eject_rect,
+            ui.id().with(format!("dv_eject_{}_{}", drive.device, drive.mount_point)),
+            Sense::click(),
+        ).on_hover_text("Sürücüyü Çıkar / Unmount");
+        let ej_col = if eject_resp.hovered() {
+            ui.painter().rect_filled(eject_rect, Rounding::same(5.0), c.warning().linear_multiply(0.25));
+            c.warning()
+        } else {
+            c.text_hint()
+        };
+        ui.painter().text(
+            eject_rect.center(),
+            Align2::CENTER_CENTER,
+            "⏏",
+            FontId::new(13.0, FontFamily::Proportional),
+            ej_col,
+        );
+        if eject_resp.clicked() {
+            ejected_click = true;
+            crate::ui::sidebar::spawn_unmount_device(drive.device.clone(), tx);
+        }
+    }
+
     // Tıklama — içine gir
-    if resp.double_clicked() || resp.clicked() {
+    if !ejected_click && (resp.double_clicked() || resp.clicked()) {
         state.panels.close();
         state.navigate(drive.mount_point.clone());
     }
 
-    // Sağ tık menüsü
+    // Sağ tık menüsü (Sidebar ile ortak: Aç, Sekmede Aç, Çıkar/Unmount, Disk Adı Değiştir, Özellikler)
+    let matched_block = state.sidebar.block_devices.iter()
+        .find(|b| b.mount_point.as_deref() == Some(drive.mount_point.as_str()))
+        .or_else(|| state.sidebar.block_devices.iter().find(|b| b.device == drive.device))
+        .cloned()
+        .unwrap_or_else(|| crate::backend::mounts::BlockDevice {
+            device: drive.device.clone(),
+            name: drive.device.trim_start_matches("/dev/").to_string(),
+            size: human_size(drive.total),
+            label: drive.name.clone(),
+            model: String::new(),
+            part_label: String::new(),
+            is_system: !can_eject,
+            uuid: String::new(),
+            is_mounted: true,
+            mount_point: Some(drive.mount_point.clone()),
+            is_windows: drive.fs_type.to_lowercase().contains("ntfs"),
+            fs_type: drive.fs_type.clone(),
+            is_removable: can_eject,
+        });
     resp.context_menu(|ui| {
-        if ui.button(format!("{} Open", icon(t, "folder_open"))).clicked() {
-            state.panels.close();
-            state.navigate(drive.mount_point.clone());
-            ui.close_menu();
-        }
-        if ui.button(format!("{} Open in New Tab", icon(t, "folder_open"))).clicked() {
-            state.open_in_new_tab(drive.mount_point.clone());
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button(format!("{} Unmount", icon(t, "drive"))).clicked() {
-            let mp  = drive.mount_point.clone();
-            let tx2 = tx.clone();
-            std::thread::spawn(move || {
-                let r = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(crate::backend::mounts::unmount_device(mp.clone()));
-                match r {
-                    Ok(m) => {
-                        tx2.send(BackendMsg::UnmountDone { success: true, message: m, target: mp }).ok();
-                    }
-                    Err(e) => {
-                        tx2.send(BackendMsg::UnmountDone { success: false, message: e, target: mp }).ok();
-                    }
-                }
-            });
-            ui.close_menu();
-        }
+        crate::ui::sidebar::render_disk_context_menu(ui, t, state, &matched_block, tx);
     });
 }
 
@@ -275,6 +362,7 @@ fn drive_card(
 fn unmounted_card(
     ui: &mut Ui, t: &AexTheme, state: &mut AppState,
     dev: &crate::backend::mounts::BlockDevice, w: f32, h: f32,
+    tx: &Sender<BackendMsg>,
 ) {
     let c  = &t.colors;
     let s  = &t.shape;
@@ -314,16 +402,22 @@ fn unmounted_card(
             FontId::new(22.0, FontFamily::Monospace), ico_color,
         );
 
-        let label = if dev.label.is_empty() { &dev.device } else { &dev.label };
+        let friendly = dev.friendly_name();
         ui.painter().text(
             rect.min + Vec2::new(pad, pad + 30.0), Align2::LEFT_TOP,
-            truncate(label, 22),
-            FontId::new(t.typography.size_sm, FontFamily::Proportional), c.text_secondary(),
+            truncate(&friendly, 28),
+            FontId::new(t.typography.size_sm, FontFamily::Proportional), c.text_primary(),
         );
 
+        let model_info = dev.short_model();
+        let sub_str = if model_info.is_empty() {
+            format!("{} · {}", dev.name, dev.fs_type)
+        } else {
+            format!("{} · {} · {}", dev.name, dev.fs_type, truncate(&model_info, 16))
+        };
         ui.painter().text(
             rect.min + Vec2::new(pad, pad + 44.0), Align2::LEFT_TOP,
-            format!("{} · {}", dev.device, dev.fs_type),
+            sub_str,
             FontId::new(t.typography.size_xs, FontFamily::Monospace), c.text_hint(),
         );
 
@@ -345,6 +439,9 @@ fn unmounted_card(
             state.panels.open_mount();
         }
     }
+    resp.context_menu(|ui| {
+        crate::ui::sidebar::render_disk_context_menu(ui, t, state, dev, tx);
+    });
 }
 
 // ── ADB Device Card ──────────────────────────────────────────────────────────

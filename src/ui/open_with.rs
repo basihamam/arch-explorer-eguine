@@ -39,10 +39,10 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
     let actual_rect_id = Id::new(format!("ow_actual_dialog_rect_{}", path));
     let last_actual_rect: Option<Rect> = ctx.data_mut(|d| d.get_temp(actual_rect_id));
 
-    // ── Semi-transparent backdrop ─────────────────────────────────────────────
+    // ── Semi-transparent backdrop (strictly Order::Middle so it can NEVER rise over ow_dialog) ──
     egui::Area::new(Id::new("ow_backdrop"))
         .fixed_pos(screen.min)
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .show(ctx, |ui| {
             ui.painter().rect_filled(
                 screen,
@@ -68,7 +68,8 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
     let apps_id   = Id::new("ow_all_apps_cache");
 
     let mut search_q: String = ctx.data_mut(|d| d.get_temp(q_id).unwrap_or_default());
-    let mut selected_id: Option<String> = ctx.data_mut(|d| d.get_temp(sel_id));
+    // TypeId dikkat: d.insert_temp(sel_id, selected_id) Option<String> sakladığı için get_temp::<Option<String>> kullanılmalı!
+    let mut selected_id: Option<String> = ctx.data_mut(|d| d.get_temp::<Option<String>>(sel_id).flatten());
     let mut custom_cmd: String = ctx.data_mut(|d| d.get_temp(cmd_id).unwrap_or_default());
 
     // Cache OpenWithInfo per file path to avoid querying xdg-mime on every frame
@@ -238,7 +239,18 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                     }
                 }
 
-                let custom_commands = crate::backend::commands::load_user_commands();
+                let cmds_cache_id = Id::new("ow_user_cmds_cache");
+                let custom_commands: Vec<crate::backend::commands::UserCommand> = ctx.data_mut(|d| {
+                    let cached: Option<(std::time::Instant, Vec<crate::backend::commands::UserCommand>)> = d.get_temp(cmds_cache_id);
+                    if let Some((ts, cmds)) = cached {
+                        if ts.elapsed().as_secs() < 2 {
+                            return cmds;
+                        }
+                    }
+                    let cmds = crate::backend::commands::load_user_commands();
+                    d.insert_temp(cmds_cache_id, (std::time::Instant::now(), cmds.clone()));
+                    cmds
+                });
 
                 let mut triggered_open = false;
 
@@ -480,6 +492,20 @@ pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHand
         return Some(h);
     }
 
+    // Bir karede aşırı senkron ikon/SVG çözümlemesini engelleyerek Wayland/wgpu donmasını ve siyah ekranı önle
+    let frame_nr = ctx.input(|i| i.time.to_bits());
+    let budget_id = Id::new("ow_icon_load_budget");
+    let count_this_frame = ctx.data_mut(|d| {
+        let (last_frame, cnt): (u64, usize) = d.get_temp(budget_id).unwrap_or((u64::MAX, 0));
+        let next_cnt = if last_frame == frame_nr { cnt } else { 0 };
+        d.insert_temp(budget_id, (frame_nr, next_cnt + 1));
+        next_cnt
+    });
+    if count_this_frame >= 4 {
+        ctx.request_repaint();
+        return None;
+    }
+
     let icon_path = match crate::backend::open_with::find_app_icon(icon_name) {
         Some(p) => p,
         None => {
@@ -487,6 +513,11 @@ pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHand
             return None;
         }
     };
+    let meta_len = icon_path.metadata().map(|m| m.len()).unwrap_or(0);
+    if meta_len == 0 || meta_len > 2 * 1024 * 1024 {
+        ctx.data_mut(|d| d.insert_temp(fail_id, true));
+        return None;
+    }
     let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let bytes = match std::fs::read(&icon_path) {
         Ok(b) => b,
@@ -497,7 +528,10 @@ pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHand
     };
 
     let color_img = if ext == "svg" {
-        match egui_extras::image::load_svg_bytes(&bytes) {
+        match egui_extras::image::load_svg_bytes_with_size(
+            &bytes,
+            Some(egui::SizeHint::Size(64, 64)),
+        ) {
             Ok(img) => img,
             Err(_) => {
                 ctx.data_mut(|d| d.insert_temp(fail_id, true));
@@ -506,8 +540,13 @@ pub fn get_or_load_app_icon(ctx: &Context, app: &AppEntry) -> Option<TextureHand
         }
     } else {
         match image::load_from_memory(&bytes) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
+            Ok(dyn_img) => {
+                let small = if dyn_img.width() > 64 || dyn_img.height() > 64 {
+                    dyn_img.resize(64, 64, image::imageops::FilterType::Triangle)
+                } else {
+                    dyn_img
+                };
+                let rgba = small.to_rgba8();
                 let (w, h) = rgba.dimensions();
                 ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
             }
@@ -545,6 +584,10 @@ fn render_app_row(
         *selected_id = Some(app.id.clone());
         custom_cmd.clear();
         ui.ctx().request_repaint();
+    }
+
+    if !ui.is_rect_visible(rect) {
+        return resp.double_clicked();
     }
 
     let is_sel = selected_id.as_deref() == Some(&app.id);
@@ -617,7 +660,11 @@ fn render_app_row(
     );
 
     let sub_text = app.comment.as_deref().unwrap_or(app.exec.as_str());
-    let sub_trunc = if sub_text.len() > 50 { format!("{}…", &sub_text[..48]) } else { sub_text.to_string() };
+    let sub_trunc = if sub_text.chars().count() > 50 {
+        format!("{}…", sub_text.chars().take(48).collect::<String>())
+    } else {
+        sub_text.to_string()
+    };
     ui.painter().text(
         Pos2::new(text_x, rect.center().y + 8.0),
         Align2::LEFT_CENTER,
@@ -626,8 +673,8 @@ fn render_app_row(
         c.text_hint(),
     );
 
-    // Default badge or checkmark
-    let mut right_x = rect.max.x - 8.0;
+    // Default badge or checkmark (sağ kaydırma çubuğuyla çakışmaması için 16px içeride)
+    let mut right_x = rect.max.x - 16.0;
     if is_sel {
         ui.painter().text(
             Pos2::new(right_x, rect.center().y),

@@ -15,6 +15,8 @@ pub enum BackendMsg {
     DirectoryLoaded(crate::backend::fs_ops::DirectoryListing),
     DirectoryError(String),
     DirectoryPermissionDenied(String),
+    RightPaneDirectoryLoaded(crate::backend::fs_ops::DirectoryListing),
+    RightPaneDirectoryError(String),
     BookmarksLoaded(Vec<crate::backend::fs_ops::Bookmark>),
     DrivesLoaded(Vec<crate::backend::fs_ops::DriveInfo>),
     BlockDevicesLoaded(Vec<crate::backend::mounts::BlockDevice>),
@@ -39,6 +41,16 @@ pub enum BackendMsg {
         device: String,
         label: String,
     },
+    DiskRenameDone {
+        success: bool,
+        message: String,
+        device: String,
+    },
+    DiskRenameNeedsPassword {
+        device: String,
+        error: String,
+    },
+    SystemDepsChecked(crate::backend::sys_deps::SysDepsReport),
     TerminalOutput {
         lines: Vec<crate::state::TerminalLine>,
         sync_nav: Option<String>,
@@ -85,6 +97,8 @@ pub enum BackendMsg {
         progress: f32,
     },
 }
+
+static UI_HEARTBEAT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Nemo tarzı tek süreç altında bağımsız çalışan ek pencere (multi-viewport)
 pub struct SubWindow {
@@ -205,12 +219,34 @@ impl ArchExplorer {
             };
 
             if let Some(listener) = listener {
-                for stream in listener.incoming().flatten() {
-                    let mut reader = BufReader::new(stream);
+                for mut stream in listener.incoming().flatten() {
+                    use std::io::Write;
                     let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
+                    let read_ok = {
+                        let mut reader = BufReader::new(&stream);
+                        reader.read_line(&mut line).is_ok()
+                    };
+                    if read_ok {
                         let trimmed = line.trim().to_string();
                         if !trimmed.is_empty() {
+                            // UI event loop canlı mı kontrol et (arka planda donmuşsa yeni süreç açılmasına izin ver)
+                            let seq_before = UI_HEARTBEAT_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+                            egui_ctx.request_repaint();
+                            let mut alive = false;
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(220);
+                            while std::time::Instant::now() < deadline {
+                                if UI_HEARTBEAT_SEQ.load(std::sync::atomic::Ordering::Relaxed) != seq_before {
+                                    alive = true;
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(12));
+                            }
+                            if !alive {
+                                let _ = writeln!(stream, "STALLED");
+                                continue;
+                            }
+                            let _ = writeln!(stream, "OK");
+
                             let (new_window, path) = if trimmed.starts_with("TAB ") {
                                 (false, trimmed["TAB ".len()..].trim().to_string())
                             } else if trimmed.starts_with("WINDOW ") {
@@ -234,8 +270,18 @@ impl ArchExplorer {
         }
 
         app.load_current_directory();
+        Self::load_inactive_pane_directory(&mut app.state, &app.tx);
         app.sync_watchers();
         app.load_sidebar_data();
+
+        // Haftalık sistem paket kontrolü (Arch Linux / Debian bağımlılıkları — haftada 1 kez)
+        if crate::backend::sys_deps::should_run_weekly_check() {
+            let dep_tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let report = crate::backend::sys_deps::check_system_dependencies(true);
+                dep_tx.send(BackendMsg::SystemDepsChecked(report)).ok();
+            });
+        }
 
         app
     }
@@ -309,6 +355,78 @@ impl ArchExplorer {
 
     pub fn load_current_directory(&mut self) {
         Self::load_directory_for(&mut self.state, &self.tx);
+    }
+
+    /// Dual Pane açıkken odakta olmayan (sağ/pasif) panelin klasör içeriğini arka planda yükler.
+    pub fn load_inactive_pane_directory(state: &mut AppState, tx: &Sender<BackendMsg>) {
+        let Some(ref mut rp) = state.right_pane else { return; };
+        let path = rp.nav.current_path.clone();
+        let hidden = rp.dir.show_hidden;
+        rp.dir.is_loading = true;
+        rp.needs_reload = false;
+        let tx = tx.clone();
+
+        std::thread::spawn(move || {
+            let res = if path.starts_with("adb://") {
+                if let Some((serial, device_path)) = crate::backend::adb::parse_adb_path(&path) {
+                    crate::backend::adb::list_adb_directory(&serial, &device_path, hidden)
+                } else {
+                    Err("Geçersiz ADB yolu".into())
+                }
+            } else {
+                list_directory(path.clone(), hidden)
+            };
+            match res {
+                Ok(listing) => {
+                    tx.send(BackendMsg::RightPaneDirectoryLoaded(listing)).ok();
+                }
+                Err(e) => {
+                    tx.send(BackendMsg::RightPaneDirectoryError(e)).ok();
+                }
+            }
+        });
+    }
+
+    fn apply_right_pane_listing(state: &mut AppState, listing: crate::backend::fs_ops::DirectoryListing) {
+        let Some(ref mut rp) = state.right_pane else { return; };
+        let rp_norm = rp.nav.current_path.trim_end_matches('/');
+        let list_norm = listing.path.trim_end_matches('/');
+        let matches = rp_norm == list_norm
+            || (rp.nav.current_path.starts_with("trash:") && (listing.path.contains("/.local/share/Trash") || listing.path.starts_with("trash:")))
+            || match (std::fs::canonicalize(&rp.nav.current_path), std::fs::canonicalize(&listing.path)) {
+                (Ok(c1), Ok(c2)) => c1 == c2,
+                _ => false,
+            };
+        if matches {
+            let path_clean = listing.path.trim_end_matches('/');
+            let key = if path_clean.is_empty() { "/" } else { path_clean };
+            if let Some(saved_mode) = state.dir_view_modes.get(key) {
+                match saved_mode.as_str() {
+                    "list" => rp.view_mode = crate::state::ViewMode::List,
+                    "grid" => rp.view_mode = crate::state::ViewMode::Grid,
+                    "compact" => rp.view_mode = crate::state::ViewMode::Compact,
+                    _ => {}
+                }
+            } else if listing.entries.len() > 25 {
+                rp.view_mode = crate::state::ViewMode::List;
+            } else {
+                rp.view_mode = crate::state::ViewMode::Grid;
+            }
+            if let Some(&scale) = state.dir_view_scales.get(key) {
+                rp.view_scale = scale;
+            }
+            rp.dir.load_listing(listing);
+            rp.tabs.active_mut().entries = Some(std::sync::Arc::clone(&rp.dir.entries));
+        }
+        rp.dir.is_loading = false;
+        rp.needs_reload = false;
+    }
+
+    fn apply_right_pane_error(state: &mut AppState, err: String) {
+        let Some(ref mut rp) = state.right_pane else { return; };
+        rp.dir.is_loading = false;
+        rp.needs_reload = false;
+        rp.dir.load_error = Some(err);
     }
 
     // ── inotify watcher ──────────────────────────────────────────────────────
@@ -817,6 +935,7 @@ impl ArchExplorer {
 
         // Dizin listesini hemen yükle
         Self::load_directory_for(&mut state, &tx);
+        Self::load_inactive_pane_directory(&mut state, &tx);
 
         // Git repo durumunu yükle
         let git_cur = state.nav.current_path.clone();
@@ -864,6 +983,12 @@ impl ArchExplorer {
                         self.state.pending_listing = Some(listing);
                     }
                     self.state.dir.is_loading = false;
+                }
+                BackendMsg::RightPaneDirectoryLoaded(listing) => {
+                    Self::apply_right_pane_listing(&mut self.state, listing);
+                }
+                BackendMsg::RightPaneDirectoryError(err) => {
+                    Self::apply_right_pane_error(&mut self.state, err);
                 }
                 BackendMsg::DirectoryError(e) => {
                     self.state.dir.is_loading = false;
@@ -986,9 +1111,58 @@ impl ArchExplorer {
                     error,
                 } => {
                     self.state.pending_mount_password = Some((device, label, error));
+                    if self.state.panels.active != crate::state::ActivePanel::Mount {
+                        self.state.panels.open_mount();
+                    }
                 }
                 BackendMsg::MountWrongPassword { device, label } => {
                     self.state.pending_mount_wrong = Some((device, label));
+                }
+                BackendMsg::DiskRenameDone { success, message, .. } => {
+                    if let Some(ref mut dlg) = self.state.disk_rename_dialog {
+                        dlg.busy = false;
+                        if success {
+                            self.state.disk_rename_dialog = None;
+                        } else {
+                            dlg.error = Some(message.clone());
+                        }
+                    }
+                    if success {
+                        self.state.notify.success(message);
+                        self.load_sidebar_data();
+                    } else {
+                        self.state.notify.error(message);
+                    }
+                }
+                BackendMsg::DiskRenameNeedsPassword { device, error } => {
+                    if let Some(ref mut dlg) = self.state.disk_rename_dialog {
+                        if dlg.device == device {
+                            dlg.busy = false;
+                            dlg.needs_password = true;
+                            dlg.error = Some(if error.is_empty() {
+                                "Disk adını değiştirmek için yönetici (sudo) şifresi gerekiyor".into()
+                            } else {
+                                error
+                            });
+                        }
+                    }
+                }
+                BackendMsg::SystemDepsChecked(report) => {
+                    let req_miss = report.missing_required_count();
+                    let rec_miss = report.missing_recommended_count();
+                    if req_miss > 0 {
+                        self.state.notify.warning(format!(
+                            "Haftalık kontrol: {} zorunlu sistem paketi eksik!",
+                            req_miss
+                        ));
+                        self.state.show_sys_deps_modal = true;
+                    } else if rec_miss > 0 {
+                        self.state.notify.info(format!(
+                            "Haftalık paket kontrolü: {} önerilen sistem paketi eksik (Ayarlar → Hakkında'dan kurulum komutunu görebilirsin)",
+                            rec_miss
+                        ));
+                    }
+                    self.state.sys_deps_report = Some(report);
                 }
                 BackendMsg::DirectoryChanged(changed_dir) => {
                     // inotify — bir klasörde değişiklik oldu, ilgili sekmeleri ve aktif görünümü otomatik yenile
@@ -1116,12 +1290,7 @@ impl ArchExplorer {
                     if self.state.preview_loading.as_deref() == Some(&path) {
                         self.state.preview_loading = None;
                     }
-                    if self.state.preview_cache.len() >= 50 {
-                        if let Some(k) = self.state.preview_cache.keys().next().cloned() {
-                            self.state.preview_cache.remove(&k);
-                        }
-                    }
-                    self.state.preview_cache.insert(path, result);
+                    self.state.insert_preview_cache(path, result);
                 }
                 BackendMsg::GitStatusLoaded(status) => {
                     self.state.git_status = status;
@@ -1207,6 +1376,12 @@ impl ArchExplorer {
                     sw.state.pending_listing = Some(listing);
                 }
                 sw.state.dir.is_loading = false;
+            }
+            BackendMsg::RightPaneDirectoryLoaded(listing) => {
+                Self::apply_right_pane_listing(&mut sw.state, listing);
+            }
+            BackendMsg::RightPaneDirectoryError(err) => {
+                Self::apply_right_pane_error(&mut sw.state, err);
             }
             BackendMsg::DirectoryError(e) => {
                 sw.state.dir.is_loading = false;
@@ -1321,9 +1496,42 @@ impl ArchExplorer {
             }
             BackendMsg::MountNeedsPassword { device, label, error } => {
                 sw.state.pending_mount_password = Some((device, label, error));
+                if sw.state.panels.active != crate::state::ActivePanel::Mount {
+                    sw.state.panels.open_mount();
+                }
             }
             BackendMsg::MountWrongPassword { device, label } => {
                 sw.state.pending_mount_wrong = Some((device, label));
+            }
+            BackendMsg::DiskRenameDone { success, message, .. } => {
+                if let Some(ref mut dlg) = sw.state.disk_rename_dialog {
+                    dlg.busy = false;
+                    if success {
+                        sw.state.disk_rename_dialog = None;
+                    } else {
+                        dlg.error = Some(message.clone());
+                    }
+                }
+                if success {
+                    sw.state.notify.success(message);
+                    if let Ok(rt) = tokio::runtime::Runtime::new() {
+                        Self::load_sidebar_data_for(&sw.tx, &rt);
+                    }
+                } else {
+                    sw.state.notify.error(message);
+                }
+            }
+            BackendMsg::DiskRenameNeedsPassword { device, error } => {
+                if let Some(ref mut dlg) = sw.state.disk_rename_dialog {
+                    if dlg.device == device {
+                        dlg.busy = false;
+                        dlg.needs_password = true;
+                        dlg.error = Some(error);
+                    }
+                }
+            }
+            BackendMsg::SystemDepsChecked(report) => {
+                sw.state.sys_deps_report = Some(report);
             }
             BackendMsg::DirectoryChanged(changed_dir) => {
                 let cur_norm = sw.state.nav.current_path.trim_end_matches('/');
@@ -1417,12 +1625,7 @@ impl ArchExplorer {
                 if sw.state.preview_loading.as_deref() == Some(&path) {
                     sw.state.preview_loading = None;
                 }
-                if sw.state.preview_cache.len() >= 50 {
-                    if let Some(k) = sw.state.preview_cache.keys().next().cloned() {
-                        sw.state.preview_cache.remove(&k);
-                    }
-                }
-                sw.state.preview_cache.insert(path, result);
+                sw.state.insert_preview_cache(path, result);
             }
             BackendMsg::GitStatusLoaded(status) => {
                 sw.state.git_status = status;
@@ -1479,6 +1682,7 @@ impl ArchExplorer {
 
 impl eframe::App for ArchExplorer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        UI_HEARTBEAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 0. Root pencere kapatılmak istendiğinde
         if ctx.input(|i| i.viewport().close_requested()) {
             crate::state::record_window_closed(&self.state);
@@ -1554,6 +1758,9 @@ impl eframe::App for ArchExplorer {
                 self.load_current_directory();
             }
         }
+        if self.state.right_pane.as_ref().map_or(false, |rp| rp.needs_reload && !rp.dir.is_loading) {
+            Self::load_inactive_pane_directory(&mut self.state, &self.tx);
+        }
 
         // Periyodik cihaz/sidebar taraması (15 saniyede bir ADB & diskler, çakışmasız)
         if self.last_sidebar_refresh.elapsed() > std::time::Duration::from_secs(15) {
@@ -1566,13 +1773,14 @@ impl eframe::App for ArchExplorer {
             if t.elapsed() > std::time::Duration::from_millis(280) {
                 self.state.pending_search_changed = None;
                 let q = self.state.pending_search_query.take().unwrap_or_default();
-                if !q.is_empty() {
+                let opts = self.state.search.options();
+                if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
                     let tx    = self.tx.clone();
                     let dir   = self.state.nav.current_path.clone();
                     let query = q.clone();
                     self.state.dir.is_loading = true;
                     std::thread::spawn(move || {
-                        let results = crate::backend::fs_ops::search_files(dir, query, Some(300));
+                        let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
                         tx.send(BackendMsg::SearchDone(results)).ok();
                     });
                     self.state.search.query = q;
@@ -1642,8 +1850,7 @@ impl eframe::App for ArchExplorer {
         // 4. Bildirim süreleri tick
         self.state.notify.tick();
 
-        // 5. Tema hot-reload (dev modda)
-        #[cfg(debug_assertions)]
+        // 5. Harici tema hot-reload (.aex / theme.scss / theme.lua — debug & release)
         self.theme.tick_hot_reload(ctx);
 
         // 6. Klavye kısayolları
@@ -1683,19 +1890,23 @@ impl eframe::App for ArchExplorer {
             if sw.state.needs_reload && !sw.state.dir.is_loading {
                 Self::load_directory_for(&mut sw.state, &sw.tx);
             }
+            if sw.state.right_pane.as_ref().map_or(false, |rp| rp.needs_reload && !rp.dir.is_loading) {
+                Self::load_inactive_pane_directory(&mut sw.state, &sw.tx);
+            }
 
             // D. Search debounce
             if let Some(t) = sw.state.pending_search_changed {
                 if t.elapsed() > std::time::Duration::from_millis(280) {
                     sw.state.pending_search_changed = None;
                     let q = sw.state.pending_search_query.take().unwrap_or_default();
-                    if !q.is_empty() {
+                    let opts = sw.state.search.options();
+                    if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
                         let tx = sw.tx.clone();
                         let dir = sw.state.nav.current_path.clone();
                         let query = q.clone();
                         sw.state.dir.is_loading = true;
                         std::thread::spawn(move || {
-                            let results = crate::backend::fs_ops::search_files(dir, query, Some(300));
+                            let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
                             tx.send(BackendMsg::SearchDone(results)).ok();
                         });
                         sw.state.search.query = q;
@@ -1842,21 +2053,25 @@ impl eframe::App for ArchExplorer {
 
                     Self::render_single_window_ui(sub_ctx, theme_engine, sw_state, sw_tx, runtime, &win_tag);
 
-                    let is_active = sw_state.dir.is_loading
+                    let sub_focused = sub_ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+                    let sub_bg_io = sw_state.dir.is_loading
                         || sw_state.needs_reload
                         || sw_state.terminal.is_running
-                        || sw_state.preview_loading.is_some()
-                        || !sw_state.notify.items.is_empty()
-                        || sw_state.drag.dragging
-                        || sw_state.media_player.is_playing
-                        || sw_state.pending_search_changed.is_some()
-                        || sw_state.conflict_dialog.is_some()
                         || sw_state.pending_transfer.is_some()
-                        || sw_state.pending_root_auth.is_some()
-                        || sw_state.delete_error_dialog.is_some();
+                        || sw_state.pending_search_changed.is_some();
+                    let is_active = sub_bg_io
+                        || (sub_focused
+                            && (sw_state.preview_loading.is_some()
+                                || !sw_state.notify.items.is_empty()
+                                || sw_state.drag.dragging
+                                || sw_state.media_player.is_playing
+                                || sw_state.conflict_dialog.is_some()
+                                || sw_state.pending_root_auth.is_some()
+                                || sw_state.delete_error_dialog.is_some()));
 
                     if is_active {
-                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                        let interval_ms = if sub_focused { 33 } else { 180 };
+                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
                     }
                 },
             );
@@ -1877,19 +2092,22 @@ impl eframe::App for ArchExplorer {
             self.sync_watchers();
         }
 
-        // 8. Akıllı yenileme (Smart repaint) — animasyon/işlem varken akıcı (~30 FPS), boştayken GPU/CPU tasarrufu
-        let is_active = self.state.dir.is_loading
+        // 8. Akıllı yenileme (Smart repaint) — odak dışındayken (diğer Hyprland workspace) Wayland swapchain tıkanmasını önle
+        let win_focused = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+        let bg_io = self.state.dir.is_loading
             || self.state.needs_reload
             || self.state.terminal.is_running
-            || self.state.preview_loading.is_some()
-            || !self.state.notify.items.is_empty()
-            || self.state.drag.dragging
-            || self.state.media_player.is_playing
-            || self.state.pending_search_changed.is_some()
-            || self.state.conflict_dialog.is_some()
             || self.state.pending_transfer.is_some()
-            || self.state.pending_root_auth.is_some()
-            || self.state.delete_error_dialog.is_some();
+            || self.state.pending_search_changed.is_some();
+        let is_active = bg_io
+            || (win_focused
+                && (self.state.preview_loading.is_some()
+                    || !self.state.notify.items.is_empty()
+                    || self.state.drag.dragging
+                    || self.state.media_player.is_playing
+                    || self.state.conflict_dialog.is_some()
+                    || self.state.pending_root_auth.is_some()
+                    || self.state.delete_error_dialog.is_some()));
 
         // 9. Otomatik sonraki medya — video/ses bitince dosya sıralamasındaki sıradaki öğeye geç
         if self.state.media_player.is_playing
@@ -1905,7 +2123,8 @@ impl eframe::App for ArchExplorer {
         }
 
         if is_active {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            let interval_ms = if win_focused { 33 } else { 180 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         }
     }
 
@@ -1925,34 +2144,105 @@ impl ArchExplorer {
     ) {
         use egui::Key;
 
+        let ctx_wants_kbd = ctx.wants_keyboard_input();
+        let mut clear_ctx_menu_data = false;
+        let mut clear_bulk_rename_data = false;
+
         ctx.input(|i| {
             // Escape: Sürüklemeyi iptal et
+            let mut esc_consumed = false;
             if i.key_pressed(Key::Escape) && state.drag.dragging {
                 state.drag.cancel();
                 state.drag.last_drag_sources.clear();
                 state.drag.last_drag_time = None;
+                esc_consumed = true;
             }
 
-            // Yeni Pencere Kısayolu: Ctrl+Alt+N veya Ctrl+Shift+W
-            if (i.key_pressed(Key::N) && i.modifiers.alt && i.modifiers.ctrl)
-                || (i.key_pressed(Key::W) && i.modifiers.ctrl && i.modifiers.shift)
+            let term_typing = state.terminal.open && state.terminal.is_focused;
+            let search_focused = state.search.active && state.search.is_focused;
+            let modal_open = state.panels.active != crate::state::ActivePanel::None
+                && state.panels.active != crate::state::ActivePanel::Preview;
+            let any_dialog_open = modal_open
+                || state.pending_root_auth.is_some()
+                || state.conflict_dialog.is_some()
+                || state.delete_error_dialog.is_some();
+            let text_input_active = term_typing
+                || search_focused
+                || state.rename_target.is_some()
+                || ctx_wants_kbd;
+
+            let ctrl_held = i.modifiers.ctrl || i.modifiers.command;
+            if ctrl_held {
+                *last_ctrl_time = Some(std::time::Instant::now());
+            }
+            let ctrl_active = ctrl_held || last_ctrl_time.map_or(false, |t| t.elapsed().as_millis() < 350);
+
+            // Match key chords using each Key event's own modifiers first so rapid/xdotool
+            // key presses aren't dropped when Control/Shift is released later in the same frame.
+            let chord = |k: Key, req_ctrl: bool, req_shift: bool, req_alt: bool| -> bool {
+                let event_hit = i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+                            if (*key == k || *physical_key == Some(k))
+                                && (modifiers.ctrl || modifiers.command) == req_ctrl
+                                && modifiers.shift == req_shift
+                                && modifiers.alt == req_alt
+                    )
+                });
+                if event_hit {
+                    return true;
+                }
+                let ctrl_ok = if req_ctrl {
+                    ctrl_active
+                } else {
+                    !(i.modifiers.ctrl || i.modifiers.command)
+                };
+                i.key_pressed(k)
+                    && ctrl_ok
+                    && i.modifiers.shift == req_shift
+                    && i.modifiers.alt == req_alt
+            };
+
+            // Backspace — üst dizine çık (metin girişi / modal yokken)
+            if i.key_pressed(Key::Backspace)
+                && !text_input_active
+                && !any_dialog_open
+                && state.panels.context_menu.is_none()
             {
+                state.go_up();
+            }
+
+            // Alt+Home — Ev dizinine (Home) git
+            if chord(Key::Home, false, false, true)
+                && !text_input_active
+                && !any_dialog_open
+            {
+                if let Some(home) = dirs::home_dir() {
+                    state.navigate(home.to_string_lossy().to_string());
+                }
+            }
+
+            // Ctrl+Alt+N veya Ctrl+Shift+W — Yeni Pencere
+            if chord(Key::N, true, false, true) || chord(Key::W, true, true, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.pending_new_window = Some(Some(state.nav.current_path.clone()));
             }
 
             // Back/Forward
-            if i.key_pressed(Key::ArrowLeft) && i.modifiers.alt {
+            if chord(Key::ArrowLeft, false, false, true) {
                 state.go_back();
             }
-            if i.key_pressed(Key::ArrowRight) && i.modifiers.alt {
+            if chord(Key::ArrowRight, false, false, true) {
                 state.go_forward();
             }
-            if i.key_pressed(Key::ArrowUp) && i.modifiers.alt {
+            if chord(Key::ArrowUp, false, false, true) {
                 state.go_up();
             }
 
             // Ctrl+P — Dual Pane toggle
-            if i.key_pressed(Key::P) && i.modifiers.ctrl {
+            if chord(Key::P, true, false, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 if state.dual_pane {
                     state.close_dual_pane();
                 } else {
@@ -1961,7 +2251,7 @@ impl ArchExplorer {
             }
 
             // F5 — Refresh / dual pane'de karşı panele kopyala
-            if i.key_pressed(Key::F5) {
+            if i.key_pressed(Key::F5) && !any_dialog_open {
                 if state.dual_pane {
                     // F5: aktif pane'den karşı pane'e kopyala
                     if let Some(dest) = state.other_pane_path() {
@@ -1979,61 +2269,58 @@ impl ArchExplorer {
             }
 
             // Toggle hidden
-            if i.key_pressed(Key::H) && i.modifiers.ctrl {
+            if chord(Key::H, true, false, false) && !text_input_active {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.dir.show_hidden = !state.dir.show_hidden;
                 state.refresh();
             }
 
             // Ctrl+Shift+N — New Folder
-            if i.key_pressed(Key::N) && i.modifiers.ctrl && i.modifiers.shift {
+            if chord(Key::N, true, true, false) && !text_input_active && !any_dialog_open {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let path = crate::ui::context_menu::unique_new_folder_path(&state.nav.current_path);
                 crate::ui::context_menu::try_create_dir_or_elevate(state, path);
             }
 
             // Ctrl+N — New File
-            if i.key_pressed(Key::N) && i.modifiers.ctrl && !i.modifiers.shift {
+            if chord(Key::N, true, false, false) && !text_input_active && !any_dialog_open {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let path = crate::ui::context_menu::unique_new_file_path(&state.nav.current_path);
                 crate::ui::context_menu::try_create_file_or_elevate(state, path);
             }
 
             // Ctrl+T — yeni sekme
-            if i.key_pressed(Key::T) && i.modifiers.ctrl {
+            if chord(Key::T, true, false, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let path = state.nav.current_path.clone();
                 state.tabs.new_tab(path);
                 let new_idx = state.tabs.active_idx;
                 state.switch_tab(new_idx);
             }
             // Ctrl+W — sekmeyi kapat
-            if i.key_pressed(Key::W) && i.modifiers.ctrl && !i.modifiers.shift {
+            if chord(Key::W, true, false, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.close_current_tab();
             }
             // Ctrl+Tab — sonraki
-            if i.key_pressed(Key::Tab) && i.modifiers.ctrl && !i.modifiers.shift {
+            if chord(Key::Tab, true, false, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let next = (state.tabs.active_idx + 1) % state.tabs.len();
                 state.switch_tab(next);
             }
             // Ctrl+Shift+Tab — önceki
-            if i.key_pressed(Key::Tab) && i.modifiers.ctrl && i.modifiers.shift {
+            if chord(Key::Tab, true, true, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let n = state.tabs.len();
                 let prev = if state.tabs.active_idx == 0 { n - 1 } else { state.tabs.active_idx - 1 };
                 state.switch_tab(prev);
             }
 
-            let term_typing = state.terminal.open && state.terminal.is_focused;
-            let search_focused = state.search.active && state.search.is_focused;
-
-            // Ctrl tuşunu takip et — Hızlı tuş basımlarında veya xdotool'da Ctrl erkenden bırakılsa bile kısayol yakalanır
-            let ctrl_held = i.modifiers.ctrl || i.modifiers.command;
-            if ctrl_held {
-                *last_ctrl_time = Some(std::time::Instant::now());
-            }
-            let ctrl_active = ctrl_held || last_ctrl_time.map_or(false, |t| t.elapsed().as_millis() < 400);
-
             // Ctrl+C / Event::Copy — Copy
             let c_pressed = i.key_pressed(Key::C)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::C || *physical_key == Some(egui::Key::C)));
             let is_copy = (ctrl_active && c_pressed) || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            if is_copy && state.rename_target.is_none() && !search_focused && !term_typing {
+            if is_copy && !text_input_active && !any_dialog_open {
                 let paths = state.selected_paths();
                 if !paths.is_empty() {
                     let count = paths.len();
@@ -2047,7 +2334,7 @@ impl ArchExplorer {
             let x_pressed = i.key_pressed(Key::X)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::X || *physical_key == Some(egui::Key::X)));
             let is_cut = (ctrl_active && x_pressed) || i.events.iter().any(|e| matches!(e, egui::Event::Cut));
-            if is_cut && state.rename_target.is_none() && !search_focused && !term_typing {
+            if is_cut && !text_input_active && !any_dialog_open {
                 let paths = state.selected_paths();
                 if !paths.is_empty() {
                     let count = paths.len();
@@ -2073,7 +2360,7 @@ impl ArchExplorer {
                 || (ctrl_active && (v_pressed || v_released))
                 || paste_event_text.is_some();
 
-            if is_paste && state.rename_target.is_none() && !search_focused && !term_typing {
+            if is_paste && !text_input_active && !any_dialog_open {
                 let now = std::time::Instant::now();
                 let recently_pasted = last_paste_time.map_or(false, |t| now.duration_since(t).as_millis() < 300);
                 if !recently_pasted {
@@ -2112,36 +2399,44 @@ impl ArchExplorer {
             // Select all (Ctrl+A)
             let a_pressed = i.key_pressed(Key::A)
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == egui::Key::A || *physical_key == Some(egui::Key::A)));
-            if ((ctrl_held && a_pressed) || (ctrl_active && a_pressed)) && !term_typing && !search_focused && state.rename_target.is_none() {
+            if ((ctrl_held && a_pressed) || (ctrl_active && a_pressed)) && !text_input_active && !any_dialog_open {
                 let entries = state.dir.entries.clone();
                 state.selection.select_all(&entries);
             }
 
             // View modes: Ctrl+1 (Grid), Ctrl+2 (List), Ctrl+3 (Compact)
-            if !term_typing && !search_focused && state.rename_target.is_none() {
-                if i.key_pressed(Key::Num1) && i.modifiers.ctrl {
+            if !text_input_active && !any_dialog_open {
+                if chord(Key::Num1, true, false, false) {
+                    if !ctrl_held { *last_ctrl_time = None; }
                     state.set_view_mode_for_current_dir(crate::state::ViewMode::Grid);
                 }
-                if i.key_pressed(Key::Num2) && i.modifiers.ctrl {
+                if chord(Key::Num2, true, false, false) {
+                    if !ctrl_held { *last_ctrl_time = None; }
                     state.set_view_mode_for_current_dir(crate::state::ViewMode::List);
                 }
-                if i.key_pressed(Key::Num3) && i.modifiers.ctrl {
+                if chord(Key::Num3, true, false, false) {
+                    if !ctrl_held { *last_ctrl_time = None; }
                     state.set_view_mode_for_current_dir(crate::state::ViewMode::Compact);
                 }
             }
 
-            // Arrow keys for file selection and Shift+Arrow for range selection
-            if !term_typing && !search_focused && state.rename_target.is_none() {
+            // Arrow keys & Home/End for file selection and Shift range selection
+            if !text_input_active && !any_dialog_open {
                 let entries_len = state.dir.entries.len();
                 if entries_len > 0 {
                     let mut move_dir: Option<isize> = None;
+                    let mut jump_edge: Option<bool> = None; // Some(true) = Home, Some(false) = End
                     if i.key_pressed(Key::ArrowDown) && !i.modifiers.alt {
                         move_dir = Some(1);
                     } else if i.key_pressed(Key::ArrowUp) && !i.modifiers.alt {
                         move_dir = Some(-1);
+                    } else if i.key_pressed(Key::Home) && !i.modifiers.alt && !i.modifiers.ctrl {
+                        jump_edge = Some(true);
+                    } else if i.key_pressed(Key::End) && !i.modifiers.alt && !i.modifiers.ctrl {
+                        jump_edge = Some(false);
                     }
 
-                    if let Some(delta) = move_dir {
+                    if move_dir.is_some() || jump_edge.is_some() {
                         let visible_entries = state.dir.visible_entries(&state.search.query);
                         let v_len = visible_entries.len();
                         if v_len > 0 {
@@ -2149,9 +2444,14 @@ impl ArchExplorer {
                                 .or_else(|| state.selected_paths().first().cloned());
                             let cur_idx = cur_path.and_then(|p| visible_entries.iter().position(|e| e.path == p));
 
-                            let next_idx = match cur_idx {
-                                Some(idx) => (idx as isize + delta).clamp(0, v_len as isize - 1) as usize,
-                                None => if delta > 0 { 0 } else { v_len - 1 },
+                            let next_idx = if let Some(to_start) = jump_edge {
+                                if to_start { 0 } else { v_len - 1 }
+                            } else {
+                                let delta = move_dir.unwrap();
+                                match cur_idx {
+                                    Some(idx) => (idx as isize + delta).clamp(0, v_len as isize - 1) as usize,
+                                    None => if delta > 0 { 0 } else { v_len - 1 },
+                                }
                             };
                             let target_path = visible_entries[next_idx].path.clone();
 
@@ -2170,11 +2470,12 @@ impl ArchExplorer {
             }
 
             // Delete & Shift+Delete — Dosyaları Sil / Çöp Kutusuna Taşı / Çöp Kutusundaysa Kalıcı Sil
-            if i.key_pressed(Key::Delete) && state.rename_target.is_none() && !search_focused && !term_typing {
+            if i.key_pressed(Key::Delete) && !text_input_active && !any_dialog_open {
                 let paths = state.selected_paths();
                 if !paths.is_empty() {
                     let is_in_trash = state.nav.current_path.starts_with("trash:")
-                        || state.nav.current_path.contains("/.local/share/Trash");
+                        || state.nav.current_path.contains("/.local/share/Trash")
+                        || state.nav.current_path.contains("/.Trash-");
                     let permanent = i.modifiers.shift || is_in_trash;
                     crate::ui::context_menu::try_delete_or_elevate(state, paths, permanent);
                 }
@@ -2182,7 +2483,7 @@ impl ArchExplorer {
 
             // Left / Right Arrow Video Seek & Space Play/Pause (Medya oynatılıyorsa)
             if (state.media_player.is_playing || state.media_player.is_paused) 
-                && state.rename_target.is_none() && !search_focused && !term_typing 
+                && !text_input_active && !any_dialog_open
             {
                 if i.key_pressed(Key::ArrowLeft) && !i.modifiers.alt {
                     state.media_player.seek_relative(-5.0);
@@ -2196,14 +2497,15 @@ impl ArchExplorer {
             }
 
             // Search focus
-            if i.key_pressed(Key::F) && i.modifiers.ctrl && !term_typing {
+            if chord(Key::F, true, false, false) && !term_typing {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.search.active = true;
                 state.search.request_focus = true;
             }
 
-            // Escape — panelleri kapat, seçimi temizle
             // Ctrl+Z — Undo
-            if i.key_pressed(Key::Z) && i.modifiers.ctrl && !term_typing {
+            if chord(Key::Z, true, false, false) && !text_input_active && !any_dialog_open {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     match crate::backend::clipboard::undo_last() {
@@ -2222,24 +2524,40 @@ impl ArchExplorer {
             }
 
             // Ctrl+D — Duplicate
-            if i.key_pressed(Key::D) && i.modifiers.ctrl && state.rename_target.is_none() && !search_focused && !term_typing {
+            if chord(Key::D, true, false, false) && !text_input_active && !any_dialog_open {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.duplicate_selected();
             }
 
-            // F2 — inline rename
-            if i.key_pressed(Key::F2) && !term_typing {
+            // F2 — tek öğede inline rename, 2+ öğede Bulk Rename
+            if i.key_pressed(Key::F2) && !term_typing && !search_focused && !any_dialog_open {
                 let sel = state.selected_paths();
                 if sel.len() == 1 {
                     state.start_rename(&sel[0]);
+                } else if sel.len() >= 2 {
+                    state.panels.open_bulk_rename();
                 }
             }
 
-            // Escape — rename iptal
-            if i.key_pressed(Key::Escape) {
-                if state.rename_target.is_some() {
+            // Escape — bağlam menüsü / rename / panel / arama / seçim iptal
+            if i.key_pressed(Key::Escape) && !esc_consumed {
+                if state.panels.context_menu.is_some() {
+                    state.panels.close_context_menu();
+                    clear_ctx_menu_data = true;
+                } else if state.pending_root_auth.is_some()
+                    || state.conflict_dialog.is_some()
+                    || state.delete_error_dialog.is_some()
+                {
+                    // Kendi modal Escape işleyicisi yönetir; arka plan seçimini bozma
+                } else if state.rename_target.is_some() {
                     state.cancel_rename();
-                }
-                if state.panels.active != crate::state::ActivePanel::None {
+                } else if state.panels.active != crate::state::ActivePanel::None {
+                    if state.panels.active == crate::state::ActivePanel::Preview {
+                        state.media_player.stop();
+                    }
+                    if state.panels.active == crate::state::ActivePanel::BulkRename {
+                        clear_bulk_rename_data = true;
+                    }
                     state.panels.close();
                 } else if state.search.active {
                     state.search.clear();
@@ -2249,7 +2567,8 @@ impl ArchExplorer {
             }
 
             // Settings
-            if i.key_pressed(Key::Comma) && i.modifiers.ctrl {
+            if chord(Key::Comma, true, false, false) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 state.panels.open_settings();
             }
 
@@ -2264,16 +2583,22 @@ impl ArchExplorer {
             }
 
             // Terminal toggle — Ctrl + ` or F4
-            if (i.key_pressed(Key::Backtick) && i.modifiers.ctrl) || i.key_pressed(Key::F4) {
+            if chord(Key::Backtick, true, false, false) || i.key_pressed(Key::F4) {
+                if !ctrl_held { *last_ctrl_time = None; }
                 let cur = state.active_context_path();
                 state.terminal.toggle(Some(cur));
             }
 
-            // Enter — rename varsa onayla, yoksa seçili öğeyi aç
-            if i.key_pressed(Key::Enter) && !state.search.active {
+            // Enter — rename varsa onayla, yoksa metin girişi / modal yokken seçili öğeyi aç
+            if i.key_pressed(Key::Enter) {
                 if state.rename_target.is_some() {
                     state.commit_rename();
-                } else {
+                } else if !state.search.active
+                    && !term_typing
+                    && !any_dialog_open
+                    && !ctx_wants_kbd
+                    && state.panels.context_menu.is_none()
+                {
                     let sel = state.selected_paths();
                     if sel.len() == 1 {
                         let p = &sel[0];
@@ -2284,6 +2609,16 @@ impl ArchExplorer {
                 }
             }
         });
+
+        if clear_ctx_menu_data {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("ctx_other_open"), false);
+                d.insert_temp(egui::Id::new("ctx_ow_hover"), false);
+            });
+        }
+        if clear_bulk_rename_data {
+            ctx.data_mut(|d| d.remove::<crate::ui::bulk_rename::BulkRenameState>(egui::Id::new("bulk_rename_state")));
+        }
     }
 
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2301,6 +2636,16 @@ impl ArchExplorer {
         // theme_engine.active klonlanarak borçlanma (borrow) çakışması önlendi
         let theme = theme_engine.active.clone();
         let t = &theme;
+
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("perf_animate_grid_gifs"), state.perf_settings.animate_grid_gifs);
+        });
+
+        // Aktif sürüklemede canlı Ctrl/Kopyala tuşunu takip et ve eski hedef dizin izini her kare sıfırla
+        if state.drag.dragging {
+            state.drag.target_dir = None;
+            state.drag.copy_mode = ctx.input(|i| i.modifiers.ctrl);
+        }
 
         // ── Custom Titlebar ──────────────────────────────────────────────
         crate::ui::titlebar::render_tagged(ctx, t, state, window_tag);
@@ -2539,11 +2884,14 @@ impl ArchExplorer {
 
         // ── Ana içerik ───────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
+            let panel_rect = ui.max_rect();
+            crate::ui::theme_assets::render_canvas_wallpaper(ui, t, panel_rect, state.perf_settings.animate_grid_gifs);
+
             ui.push_id(window_tag, |ui| {
                 if state.dual_pane {
                     // ── Dual Pane layout ─────────────────────────────────────
                     let avail_w  = ui.available_width();
-                    let splitter = 1.0_f32;
+                    let splitter = 6.0_f32;
                     let pane_w   = ((avail_w - splitter) / 2.0).max(80.0);
 
                     // Shared toolbar
@@ -2556,13 +2904,28 @@ impl ArchExplorer {
                     let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(pane_w, body_h));
                     let right_rect = egui::Rect::from_min_size(egui::pos2(cursor_pos.x + pane_w + splitter, cursor_pos.y), egui::Vec2::new(pane_w, body_h));
 
-                    let ptr_interact = ui.ctx().input(|i| {
-                        if i.pointer.primary_clicked() || i.pointer.secondary_clicked() || i.pointer.primary_down() || i.pointer.secondary_down() {
-                            i.pointer.interact_pos().or(i.pointer.latest_pos())
-                        } else {
-                            None
-                        }
-                    });
+                    let modal_blocking = !matches!(
+                        state.panels.active,
+                        crate::state::ActivePanel::None | crate::state::ActivePanel::Preview
+                    ) || state.panels.context_menu.is_some();
+
+                    let ptr_interact = if modal_blocking
+                        || state.drag.dragging
+                        || state.is_rubber_banding
+                        || ui.ctx().dragged_id().is_some()
+                    {
+                        None
+                    } else {
+                        ui.ctx().input(|i| {
+                            if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
+                                i.pointer.interact_pos()
+                                    .or(i.pointer.press_origin())
+                                    .or(i.pointer.latest_pos())
+                            } else {
+                                None
+                            }
+                        })
+                    };
 
                     if let Some(pos) = ptr_interact {
                         if left_rect.contains(pos) && state.active_pane == crate::state::PaneId::Right {
@@ -2601,20 +2964,39 @@ impl ArchExplorer {
                         let left_tag = format!("{}_left", window_tag);
                         let mut left_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         if left_active {
+                            ui.painter().hline(
+                                left_body_rect.left()..=left_body_rect.right(),
+                                left_body_rect.top(),
+                                egui::Stroke::new(2.0_f32, t.colors.accent()),
+                            );
                             render_active_pane(&mut left_body_ui, t, state, &left_tag, tx);
                         } else {
+                            let dim_tint = Color32::from_rgba_unmultiplied(
+                                t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 36,
+                            );
+                            ui.painter().rect_filled(left_body_rect, egui::Rounding::ZERO, dim_tint);
                             if let Some(ref snap) = snap_clone {
                                 render_inactive_pane(&mut left_body_ui, t, snap, &left_tag, state, tx);
                             }
                         }
 
-                        // Splitter — body
-                        let sp_r = ui.cursor();
-                        ui.painter().vline(
-                            sp_r.min.x, sp_r.min.y..=sp_r.min.y + body_h,
-                            egui::Stroke::new(1.0_f32, t.colors.border()),
+                        // Splitter — body (tab bar ayracıyla 1:1 hizalı modern cam kanal + kavrama çubuğu)
+                        let (sp_rect, _) = ui.allocate_exact_size(egui::Vec2::new(splitter, body_h), egui::Sense::hover());
+                        let gutter_col = Color32::from_rgba_unmultiplied(
+                            t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 110,
                         );
-                        ui.add_space(splitter);
+                        ui.painter().rect_filled(sp_rect, egui::Rounding::ZERO, gutter_col);
+                        ui.painter().vline(
+                            sp_rect.center().x,
+                            sp_rect.top()..=sp_rect.bottom(),
+                            egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(t.colors.border().r(), t.colors.border().g(), t.colors.border().b(), 170)),
+                        );
+                        let grip_col = Color32::from_rgba_unmultiplied(t.colors.accent().r(), t.colors.accent().g(), t.colors.accent().b(), 125);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_center_size(sp_rect.center(), egui::Vec2::new(2.5, 48.0)),
+                            egui::Rounding::same(1.5),
+                            grip_col,
+                        );
 
                         // ── Sağ pane body ──────────────────────────────────────
                         let (right_body_rect, right_body_resp) = ui.allocate_exact_size(egui::Vec2::new(pane_w, body_h), egui::Sense::hover());
@@ -2622,7 +3004,7 @@ impl ArchExplorer {
 
                         // Drag & Drop onto inactive right pane (evaluated before children run)
                         if left_active && state.drag.dragging && right_hovered {
-                            ui.painter().rect_stroke(right_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.warning()));
+                            ui.painter().rect_stroke(right_body_rect, egui::Rounding::same(t.shape.radius_sm), egui::Stroke::new(1.5_f32, t.colors.accent()));
                             if ui.input(|i| i.pointer.any_released()) {
                                 if let Some(ref snap) = snap_clone {
                                     let dest = snap.nav.current_path.clone();
@@ -2634,8 +3016,17 @@ impl ArchExplorer {
                         let right_tag = format!("{}_right", window_tag);
                         let mut right_body_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         if !left_active {
+                            ui.painter().hline(
+                                right_body_rect.left()..=right_body_rect.right(),
+                                right_body_rect.top(),
+                                egui::Stroke::new(2.0_f32, t.colors.accent()),
+                            );
                             render_active_pane(&mut right_body_ui, t, state, &right_tag, tx);
                         } else {
+                            let dim_tint = Color32::from_rgba_unmultiplied(
+                                t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 36,
+                            );
+                            ui.painter().rect_filled(right_body_rect, egui::Rounding::ZERO, dim_tint);
                             if let Some(ref snap) = snap_clone {
                                 render_inactive_pane(&mut right_body_ui, t, snap, &right_tag, state, tx);
                             }
@@ -2654,6 +3045,10 @@ impl ArchExplorer {
                     }
                 }
             });
+
+            if state.panels.active != crate::state::ActivePanel::DevicesView {
+                crate::ui::theme_assets::render_corner_mascot(ui, t, panel_rect, state.perf_settings.animate_grid_gifs);
+            }
         });
 
         // ── Modal Paneller (overlay olarak) ─────────────────────────────
@@ -2717,6 +3112,17 @@ impl ArchExplorer {
         // ── Delete Error Dialog ──────────────────────────────────────────
         if state.delete_error_dialog.is_some() {
             render_delete_error_dialog(ctx, t, state);
+        }
+
+        // ── Disk Rename & Properties Dialogs ─────────────────────────────
+        if state.disk_rename_dialog.is_some() {
+            render_disk_rename_dialog(ctx, t, state, tx);
+        }
+        if state.disk_properties_dialog.is_some() {
+            render_disk_properties_dialog(ctx, t, state);
+        }
+        if state.show_sys_deps_modal {
+            render_sys_deps_modal(ctx, t, state);
         }
 
         // ── Fullscreen Video Overlay (arch-explorer-sorcerer style) ──────
@@ -2970,7 +3376,25 @@ impl ArchExplorer {
                     0.0
                 };
 
-                let total_w = (icon_w + 8.0 + text_w + if count > 1 { 8.0 + pill_w } else { 0.0 } + 20.0).clamp(60.0, 360.0);
+                let (act_text, act_col): (Option<&str>, Color32) = if state.drag.target_dir.as_deref().map_or(false, |d| d.contains("Trash") || d.starts_with("trash:")) {
+                    (Some("Çöpe At"), t.colors.danger())
+                } else if state.drag.copy_mode {
+                    (Some("Kopyala"), t.colors.accent())
+                } else if state.drag.target_dir.is_some() {
+                    (Some("Taşı"), t.colors.info())
+                } else {
+                    (None, t.colors.accent())
+                };
+                let act_w = if let Some(at) = act_text {
+                    painter.layout_no_wrap(at.to_string(), font_pill.clone(), Color32::WHITE).size().x + 12.0
+                } else {
+                    0.0
+                };
+
+                let total_w = (icon_w + 8.0 + text_w
+                    + if count > 1 { 8.0 + pill_w } else { 0.0 }
+                    + if act_w > 0.0 { 8.0 + act_w } else { 0.0 }
+                    + 20.0).clamp(72.0, 420.0);
                 let total_h = 30.0_f32;
 
                 let screen = ctx.screen_rect();
@@ -2983,11 +3407,22 @@ impl ArchExplorer {
                     badge_rect = badge_rect.translate(egui::vec2(0.0, -(total_h + 24.0)));
                 }
 
+                // Multi-file card stack depth effect
+                if count > 1 {
+                    let back_rect = badge_rect.translate(egui::vec2(-3.0, -3.0));
+                    painter.rect_filled(
+                        back_rect,
+                        egui::Rounding::same(6.0),
+                        Color32::from_rgba_unmultiplied(t.colors.bg_surface1().r(), t.colors.bg_surface1().g(), t.colors.bg_surface1().b(), 200),
+                    );
+                    painter.rect_stroke(back_rect, egui::Rounding::same(6.0), egui::Stroke::new(1.0, t.colors.border()));
+                }
+
                 // Shadow
                 painter.rect_filled(
                     badge_rect.translate(egui::vec2(2.0, 3.0)),
                     egui::Rounding::same(7.0),
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 95),
                 );
 
                 // Background: semi-transparent dark crust
@@ -2995,15 +3430,15 @@ impl ArchExplorer {
                     t.colors.bg_crust().r(),
                     t.colors.bg_crust().g(),
                     t.colors.bg_crust().b(),
-                    235,
+                    238,
                 );
                 painter.rect_filled(badge_rect, egui::Rounding::same(6.0), bg_color);
 
-                // Border: Theme accent
+                // Border: Theme accent or Copy/Trash indicator color
                 painter.rect_stroke(
                     badge_rect,
                     egui::Rounding::same(6.0),
-                    egui::Stroke::new(1.2_f32, t.colors.accent()),
+                    egui::Stroke::new(1.4_f32, act_col),
                 );
 
                 // Icon
@@ -3017,33 +3452,53 @@ impl ArchExplorer {
                 );
 
                 // Text
-                let text_pos = egui::pos2(badge_rect.left() + 10.0 + icon_w + 8.0, badge_rect.center().y);
+                let mut cur_x = badge_rect.left() + 10.0 + icon_w + 8.0;
                 painter.text(
-                    text_pos,
+                    egui::pos2(cur_x, badge_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     &truncated_name,
                     font_text,
                     t.colors.text_primary(),
                 );
+                cur_x += text_w;
 
                 // Multi-item pill (+N)
                 if count > 1 {
+                    cur_x += 6.0;
                     let pill_str = format!("+{}", count - 1);
                     let pill_rect = egui::Rect::from_min_size(
-                        egui::pos2(badge_rect.left() + 10.0 + icon_w + 8.0 + text_w + 6.0, badge_rect.center().y - 8.0),
+                        egui::pos2(cur_x, badge_rect.center().y - 8.0),
                         egui::vec2(pill_w, 16.0),
                     );
                     painter.rect_filled(
                         pill_rect,
                         egui::Rounding::same(8.0),
-                        t.colors.accent(),
+                        t.colors.bg_surface2(),
                     );
                     painter.text(
                         pill_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         pill_str,
-                        font_pill,
+                        font_pill.clone(),
                         egui::Color32::WHITE,
+                    );
+                    cur_x += pill_w;
+                }
+
+                // Action pill (Kopyala / Taşı / Çöpe At)
+                if let Some(at) = act_text {
+                    cur_x += 6.0;
+                    let act_rect = egui::Rect::from_min_size(
+                        egui::pos2(cur_x, badge_rect.center().y - 8.0),
+                        egui::vec2(act_w, 16.0),
+                    );
+                    painter.rect_filled(act_rect, egui::Rounding::same(8.0), act_col);
+                    painter.text(
+                        act_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        at,
+                        font_pill,
+                        Color32::WHITE,
                     );
                 }
             }
@@ -3108,7 +3563,14 @@ pub(crate) fn render_inactive_pane(
     if snap.is_devices_view {
         crate::ui::devices_view::render(ui, t, state, tx);
     } else {
-        crate::ui::file_grid::render_snapshot_tagged(ui, t, snap, pane_tag);
+        crate::ui::file_grid::render_snapshot_styled(
+            ui,
+            t,
+            snap,
+            pane_tag,
+            &state.list_columns,
+            state.perf_settings.animate_grid_gifs,
+        );
     }
 }
 
@@ -3790,15 +4252,14 @@ fn render_fullscreen_video(
             // Pure black backdrop
             ui.painter().rect_filled(screen, Rounding::ZERO, Color32::BLACK);
 
-            // Render live video frame centered, preserving aspect ratio (contain)
-            let frame_opt = if let Ok(lock) = state.media_player.latest_frame.lock() {
-                lock.as_ref().map(|f| (f.data.clone(), f.width, f.height))
-            } else {
-                None
-            };
+            // Render live video frame centered, preserving aspect ratio (contain) without extra Vec clone
+            let color_img_opt = state.media_player.latest_frame.lock().ok().and_then(|lock| {
+                lock.as_ref()
+                    .map(|f| egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.data))
+            });
 
-            if let Some((raw, fw, fh)) = frame_opt {
-                let color_img = egui::ColorImage::from_rgba_unmultiplied([fw, fh], &raw);
+            if let Some(color_img) = color_img_opt {
+                let [fw, fh] = color_img.size;
                 let tex_id = egui::Id::new("fs_video_tex_cache");
                 let mut tex: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(tex_id));
                 let tex_handle = match tex.as_mut() {
@@ -3840,7 +4301,7 @@ fn render_fullscreen_video(
                 screen.min + vec2(16.0, 16.0),
                 vec2(screen.width() - 32.0, 40.0),
             );
-            ui.allocate_ui_at_rect(top_rect, |ui| {
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let exit_btn = egui::Button::new(
                         RichText::new("✕ Çık (Esc)")
@@ -3849,7 +4310,7 @@ fn render_fullscreen_video(
                             .strong()
                     )
                     .fill(Color32::from_rgba_unmultiplied(30, 30, 40, 220))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 60)))
                     .rounding(Rounding::same(6.0));
 
                     if ui.add(exit_btn).clicked() {
@@ -3912,15 +4373,13 @@ fn render_item_visual_badge(
     ui.painter().rect_stroke(
         rect,
         Rounding::same(s.radius_sm),
-        Stroke::new(1.0, c.border()),
+        Stroke::new(1.0_f32, c.border()),
     );
 
     if !is_dir && is_media && path.exists() {
         let cache_key = format!("conflict_thumb_{}", path_str);
         let thumb_id = Id::new(&cache_key);
-        let handle: Option<TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(thumb_id));
-
-        if let Some(h) = handle {
+        let paint_thumb = |h: &TextureHandle| {
             let tr = rect.shrink(3.0);
             let img_rect = aspect_fit_rect(tr, h.size());
             ui.painter().rect_filled(tr, Rounding::same(s.radius_sm), Color32::from_black_alpha(25));
@@ -3930,19 +4389,22 @@ fn render_item_visual_badge(
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
-            ui.painter().rect_stroke(img_rect, Rounding::same(2.0), Stroke::new(1.0, Color32::from_white_alpha(30)));
+            ui.painter().rect_stroke(img_rect, Rounding::same(2.0), Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
+        };
+
+        if let Some(h) = ui.ctx().data_mut(|d| d.get_temp::<TextureHandle>(thumb_id)) {
+            paint_thumb(&h);
             return;
         }
 
-        // Asynchronously load thumbnail
+        // Asynchronously load thumbnail (bounded worker pool + LRU)
         let req_id = Id::new(format!("treq_{}", cache_key));
         let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
         if !loading {
-            ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
             let path_c = path_str.to_string();
             let ctx_c = ui.ctx().clone();
             let k = cache_key.clone();
-            std::thread::spawn(move || {
+            let spawned = crate::backend::thumbnails::try_spawn_worker(move || {
                 if let Some(jpeg) = crate::backend::thumbnails::get_thumbnail(
                     &path_c,
                     crate::backend::thumbnails::ThumbQuality::Low,
@@ -3955,6 +4417,9 @@ fn render_item_visual_badge(
                     }
                 }
             });
+            if spawned {
+                ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+            }
         }
 
         let raw: Option<ColorImage> = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("traw_{}", cache_key))));
@@ -3964,19 +4429,19 @@ fn render_item_visual_badge(
                 ci,
                 TextureOptions::LINEAR,
             );
-            let tr = rect.shrink(3.0);
-            let img_rect = aspect_fit_rect(tr, h.size());
-            ui.painter().rect_filled(tr, Rounding::same(s.radius_sm), Color32::from_black_alpha(25));
-            ui.painter().image(
-                h.id(),
-                img_rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            ui.painter().rect_stroke(img_rect, Rounding::same(2.0), Stroke::new(1.0, Color32::from_white_alpha(30)));
+            paint_thumb(&h);
             ui.ctx().data_mut(|d| {
                 d.insert_temp(thumb_id, h);
                 d.remove::<ColorImage>(Id::new(format!("traw_{}", cache_key)));
+                let lru_id = Id::new("conflict_thumb_lru_keys");
+                let mut lru: std::collections::VecDeque<String> = d.get_temp(lru_id).unwrap_or_default();
+                lru.push_back(cache_key.clone());
+                while lru.len() > 32 {
+                    if let Some(old_key) = lru.pop_front() {
+                        d.remove::<TextureHandle>(Id::new(&old_key));
+                    }
+                }
+                d.insert_temp(lru_id, lru);
             });
             ui.ctx().request_repaint();
             return;
@@ -4393,5 +4858,344 @@ fn render_delete_error_dialog(
     } else if action_cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.delete_error_dialog = None;
         state.notify.info("Silme işlemi durduruldu".into());
+    }
+}
+
+fn render_disk_rename_dialog(
+    ctx: &egui::Context,
+    t: &crate::theme::types::AexTheme,
+    state: &mut AppState,
+    tx: &Sender<BackendMsg>,
+) {
+    use egui::*;
+    let Some(mut dlg) = state.disk_rename_dialog.clone() else { return; };
+    let c = &t.colors;
+    let s = &t.shape;
+    let sp = &t.spacing;
+
+    let mut close_now = false;
+    let mut submit_now = false;
+    let mut request_unmount = false;
+
+    egui::Window::new("Disk Adını Değiştir")
+        .id(Id::new("disk_rename_modal_win"))
+        .order(Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(380.0)
+        .frame(egui::Frame {
+            fill: c.bg_mantle(),
+            rounding: Rounding::same(s.radius_lg),
+            stroke: Stroke::new(1.0_f32, c.border()),
+            inner_margin: Margin::same(sp.lg),
+            ..Default::default()
+        })
+        .show(ctx, |ui| {
+            ui.label(RichText::new(&dlg.current_name).color(c.text_primary()).size(t.typography.size_lg).strong());
+            ui.label(
+                RichText::new(format!("{} · {}", dlg.device, dlg.fs_type))
+                    .color(c.text_hint())
+                    .font(FontId::new(t.typography.size_xs, FontFamily::Monospace)),
+            );
+            ui.add_space(sp.sm);
+
+            if dlg.is_mounted && dlg.fs_type.to_lowercase().contains("ntfs") {
+                ui.colored_label(c.warning(), "NTFS disk etiketini değiştirmek için disk çıkarılmış (Unmounted) olmalıdır.");
+                ui.add_space(sp.xs);
+                if ui.button("⏏ Şimdi Çıkar (Unmount)").clicked() {
+                    request_unmount = true;
+                }
+                ui.add_space(sp.xs);
+            }
+
+            ui.label(RichText::new("Yeni Disk Etiketi:").color(c.text_secondary()).size(t.typography.size_sm));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut dlg.input_label)
+                    .hint_text("Örn: Depolama Birimi")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                submit_now = true;
+            }
+
+            if dlg.needs_password {
+                ui.add_space(sp.sm);
+                ui.label(RichText::new("Yönetici (sudo) Şifresi:").color(c.text_secondary()).size(t.typography.size_sm));
+                let pw_resp = ui.add(
+                    egui::TextEdit::singleline(&mut dlg.password_buf)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_now = true;
+                }
+            }
+
+            if let Some(ref err) = dlg.error {
+                ui.add_space(sp.xs);
+                ui.colored_label(c.danger(), err);
+            }
+
+            ui.add_space(sp.md);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(
+                        !dlg.busy,
+                        egui::Button::new(RichText::new(if dlg.busy { "Değiştiriliyor..." } else { "Kaydet" }).color(Color32::WHITE))
+                            .fill(c.accent())
+                            .rounding(Rounding::same(s.radius_sm)),
+                    ).clicked() {
+                        submit_now = true;
+                    }
+                    if ui.add(
+                        egui::Button::new(RichText::new("İptal").color(c.text_secondary()))
+                            .fill(c.bg_surface0())
+                            .rounding(Rounding::same(s.radius_sm)),
+                    ).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+    if close_now {
+        state.disk_rename_dialog = None;
+        return;
+    }
+    if request_unmount {
+        dlg.is_mounted = false;
+        dlg.error = None;
+        crate::ui::sidebar::spawn_unmount_device(dlg.device.clone(), tx);
+    }
+    if submit_now && !dlg.busy {
+        dlg.busy = true;
+        dlg.error = None;
+        let dev = dlg.device.clone();
+        let fs = dlg.fs_type.clone();
+        let lbl = dlg.input_label.clone();
+        let pw = if !dlg.password_buf.is_empty() {
+            Some(dlg.password_buf.clone())
+        } else {
+            crate::backend::fs_ops::get_root_password()
+        };
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            let r = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(crate::backend::mounts::rename_device_label(dev.clone(), fs, lbl, pw));
+            match r {
+                Ok(msg) => {
+                    tx2.send(BackendMsg::DiskRenameDone { success: true, message: msg, device: dev }).ok();
+                }
+                Err(err) if err.starts_with("NEEDS_PASSWORD:") => {
+                    tx2.send(BackendMsg::DiskRenameNeedsPassword {
+                        device: dev,
+                        error: err.trim_start_matches("NEEDS_PASSWORD:").to_string(),
+                    }).ok();
+                }
+                Err(err) => {
+                    tx2.send(BackendMsg::DiskRenameDone { success: false, message: err, device: dev }).ok();
+                }
+            }
+        });
+    }
+    state.disk_rename_dialog = Some(dlg);
+}
+
+fn render_disk_properties_dialog(
+    ctx: &egui::Context,
+    t: &crate::theme::types::AexTheme,
+    state: &mut AppState,
+) {
+    use egui::*;
+    let Some(dev) = state.disk_properties_dialog.clone() else { return; };
+    let c = &t.colors;
+    let s = &t.shape;
+    let sp = &t.spacing;
+    let mut close_now = false;
+
+    let drive_info = state.sidebar.drives.iter().find(|d| {
+        d.device == dev.device || dev.mount_point.as_deref() == Some(d.mount_point.as_str())
+    });
+
+    egui::Window::new("Disk Özellikleri")
+        .id(Id::new("disk_props_modal_win"))
+        .order(Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(400.0)
+        .frame(egui::Frame {
+            fill: c.bg_mantle(),
+            rounding: Rounding::same(s.radius_lg),
+            stroke: Stroke::new(1.0_f32, c.border()),
+            inner_margin: Margin::same(sp.lg),
+            ..Default::default()
+        })
+        .show(ctx, |ui| {
+            ui.label(RichText::new(dev.friendly_name()).color(c.text_primary()).size(t.typography.size_lg).strong());
+            ui.add_space(sp.xs);
+            ui.separator();
+            ui.add_space(sp.xs);
+
+            let rows = [
+                ("Aygıt Yolu", dev.device.clone()),
+                ("Dosya Sistemi", if dev.fs_type.is_empty() { "—".into() } else { dev.fs_type.clone() }),
+                ("Ham Etiket", if dev.label.is_empty() { "(yok)".into() } else { dev.label.clone() }),
+                ("GPT PartLabel", if dev.part_label.is_empty() { "—".into() } else { dev.part_label.clone() }),
+                ("UUID", if dev.uuid.is_empty() { "—".into() } else { dev.uuid.clone() }),
+                ("Model", if dev.model.is_empty() { "—".into() } else { dev.short_model() }),
+                ("Kapasite", dev.pretty_size()),
+                ("Bağlantı Noktası", dev.mount_point.clone().unwrap_or_else(|| "Bağlı değil (Unmounted)".into())),
+                ("Tür", if dev.is_removable { "Çıkarılabilir / USB".into() } else if dev.is_system { "Sistem Bölümü".into() } else { "Dahili Disk Bölümü".into() }),
+            ];
+
+            egui::Grid::new("disk_props_grid").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                for (k, v) in rows {
+                    ui.label(RichText::new(k).color(c.text_hint()).size(t.typography.size_sm));
+                    ui.label(RichText::new(v).color(c.text_secondary()).size(t.typography.size_sm).monospace());
+                    ui.end_row();
+                }
+            });
+
+            if let Some(d) = drive_info {
+                ui.add_space(sp.sm);
+                let frac = if d.total > 0 { (d.used as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let bar = ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "{} kullanılıyor · {} boş / {}",
+                    crate::ui::human_size(d.used),
+                    crate::ui::human_size(d.available),
+                    crate::ui::human_size(d.total),
+                )));
+                let _ = bar;
+            }
+
+            ui.add_space(sp.md);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(
+                    egui::Button::new(RichText::new("Kapat").color(Color32::WHITE))
+                        .fill(c.accent())
+                        .rounding(Rounding::same(s.radius_sm)),
+                ).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close_now = true;
+                }
+            });
+        });
+
+    if close_now {
+        state.disk_properties_dialog = None;
+    }
+}
+
+fn render_sys_deps_modal(
+    ctx: &egui::Context,
+    t: &crate::theme::types::AexTheme,
+    state: &mut AppState,
+) {
+    use egui::*;
+    use crate::backend::sys_deps::DepTier;
+    let c = &t.colors;
+    let s = &t.shape;
+    let sp = &t.spacing;
+
+    if state.sys_deps_report.is_none() {
+        state.sys_deps_report = Some(crate::backend::sys_deps::check_system_dependencies(true));
+    }
+    let Some(report) = state.sys_deps_report.clone() else { return; };
+
+    let mut close_now = false;
+    let mut recheck_now = false;
+
+    egui::Window::new("Haftalık Sistem Paket Kontrolü (Arch / Debian)")
+        .id(Id::new("sys_deps_modal_win"))
+        .order(Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(560.0)
+        .frame(egui::Frame {
+            fill: c.bg_mantle(),
+            rounding: Rounding::same(s.radius_lg),
+            stroke: Stroke::new(1.0_f32, c.border()),
+            inner_margin: Margin::same(sp.lg),
+            ..Default::default()
+        })
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&report.distro_pretty).color(c.text_primary()).size(t.typography.size_lg).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(report.distro.display_name()).color(c.accent()).size(t.typography.size_xs));
+                });
+            });
+            ui.add_space(sp.xs);
+            ui.separator();
+            ui.add_space(sp.xs);
+
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                egui::Grid::new("sys_deps_table").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
+                    for item in &report.items {
+                        let (st_txt, st_col) = if item.installed {
+                            ("✓ Kurulu", c.success())
+                        } else if item.tier == DepTier::Required {
+                            ("✗ Eksik (Zorunlu)", c.danger())
+                        } else if item.tier == DepTier::Recommended {
+                            ("! Eksik (Önerilen)", c.warning())
+                        } else {
+                            ("○ Opsiyonel", c.text_hint())
+                        };
+                        ui.label(RichText::new(st_txt).color(st_col).size(t.typography.size_xs).strong());
+                        ui.label(RichText::new(&item.package_name).color(c.text_primary()).size(t.typography.size_xs).monospace());
+                        ui.label(RichText::new(item.binaries.join(" / ")).color(c.text_hint()).size(t.typography.size_xs).monospace());
+                        ui.label(RichText::new(&item.purpose).color(c.text_secondary()).size(t.typography.size_xs));
+                        ui.end_row();
+                    }
+                });
+            });
+
+            if let Some(ref cmd) = report.install_command {
+                ui.add_space(sp.sm);
+                ui.label(RichText::new("Eksik paketleri kurmak için terminal komutu:").color(c.text_hint()).size(t.typography.size_xs));
+                ui.horizontal(|ui| {
+                    let mut cmd_show = cmd.clone();
+                    ui.add(egui::TextEdit::singleline(&mut cmd_show).desired_width(420.0));
+                    if ui.button("Kopyala").clicked() {
+                        ui.ctx().copy_text(cmd.clone());
+                        state.notify.success("Kurulum komutu panoya kopyalandı".into());
+                    }
+                });
+            } else {
+                ui.add_space(sp.sm);
+                ui.colored_label(c.success(), "Tüm zorunlu ve önerilen sistem paketleri kurulu görünüyor!");
+            }
+
+            ui.add_space(sp.md);
+            ui.horizontal(|ui| {
+                if ui.add(
+                    egui::Button::new(RichText::new("Şimdi Tekrar Kontrol Et").color(c.text_secondary()))
+                        .fill(c.bg_surface0())
+                        .rounding(Rounding::same(s.radius_sm)),
+                ).clicked() {
+                    recheck_now = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(
+                        egui::Button::new(RichText::new("Kapat").color(Color32::WHITE))
+                            .fill(c.accent())
+                            .rounding(Rounding::same(s.radius_sm)),
+                    ).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+    if recheck_now {
+        state.sys_deps_report = Some(crate::backend::sys_deps::check_system_dependencies(true));
+    }
+    if close_now {
+        state.show_sys_deps_modal = false;
     }
 }

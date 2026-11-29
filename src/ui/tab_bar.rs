@@ -146,7 +146,10 @@ pub fn render_top_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState
             fill: fill_color,
             inner_margin: egui::Margin::ZERO,
             outer_margin: egui::Margin::ZERO,
-            stroke: egui::Stroke::new(1.0, c.border()), // bottom border line
+            stroke: egui::Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 140),
+            ),
             ..Default::default()
         })
         .show(ctx, |ui| {
@@ -178,11 +181,11 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     render_tab_bar_ui(ui, t, state);
 }
 
-/// Dual pane tab bar — Sol pane tabs on left, 4px divider in middle, Sağ pane tabs on right
+/// Dual pane tab bar — Sol pane tabs on left, 6px modern divider in middle (aligned with pane splitter), Sağ pane tabs on right
 pub fn render_dual_pane_tab_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let tab_h = 34.0_f32;
     let avail_w = ui.available_width();
-    let divider_w = 4.0_f32;
+    let divider_w = 6.0_f32;
     let half_w = ((avail_w - divider_w) / 2.0).max(50.0);
 
     let left_active = state.active_pane == PaneId::Left;
@@ -194,6 +197,13 @@ pub fn render_dual_pane_tab_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState)
 
         // ── Sol Pane Tabs (Left Half) ──
         let (left_rect, _) = ui.allocate_exact_size(Vec2::new(half_w, tab_h), Sense::hover());
+        let left_strip_bg = if left_active {
+            Color32::from_rgba_unmultiplied(t.colors.accent().r(), t.colors.accent().g(), t.colors.accent().b(), 14)
+        } else {
+            Color32::from_rgba_unmultiplied(t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 95)
+        };
+        ui.painter().rect_filled(left_rect, Rounding::ZERO, left_strip_bg);
+
         let mut left_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(left_rect)
@@ -224,14 +234,37 @@ pub fn render_dual_pane_tab_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState)
             );
         }
 
-        // ── Ortadaki ayraç (Center Divider) ──
+        // ── Ortadaki ayraç (Center Divider — pane splitter ile 1:1 hizalı) ──
         let (div_rect, _) = ui.allocate_exact_size(Vec2::new(divider_w, tab_h), Sense::hover());
         if ui.is_rect_visible(div_rect) {
-            ui.painter().rect_filled(div_rect, Rounding::ZERO, t.colors.border());
+            let gutter_bg = Color32::from_rgba_unmultiplied(
+                t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 120,
+            );
+            ui.painter().rect_filled(div_rect, Rounding::ZERO, gutter_bg);
+            ui.painter().vline(
+                div_rect.center().x,
+                div_rect.top()..=div_rect.bottom(),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(t.colors.border().r(), t.colors.border().g(), t.colors.border().b(), 170)),
+            );
+            let pill_col = Color32::from_rgba_unmultiplied(
+                t.colors.accent().r(), t.colors.accent().g(), t.colors.accent().b(), 145,
+            );
+            ui.painter().rect_filled(
+                Rect::from_center_size(div_rect.center(), Vec2::new(2.5, 16.0)),
+                Rounding::same(1.5),
+                pill_col,
+            );
         }
 
         // ── Sağ Pane Tabs (Right Half) ──
         let (right_rect, _) = ui.allocate_exact_size(Vec2::new(half_w, tab_h), Sense::hover());
+        let right_strip_bg = if !left_active {
+            Color32::from_rgba_unmultiplied(t.colors.accent().r(), t.colors.accent().g(), t.colors.accent().b(), 14)
+        } else {
+            Color32::from_rgba_unmultiplied(t.colors.bg_crust().r(), t.colors.bg_crust().g(), t.colors.bg_crust().b(), 95)
+        };
+        ui.painter().rect_filled(right_rect, Rounding::ZERO, right_strip_bg);
+
         let mut right_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(right_rect)
@@ -386,24 +419,43 @@ pub fn render_tab_half(
             let is_tab_hovered = resp.hovered() || is_pointer_in_tab;
             let is_drag_over = is_dragging && is_pointer_in_tab;
 
-            // 1. Tab Background
+            // 1. Modern üstten yuvarlatılmış sekme arka planı (tema paleti ile birebir uyumlu)
+            let tab_card_rect = Rect::from_min_max(
+                rect.min + Vec2::new(2.0, 3.0),
+                rect.max - Vec2::new(2.0, 0.0),
+            );
+            let tab_round = Rounding {
+                nw: t.shape.radius_md.min(7.0),
+                ne: t.shape.radius_md.min(7.0),
+                sw: 0.0,
+                se: 0.0,
+            };
             let bg = if is_this_tab_drag_source {
                 Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 110)
             } else if is_drag_over {
                 Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 80)
             } else if is_active_tab && is_pane_active {
-                c.bg_surface0()
+                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 235)
+            } else if is_active_tab {
+                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 145)
             } else if is_tab_hovered && !is_dragging {
-                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 60)
+                Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 115)
             } else {
                 Color32::TRANSPARENT
             };
-            ui.painter().rect_filled(rect, Rounding::ZERO, bg);
+            ui.painter().rect_filled(tab_card_rect, tab_round, bg);
 
             if is_this_tab_drag_source {
-                ui.painter().rect_stroke(rect, Rounding::ZERO, Stroke::new(2.0, c.accent()));
+                ui.painter().rect_stroke(tab_card_rect, tab_round, Stroke::new(2.0_f32, c.accent()));
             } else if is_drag_over {
-                ui.painter().rect_stroke(rect, Rounding::ZERO, Stroke::new(1.5, c.accent()));
+                ui.painter().rect_stroke(tab_card_rect, tab_round, Stroke::new(1.5_f32, c.accent()));
+            } else if is_active_tab {
+                let border_alpha = if is_pane_active { 165 } else { 95 };
+                ui.painter().rect_stroke(
+                    tab_card_rect,
+                    tab_round,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), border_alpha)),
+                );
             }
 
             // Drop release on tab: Taba bırakıldığında dosya aktarımı yapılmaz, yeni sekme olarak EN SAĞDA açılır!
@@ -446,53 +498,53 @@ pub fn render_tab_half(
                 }
             }
 
-            // 2. Bottom accent line (Only active tab in active pane has the 2px accent underline!)
-            if is_active_tab && is_pane_active {
+            // 2. Alt vurgu çizgisi — aktif panel güçlü accent, pasif paneldeki aktif sekme yumuşak secondary/accent_dim
+            if is_active_tab {
+                let (line_w, line_col) = if is_pane_active {
+                    (2.0_f32, c.accent())
+                } else {
+                    (1.5_f32, Color32::from_rgba_unmultiplied(c.accent_dim().r(), c.accent_dim().g(), c.accent_dim().b(), 145))
+                };
                 ui.painter().hline(
-                    rect.left()..=rect.right(),
+                    (rect.left() + 4.0)..=(rect.right() - 4.0),
                     rect.bottom() - 1.0,
-                    Stroke::new(2.0, c.accent()),
+                    Stroke::new(line_w, line_col),
                 );
             }
 
-            // 3. Right border (separator between tabs)
-            ui.painter().vline(
-                rect.right() - 0.5,
-                rect.top()..=rect.bottom(),
-                Stroke::new(1.0, c.border()),
-            );
+            // 3. Sekmeler arası ince ayraç (kutusal tam yükseklik yerine sade ortalanmış çizgi)
+            if !is_active_tab {
+                ui.painter().vline(
+                    rect.right() - 0.5,
+                    (rect.top() + 8.0)..=(rect.bottom() - 8.0),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 80)),
+                );
+            }
 
-            // 4. Diamond icon ◈ (\u{25C8})
-            // Sol pane: accent (pink), Sağ pane: warning (gold/yellow)
-            let icon_color = if is_left {
-                if is_pane_active {
-                    c.accent()
-                } else {
-                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 120)
-                }
+            // 4. Diamond icon ◈ (\u{25C8}) — her iki panelde güncel tema paleti (`accent` / `accent_dim`) kullanılır
+            let icon_color = if is_pane_active {
+                if is_active_tab { c.accent() } else { c.accent().linear_multiply(0.75) }
+            } else if is_active_tab {
+                Color32::from_rgba_unmultiplied(c.accent_dim().r(), c.accent_dim().g(), c.accent_dim().b(), 200)
             } else {
-                if is_pane_active {
-                    c.warning()
-                } else {
-                    Color32::from_rgba_unmultiplied(c.warning().r(), c.warning().g(), c.warning().b(), 120)
-                }
+                Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 140)
             };
 
             ui.painter().text(
-                rect.min + Vec2::new(10.0, tab_h / 2.0),
+                rect.min + Vec2::new(12.0, tab_h / 2.0 + 1.0),
                 Align2::LEFT_CENTER,
                 "\u{25C8}",
                 FontId::new(11.0, FontFamily::Proportional),
                 icon_color,
             );
 
-            // 5. Label
+            // 5. Label — pasif panelde de okunaklı renkler
             let text_color = if is_active_tab && is_pane_active {
                 c.text_primary()
-            } else if is_pane_active {
+            } else if is_active_tab || is_pane_active {
                 c.text_secondary()
             } else {
-                c.text_disabled()
+                c.text_hint()
             };
 
             let max_chars = ((tab_w - 36.0) / 7.2).max(3.0) as usize;
@@ -601,24 +653,18 @@ pub fn render_tab_half(
         let is_plus_drag_over = is_dragging && has_folders && is_plus_hovered;
 
         if ui.is_rect_visible(plus_rect) {
-            // Left border for + button
-            ui.painter().vline(
-                plus_rect.left() - 0.5,
-                plus_rect.top()..=plus_rect.bottom(),
-                Stroke::new(1.0, c.border()),
-            );
-
+            let plus_pill = plus_rect.shrink(4.0);
             let plus_bg = if is_plus_drag_over {
                 Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 80)
             } else if plus_resp.hovered() && !is_dragging {
-                c.bg_surface0()
+                Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 160)
             } else {
                 Color32::TRANSPARENT
             };
-            ui.painter().rect_filled(plus_rect, Rounding::ZERO, plus_bg);
+            ui.painter().rect_filled(plus_pill, Rounding::same(t.shape.radius_sm), plus_bg);
 
             if is_plus_drag_over {
-                ui.painter().rect_stroke(plus_rect, Rounding::ZERO, Stroke::new(1.5, c.accent()));
+                ui.painter().rect_stroke(plus_pill, Rounding::same(t.shape.radius_sm), Stroke::new(1.5_f32, c.accent()));
             }
 
             let plus_color = if is_plus_drag_over {
@@ -626,16 +672,16 @@ pub fn render_tab_half(
             } else if plus_resp.hovered() {
                 c.text_primary()
             } else if is_pane_active {
-                c.text_hint()
+                c.text_secondary()
             } else {
-                c.text_disabled()
+                c.text_hint()
             };
 
             ui.painter().text(
                 plus_rect.center(),
                 Align2::CENTER_CENTER,
                 "+",
-                FontId::new(17.0, FontFamily::Proportional),
+                FontId::new(16.0, FontFamily::Proportional),
                 plus_color,
             );
         }
@@ -750,7 +796,7 @@ mod tests {
                 let body_h = 400.0;
 
                 // When Left is active:
-                let left_active = true;
+                let _left_active = true;
                 let snap = state.right_pane.clone().unwrap();
 
                 let tabs_row = ui.horizontal_top(|ui| {
@@ -911,7 +957,7 @@ mod tests {
         let mut state = AppState::new();
         state.open_dual_pane();
         assert_eq!(state.active_pane, PaneId::Left);
-        let initial_tabs = state.tabs.len();
+        let _initial_tabs = state.tabs.len();
 
         // Drag a folder
         let temp_dir = std::env::temp_dir().to_string_lossy().to_string();
