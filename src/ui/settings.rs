@@ -758,6 +758,15 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
         .color(c.text_disabled()).size(t.typography.size_xs).italics());
 
     ui.add_space(sp.xs);
+    let mut pause_unfocused = state.perf_settings.pause_when_unfocused;
+    if ui.checkbox(&mut pause_unfocused, RichText::new("Bakılmıyorken Durdur (Pause When Unfocused)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.pause_when_unfocused = pause_unfocused;
+        state.save_perf_settings();
+    }
+    ui.label(RichText::new("Açıkken imleç pencereden çıktığında animasyonlar durur; kapalıyken aynı çalışma alanında çalışmayı sürdürür, yalnızca başka çalışma alanına geçince durur")
+        .color(c.text_disabled()).size(t.typography.size_xs).italics());
+
+    ui.add_space(sp.xs);
     ui.horizontal(|ui| {
         ui.label(RichText::new("RAM Belleğini Temizle:").color(c.text_secondary()).size(t.typography.size_sm));
         ui.add_space(sp.sm);

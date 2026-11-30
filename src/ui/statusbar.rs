@@ -121,23 +121,29 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 if let Some(p) = paths.first() {
                     if let Some(e) = state.dir.entries.iter().find(|e| &e.path == p) {
                         if e.is_dir {
-                            let dir_info = crate::backend::du_cache::get_dir_info(p);
-                            let du_sz = state.du_sizes.get(p).copied()
-                                .or_else(|| crate::backend::du_cache::get_cached_size(p));
+                            let du_override = state.du_sizes.get(p).copied();
+                            let (cnt_opt, size_opt, calculating) = crate::backend::du_cache::resolve_dir_display(
+                                p,
+                                du_override,
+                                ui.ctx(),
+                                true,
+                            );
 
-                            let extra = if let Some((cnt, sz)) = dir_info {
-                                if let Some(real_sz) = du_sz {
+                            let extra = match (cnt_opt, size_opt, calculating) {
+                                (Some(cnt), Some(real_sz), _) => {
                                     format!("  •  {} öğe  •  {}", cnt, human_size(real_sz))
-                                } else if sz > 0 {
-                                    format!("  •  {} öğe  •  {}", cnt, human_size(sz))
-                                } else {
+                                }
+                                (Some(cnt), None, true) => {
+                                    format!("  •  {} öğe  •  Hesaplanıyor…", cnt)
+                                }
+                                (Some(cnt), None, false) => {
                                     format!("  •  {} öğe", cnt)
                                 }
-                            } else if let Some(real_sz) = du_sz {
-                                format!("  •  {}", human_size(real_sz))
-                            } else {
-                                crate::backend::du_cache::request_dir_info(p, ui.ctx().clone());
-                                String::new()
+                                (None, Some(real_sz), _) => {
+                                    format!("  •  {}", human_size(real_sz))
+                                }
+                                (None, None, true) => "  •  Hesaplanıyor…".to_string(),
+                                (None, None, false) => String::new(),
                             };
 
                             ui.label(RichText::new(format!("1 / {} seçildi (Klasör{})", total, extra))

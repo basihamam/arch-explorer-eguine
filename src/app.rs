@@ -1919,10 +1919,18 @@ impl eframe::App for ArchExplorer {
             }
         }
 
-        // Sync global dragging flag into ctx data
+        // Sync global dragging flag & active workspace focus status into ctx data
+        crate::backend::workspace_activity::register_repaint_ctx(ctx);
+        let (main_vp_focused, main_vp_minimized) = ctx.input(|i| (i.viewport().focused, i.viewport().minimized));
+        let main_effective_active = crate::backend::workspace_activity::compute_effective_activity(
+            main_vp_focused,
+            main_vp_minimized,
+            self.state.perf_settings.pause_when_unfocused,
+        );
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("is_file_dragging"), self.state.drag.dragging);
             d.insert_temp(egui::Id::new("drag_sources"), self.state.drag.sources.clone());
+            d.insert_temp(egui::Id::new("win_effectively_active"), main_effective_active);
         });
 
         // 7. UI render (Root Window)
@@ -2096,16 +2104,22 @@ impl eframe::App for ArchExplorer {
                     }
 
                     let win_tag = format!("win_{:?}", sw.id);
+                    let (sub_vp_focused, sub_vp_minimized) = sub_ctx.input(|i| (i.viewport().focused, i.viewport().minimized));
+                    let sub_focused = crate::backend::workspace_activity::compute_effective_activity(
+                        sub_vp_focused,
+                        sub_vp_minimized,
+                        sw_state.perf_settings.pause_when_unfocused,
+                    );
                     sub_ctx.data_mut(|d| {
                         d.insert_temp(egui::Id::new("is_file_dragging"), sw_state.drag.dragging);
                         d.insert_temp(egui::Id::new("drag_sources"), sw_state.drag.sources.clone());
                         d.insert_temp(egui::Id::new(format!("is_file_dragging_{}", win_tag)), sw_state.drag.dragging);
                         d.insert_temp(egui::Id::new(format!("drag_sources_{}", win_tag)), sw_state.drag.sources.clone());
+                        d.insert_temp(egui::Id::new("win_effectively_active"), sub_focused);
                     });
 
                     Self::render_single_window_ui(sub_ctx, theme_engine, sw_state, sw_tx, runtime, &win_tag);
 
-                    let sub_focused = sub_ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
                     let sub_bg_io = sw_state.dir.is_loading
                         || sw_state.needs_reload
                         || sw_state.terminal.is_running
@@ -2144,8 +2158,8 @@ impl eframe::App for ArchExplorer {
             self.sync_watchers();
         }
 
-        // 8. Akıllı yenileme (Smart repaint) — odak dışındayken (diğer Hyprland workspace) Wayland swapchain tıkanmasını önle
-        let win_focused = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+        // 8. Akıllı yenileme (Smart repaint) — yalnızca gerçekten başka workspace'teyken (veya ayar açıksa odak dışındayken) yavaşlat
+        let win_focused = main_effective_active;
         let bg_io = self.state.dir.is_loading
             || self.state.needs_reload
             || self.state.terminal.is_running
@@ -2954,12 +2968,39 @@ impl ArchExplorer {
 
                     let body_h = ui.available_height().max(40.0);
 
-                    // Check pointer interaction BEFORE rendering either pane so active pane switch happens immediately
+                    // Check pointer interaction BEFORE rendering either pane so active pane switch & splitter resize guard happen immediately
                     let cursor_pos = ui.cursor().min;
                     let prev_bounds = state.dual_pane_area_bounds;
                     state.dual_pane_area_bounds = Some((cursor_pos.x, avail_w));
                     if prev_bounds != state.dual_pane_area_bounds {
                         ui.ctx().request_repaint();
+                    }
+
+                    let sp_drag_id = ui.make_persistent_id(format!("{}_pane_splitter_drag", window_tag));
+                    let panes_resizing_id = egui::Id::new(format!("is_resizing_panes_{}", window_tag));
+                    let tab_div_resizing: bool = ui.ctx().data_mut(|d| d.get_temp(egui::Id::new("tab_div_resizing")).unwrap_or(false));
+                    let (sp_primary_down, sp_press_origin) = ui.ctx().input(|i| (i.pointer.primary_down(), i.pointer.press_origin()));
+                    let sp_hit_rect = egui::Rect::from_min_max(
+                        egui::pos2(cursor_pos.x + left_pane_w - 5.0, cursor_pos.y),
+                        egui::pos2(cursor_pos.x + left_pane_w + splitter + 5.0, cursor_pos.y + body_h),
+                    );
+                    let mut was_resizing_panes: bool = ui.ctx().data_mut(|d| d.get_temp(panes_resizing_id).unwrap_or(false));
+                    if sp_primary_down {
+                        if !was_resizing_panes {
+                            if tab_div_resizing
+                                || ui.ctx().dragged_id() == Some(sp_drag_id)
+                                || sp_press_origin.map_or(false, |p| sp_hit_rect.contains(p))
+                            {
+                                was_resizing_panes = true;
+                            }
+                        }
+                    } else {
+                        was_resizing_panes = false;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(panes_resizing_id, was_resizing_panes));
+                    state.is_resizing_panes = was_resizing_panes || tab_div_resizing;
+                    if state.is_resizing_panes {
+                        state.is_rubber_banding = false;
                     }
 
                     let left_rect = egui::Rect::from_min_size(cursor_pos, egui::Vec2::new(left_pane_w, body_h));
@@ -2973,6 +3014,7 @@ impl ArchExplorer {
                     let ptr_interact = if modal_blocking
                         || state.drag.dragging
                         || state.is_rubber_banding
+                        || state.is_resizing_panes
                         || ui.ctx().dragged_id().is_some()
                     {
                         None
@@ -3033,7 +3075,12 @@ impl ArchExplorer {
                         }
 
                         // Splitter — sade klasik ayırıcı (sürüklenebilir; üst sekme ayracıyla birebir aynı hizada hareket eder)
-                        let (sp_rect, sp_resp) = ui.allocate_exact_size(egui::Vec2::new(splitter, body_h), egui::Sense::click_and_drag());
+                        let (sp_rect, _) = ui.allocate_exact_size(egui::Vec2::new(splitter, body_h), egui::Sense::hover());
+                        let sp_resp = ui.interact(sp_rect.expand2(egui::Vec2::new(4.0, 0.0)), sp_drag_id, egui::Sense::click_and_drag());
+                        if sp_resp.dragged() {
+                            state.is_resizing_panes = true;
+                            state.is_rubber_banding = false;
+                        }
                         if sp_resp.hovered() || sp_resp.dragged() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
@@ -3089,6 +3136,7 @@ impl ArchExplorer {
 
                 } else {
                     state.dual_pane_area_bounds = None;
+                    state.is_resizing_panes = false;
                     // ── Single Pane (normal) ─────────────────────────────────
                     crate::ui::toolbar::render(ui, t, state);
                     ui.add_space(t.spacing.sm);

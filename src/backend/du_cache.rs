@@ -25,14 +25,19 @@ static MEM_CACHE: OnceLock<RwLock<HashMap<String, DuEntry>>> = OnceLock::new();
 static DIR_COUNTS: OnceLock<RwLock<HashMap<String, (usize, u64)>>> = OnceLock::new();
 static DIR_HAS_SUBDIRS: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 static PENDING_DIR_COUNTS: OnceLock<RwLock<std::collections::HashSet<String>>> = OnceLock::new();
+static PENDING_REC_SIZES: OnceLock<RwLock<std::collections::HashSet<String>>> = OnceLock::new();
+static DU_WORKERS_SEM: OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> = OnceLock::new();
 
 fn load_cache() -> HashMap<String, DuEntry> {
     let p = cache_path();
     if !p.exists() { return HashMap::new(); }
-    std::fs::read_to_string(&p)
+    let mut map: HashMap<String, DuEntry> = std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Eski btrfs inline-extent hatasından kalmış 0 byte'lık bozuk kayıtları yoksay
+    map.retain(|_, v| v.size_bytes > 0);
+    map
 }
 
 fn save_cache(cache: &HashMap<String, DuEntry>) {
@@ -80,6 +85,129 @@ fn get_dir_has_subdirs_map() -> &'static RwLock<HashMap<String, bool>> {
 
 fn get_pending_counts() -> &'static RwLock<std::collections::HashSet<String>> {
     PENDING_DIR_COUNTS.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
+
+fn get_pending_rec_sizes() -> &'static RwLock<std::collections::HashSet<String>> {
+    PENDING_REC_SIZES.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
+
+fn get_du_semaphore() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    DU_WORKERS_SEM.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// Sanal veya kök sistem dizinlerinde ağır özyinelemeli du taramasını önler.
+pub fn is_virtual_or_protected_dir(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.is_empty()
+        || trimmed == "/"
+        || trimmed == "/proc"
+        || trimmed.starts_with("/proc/")
+        || trimmed == "/sys"
+        || trimmed.starts_with("/sys/")
+        || trimmed == "/dev"
+        || trimmed.starts_with("/dev/")
+        || trimmed == "/run"
+        || trimmed.starts_with("/run/")
+        || trimmed == "/snap"
+        || trimmed.starts_with("/snap/")
+}
+
+/// Özyinelemeli klasör boyutu hesabı hâlen arka planda sürüyorsa true döner.
+pub fn is_recursive_size_pending(path: &str) -> bool {
+    get_pending_rec_sizes()
+        .read()
+        .ok()
+        .map(|s| s.contains(path))
+        .unwrap_or(false)
+}
+
+/// Eşzamanlı işçileri sınırlayarak arka planda özyinelemeli klasör boyutunu hesaplar.
+pub fn request_recursive_size_bg(path: &str, ctx: egui::Context) {
+    if path.is_empty() || is_virtual_or_protected_dir(path) || get_cached_size(path).is_some() {
+        return;
+    }
+    if let Ok(pending) = get_pending_rec_sizes().read() {
+        if pending.contains(path) {
+            return;
+        }
+    }
+    if let Ok(mut pending) = get_pending_rec_sizes().write() {
+        if !pending.insert(path.to_string()) {
+            return;
+        }
+    }
+    let path_owned = path.to_string();
+    std::thread::spawn(move || {
+        struct PendingGuard(String);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if let Ok(mut p) = get_pending_rec_sizes().write() {
+                    p.remove(&self.0);
+                }
+            }
+        }
+        let _guard = PendingGuard(path_owned.clone());
+
+        let (lock, cvar) = get_du_semaphore();
+        if let Ok(mut active) = lock.lock() {
+            while *active >= 4 {
+                active = match cvar.wait(active) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            *active += 1;
+        }
+        struct SemGuard;
+        impl Drop for SemGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = get_du_semaphore();
+                if let Ok(mut active) = lock.lock() {
+                    *active = active.saturating_sub(1);
+                    cvar.notify_one();
+                }
+            }
+        }
+        let _sem_guard = SemGuard;
+
+        if get_cached_size(&path_owned).is_none() {
+            let _ = compute_and_cache(path_owned);
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Tüm görünümler (Izgara, Liste, Önizleme, Durum Çubuğu, İpucu) için
+/// klasör öğe sayısını ve boyutunu tek merkezden çözer: `(öğe_sayısı, bayt_boyut, hesaplanıyor)`.
+pub fn resolve_dir_display(
+    path: &str,
+    du_size_override: Option<u64>,
+    ctx: &egui::Context,
+    allow_bg_rec: bool,
+) -> (Option<usize>, Option<u64>, bool) {
+    let dir_full = get_dir_info_full(path);
+    if dir_full.is_none() {
+        request_dir_info(path, ctx.clone());
+    }
+    let cached_rec = du_size_override.or_else(|| get_cached_size(path));
+    if cached_rec.is_some() {
+        return (dir_full.map(|d| d.0), cached_rec, false);
+    }
+    if let Some((cnt, shallow_sz, has_subdirs)) = dir_full {
+        if !has_subdirs {
+            return (Some(cnt), Some(shallow_sz), false);
+        }
+        if !is_virtual_or_protected_dir(path) {
+            if allow_bg_rec {
+                request_recursive_size_bg(path, ctx.clone());
+            }
+            let pending = allow_bg_rec || is_recursive_size_pending(path);
+            return (Some(cnt), None, pending);
+        }
+        let fallback_sz = if shallow_sz > 0 { Some(shallow_sz) } else { None };
+        return (Some(cnt), fallback_sz, false);
+    }
+    (None, None, false)
 }
 
 /// Önbellekten boyut döner — bellekten anında, yoksa None (ASLA UI thread'i dondurmaz!)
@@ -217,11 +345,12 @@ pub fn compute_and_cache(path: String) -> u64 {
             }
         });
 
-    let raw_size = if let Some(bsz) = btrfs_size {
+    let raw_size = if let Some(bsz) = btrfs_size.filter(|&v| v > 0) {
         bsz
     } else {
+        // Btrfs inline-extent küçük dosyalar btrfs filesystem du'da 0 döner; du -sb gerçek boyutu verir
         let out = std::process::Command::new("du")
-            .args(["-s", "-B1", "-x", "--", &path])
+            .args(["-s", "-b", "-x", "--", &path])
             .output();
 
         out.ok()
@@ -244,9 +373,23 @@ pub fn compute_and_cache(path: String) -> u64 {
         raw_size
     };
 
-    let mut cache = load_cache();
-    cache.insert(path, DuEntry { size_bytes: size, timestamp: now_secs() });
-    save_cache(&cache);
+    let mem_snapshot = if let Ok(mut mem) = get_mem_cache().write() {
+        mem.insert(path.clone(), DuEntry { size_bytes: size, timestamp: now_secs() });
+        Some(mem.clone())
+    } else {
+        None
+    };
+    if let Some(cache) = mem_snapshot {
+        let p = cache_path();
+        if let Some(parent) = p.parent() { std::fs::create_dir_all(parent).ok(); }
+        if let Ok(json) = serde_json::to_string(&cache) {
+            std::fs::write(&p, json).ok();
+        }
+    } else {
+        let mut cache = load_cache();
+        cache.insert(path, DuEntry { size_bytes: size, timestamp: now_secs() });
+        save_cache(&cache);
+    }
     size
 }
 
@@ -279,6 +422,12 @@ pub fn invalidate(path: &str) {
             pending.remove(parent);
         }
     }
+    if let Ok(mut rec_pending) = get_pending_rec_sizes().write() {
+        rec_pending.remove(&p_owned);
+        if let Some(ref parent) = parent_owned {
+            rec_pending.remove(parent);
+        }
+    }
 }
 
 /// Tüm cache'i temizle
@@ -294,6 +443,9 @@ pub fn clear_all() {
     }
     if let Ok(mut pending) = get_pending_counts().write() {
         pending.clear();
+    }
+    if let Ok(mut rec_pending) = get_pending_rec_sizes().write() {
+        rec_pending.clear();
     }
     let p = cache_path();
     std::fs::remove_file(p).ok();

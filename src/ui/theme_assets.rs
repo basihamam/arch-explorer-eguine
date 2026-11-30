@@ -206,7 +206,7 @@ fn tick_and_pick_texture(
     visual: CachedThemeVisual,
     animate: bool,
 ) -> Option<TextureHandle> {
-    let is_focused = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    let is_focused = crate::backend::workspace_activity::ctx_is_effectively_active(ctx);
     match visual {
         CachedThemeVisual::Static(tex) => Some(tex),
         CachedThemeVisual::Animated { frames, delays_ms, mut idx, last_tick } => {

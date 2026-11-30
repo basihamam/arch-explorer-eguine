@@ -235,7 +235,22 @@ pub fn render_dual_pane_tab_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState)
         }
 
         // ── Ortadaki ayraç (Sade klasik görünüm — sürükleyerek pane boyutunu da ayarlar) ──
-        let (div_rect, div_resp) = ui.allocate_exact_size(Vec2::new(divider_w, tab_h), Sense::click_and_drag());
+        let (div_rect, _) = ui.allocate_exact_size(Vec2::new(divider_w, tab_h), Sense::hover());
+        let div_hit_rect = div_rect.expand2(Vec2::new(4.0, 0.0));
+        let div_id = ui.make_persistent_id("dual_pane_tab_divider");
+        let div_resp = ui.interact(div_hit_rect, div_id, Sense::click_and_drag());
+        let is_div_active = div_resp.dragged()
+            || (ui.ctx().input(|i| {
+                i.pointer.primary_down()
+                    && i.pointer.press_origin().map_or(false, |p| div_hit_rect.contains(p))
+            }));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new("tab_div_resizing"), is_div_active);
+        });
+        if is_div_active {
+            state.is_resizing_panes = true;
+            state.is_rubber_banding = false;
+        }
         if div_resp.hovered() || div_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }

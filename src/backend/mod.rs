@@ -12,3 +12,4 @@ pub mod git;
 pub mod checksum;
 pub mod adb;
 pub mod sys_deps;
+pub mod workspace_activity;

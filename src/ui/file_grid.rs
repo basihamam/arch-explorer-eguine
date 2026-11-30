@@ -216,7 +216,10 @@ fn canvas_allows_pointer(
 
     let modal_open = !matches!(state.panels.active, ActivePanel::None | ActivePanel::Preview)
         || state.panels.context_menu.is_some()
-        || state.rename_target.is_some();
+        || state.rename_target.is_some()
+        || state.is_resizing_panes
+        || state.is_resizing_preview
+        || state.is_resizing_sidebar;
 
     // Not: kart iç boşluğunda başlayan rubberband sürüklemesinde (ör. 22,22) kartın pasif
     // widget'ı egui tarafından dragged_id() alabilir; bu yüzden yalnızca modal/katman
@@ -326,6 +329,234 @@ pub fn format_dir_size_label_from_map(
 
     crate::backend::du_cache::request_dir_info(entry_path, ctx.clone());
     if list_style { "…".to_string() } else { "Klasör".to_string() }
+}
+
+/// Izgara / Masonry kartları için iki ayrı alt satır döner:
+/// - Klasörler: `(öğe_sayısı, boyut)` — boyut her zaman öğe sayısının altında ayrı satırdadır.
+/// - Dosyalar: `(boyut, tür)`
+pub fn format_grid_two_lines(
+    du_sizes: &std::collections::HashMap<String, u64>,
+    entry: &FileEntry,
+    ctx: &egui::Context,
+) -> (String, String) {
+    if !entry.is_dir {
+        return (format_nemo_size(entry.size), entry_type_label(entry).to_string());
+    }
+    let du_override = du_sizes.get(&entry.path).copied();
+    let (cnt_opt, size_opt, calculating) =
+        crate::backend::du_cache::resolve_dir_display(&entry.path, du_override, ctx, true);
+
+    let line1 = match cnt_opt {
+        Some(cnt) => format!("{} öğe", cnt),
+        None => "Klasör".to_string(),
+    };
+    let line2 = if let Some(bytes) = size_opt {
+        format_nemo_size(bytes)
+    } else if calculating {
+        "Hesaplanıyor…".to_string()
+    } else {
+        String::new()
+    };
+    (line1, line2)
+}
+
+fn queue_folder_size_if_selected(state: &mut AppState, entry: &FileEntry, ctx: &egui::Context) {
+    if entry.is_dir && !crate::backend::du_cache::is_virtual_or_protected_dir(&entry.path) {
+        let has = state.du_sizes.contains_key(&entry.path)
+            || crate::backend::du_cache::get_cached_size(&entry.path).is_some();
+        if !has {
+            state.pending_du_request = Some(entry.path.clone());
+            crate::backend::du_cache::request_recursive_size_bg(&entry.path, ctx.clone());
+        }
+    }
+}
+
+fn draw_grid_two_sublines(
+    ui: &Ui,
+    painter: &egui::Painter,
+    c: &crate::theme::types::AexColors,
+    du_sizes: &std::collections::HashMap<String, u64>,
+    entry: &FileEntry,
+    center_x: f32,
+    max_text_w: f32,
+    y_line1: f32,
+    y_line2: f32,
+    card_max_y: f32,
+    sub_font_id: &FontId,
+    sub_font: f32,
+) {
+    let (line1, line2) = format_grid_two_lines(du_sizes, entry, ui.ctx());
+    let disp1 = truncate_to_width(ui, &line1, sub_font_id, max_text_w);
+    painter.text(
+        Pos2::new(center_x, y_line1),
+        Align2::CENTER_CENTER,
+        disp1,
+        sub_font_id.clone(),
+        c.text_hint(),
+    );
+    if !line2.is_empty() && y_line2 + sub_font * 0.60 <= card_max_y - 1.0 {
+        let disp2 = truncate_to_width(ui, &line2, sub_font_id, max_text_w);
+        painter.text(
+            Pos2::new(center_x, y_line2),
+            Align2::CENTER_CENTER,
+            disp2,
+            sub_font_id.clone(),
+            c.text_hint(),
+        );
+    }
+}
+
+fn draw_masonry_badges(
+    ui: &Ui,
+    painter: &egui::Painter,
+    c: &crate::theme::types::AexColors,
+    du_sizes: &std::collections::HashMap<String, u64>,
+    entry: &FileEntry,
+    rect: Rect,
+    max_text_w: f32,
+    badge_font: f32,
+) {
+    let badge_font_id = FontId::new(badge_font, FontFamily::Proportional);
+    if entry.is_dir {
+        let (line1, line2) = format_grid_two_lines(du_sizes, entry, ui.ctx());
+        let d1 = truncate_to_width(ui, &line1, &badge_font_id, max_text_w);
+        let d2 = truncate_to_width(ui, &line2, &badge_font_id, max_text_w);
+        let step = badge_font * 1.15;
+        let y2 = rect.max.y - 5.0;
+        let y1 = y2 - if !d2.is_empty() { step } else { 0.0 };
+        painter.text(Pos2::new(rect.center().x, y1), Align2::CENTER_BOTTOM, d1, badge_font_id.clone(), c.text_hint());
+        if !d2.is_empty() {
+            painter.text(Pos2::new(rect.center().x, y2), Align2::CENTER_BOTTOM, d2, badge_font_id, c.text_hint());
+        }
+    } else if entry.size > 0 {
+        let d = truncate_to_width(ui, &format_nemo_size(entry.size), &badge_font_id, max_text_w);
+        painter.text(Pos2::new(rect.center().x, rect.max.y - 6.0), Align2::CENTER_BOTTOM, d, badge_font_id, c.text_hint());
+    }
+}
+
+fn format_search_parent_path(entry_path: &str) -> Option<String> {
+    let parent = std::path::Path::new(entry_path).parent()?;
+    let s = parent.to_string_lossy();
+    if s.is_empty() {
+        return Some("/".to_string());
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        let home_trimmed = home_str.trim_end_matches('/');
+        if !home_trimmed.is_empty() {
+            if let Some(rest) = s.strip_prefix(home_trimmed) {
+                if rest.is_empty() {
+                    return Some("~".to_string());
+                } else if rest.starts_with('/') {
+                    return Some(format!("~{}", rest));
+                }
+            }
+        }
+    }
+    Some(s.into_owned())
+}
+
+fn truncate_path_middle(ui: &Ui, path: &str, font_id: &FontId, max_width: f32) -> String {
+    if max_width <= 8.0 {
+        return String::new();
+    }
+    if ui.painter().layout_no_wrap(path.to_string(), font_id.clone(), Color32::WHITE).size().x <= max_width {
+        return path.to_string();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= 6 {
+        return truncate_to_width(ui, path, font_id, max_width);
+    }
+    let head: String = if path.starts_with("~/") {
+        "~/".to_string()
+    } else if path.starts_with('/') {
+        let second_slash = path[1..].find('/').map(|i| i + 2);
+        second_slash.map(|end| path[..end.min(10)].to_string()).unwrap_or_else(|| "/".to_string())
+    } else {
+        String::new()
+    };
+    let head_len = head.chars().count();
+    let tail_chars = &chars[head_len..];
+    let mut best = truncate_to_width(ui, path, font_id, max_width);
+    for take_tail in 1..=tail_chars.len() {
+        let tail: String = tail_chars[tail_chars.len() - take_tail..].iter().collect();
+        let candidate = format!("{}…{}", head, tail);
+        let w = ui.painter().layout_no_wrap(candidate.clone(), font_id.clone(), Color32::WHITE).size().x;
+        if w <= max_width {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+fn render_list_name_cell(
+    ui: &Ui,
+    t: &AexTheme,
+    entry: &FileEntry,
+    is_searching: bool,
+    is_sel: bool,
+    rect: Rect,
+    row_h: f32,
+    actual_name_x: f32,
+    name_x_end: f32,
+) {
+    let c = &t.colors;
+    let name_right_edge = rect.min.x + name_x_end - 8.0;
+    let max_name_w = (name_right_edge - actual_name_x).max(24.0);
+    let name_font_sz = if is_searching {
+        (t.typography.size_base * (row_h / 38.0).clamp(0.92, 1.18)).clamp(11.0, 14.5)
+    } else {
+        (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0)
+    };
+    let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
+    let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
+    let avail_label_w = (max_name_w - sym_reserve).max(16.0);
+    let name_text = truncate_to_width(ui, &entry.name, &name_font_id, avail_label_w);
+
+    let name_clip = Rect::from_min_max(
+        Pos2::new(actual_name_x - 2.0, rect.min.y),
+        Pos2::new(name_right_edge, rect.max.y),
+    );
+    let name_painter = ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect()));
+    let name_col = if is_sel { c.text_primary() } else { c.text_secondary() };
+    let galley = name_painter.layout_no_wrap(name_text, name_font_id, name_col);
+    let text_w_real = galley.size().x;
+
+    let name_y = if is_searching {
+        rect.min.y + row_h * 0.34 - galley.size().y / 2.0
+    } else {
+        rect.min.y + (row_h - galley.size().y) / 2.0
+    };
+    name_painter.galley(Pos2::new(actual_name_x, name_y), galley, Color32::TRANSPARENT);
+
+    if entry.is_symlink {
+        let sym_x = (actual_name_x + text_w_real + 6.0).min(name_right_edge - 16.0);
+        let sym_y = if is_searching { rect.min.y + row_h * 0.34 } else { rect.min.y + row_h / 2.0 };
+        name_painter.text(
+            Pos2::new(sym_x, sym_y),
+            Align2::LEFT_CENTER,
+            icon(t, "symlink"),
+            FontId::new(name_font_sz * 1.05, FontFamily::Monospace),
+            c.accent(),
+        );
+    }
+
+    if is_searching {
+        if let Some(parent_disp) = format_search_parent_path(&entry.path) {
+            let path_font_sz = (name_font_sz * 0.80).clamp(9.5, 11.5);
+            let path_font = FontId::new(path_font_sz, FontFamily::Proportional);
+            let truncated_path = truncate_path_middle(ui, &parent_disp, &path_font, max_name_w);
+            name_painter.text(
+                Pos2::new(actual_name_x, rect.min.y + row_h * 0.72),
+                Align2::LEFT_CENTER,
+                truncated_path,
+                path_font,
+                c.text_hint(),
+            );
+        }
+    }
 }
 
 pub fn entry_type_label(entry: &FileEntry) -> &'static str {
@@ -449,6 +680,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
             let is_resizing_preview: bool = state.is_resizing_preview;
             let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_panes: bool = state.is_resizing_panes;
             let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
@@ -464,10 +696,10 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let shift = ui.input(|i| i.modifiers.shift);
             let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column && !ctrl && !shift {
                 state.selection.clear();
             }
-            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -478,7 +710,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_grid_{}", pane_tag));
 
             // Only start rubber-band if press was NOT on any file item, NOT over a modal/slider, NOT on resize handles, and NOT dragging files
-            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if safe_bg_rect.contains(origin) {
                         let drag_delta = cur_pos - origin;
@@ -496,7 +728,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar || is_resizing_panes {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -789,7 +1021,13 @@ fn masonry_grid_item(
         (name_lines.len() as f32 * line_spacing + 4.0).clamp(16.0, 52.0)
     };
     let has_badge = entry.is_dir || entry.size > 0;
-    let badge_h = if has_badge { badge_font + 6.0 } else { 0.0 };
+    let badge_h = if entry.is_dir {
+        badge_font * 2.25 + 6.0
+    } else if has_badge {
+        badge_font + 6.0
+    } else {
+        0.0
+    };
 
     let total_card_h = thumb_h + label_h + badge_h + 12.0;
 
@@ -972,21 +1210,7 @@ fn masonry_grid_item(
         }
 
         if has_badge {
-            let badge_text = if entry.is_dir {
-                format_dir_size_label(state, &entry.path, ui.ctx(), false)
-            } else {
-                format_nemo_size(entry.size)
-            };
-            let badge_font_id = FontId::new(badge_font, FontFamily::Proportional);
-            let truncated_badge = truncate_to_width(ui, &badge_text, &badge_font_id, max_text_w);
-            let badge_y = rect.max.y - 6.0;
-            painter.text(
-                Pos2::new(rect.center().x, badge_y),
-                Align2::CENTER_BOTTOM,
-                truncated_badge,
-                badge_font_id,
-                c.text_hint(),
-            );
+            draw_masonry_badges(ui, &painter, c, &state.du_sizes, entry, rect, max_text_w, badge_font);
         }
     }
 
@@ -1011,6 +1235,7 @@ fn masonry_grid_item(
                 state.selection.select_only(entry.path.clone());
             }
             state.set_action_paths("Seçildi", &[entry.path.clone()]);
+            queue_folder_size_if_selected(state, entry, ui.ctx());
         } else {
             let modifiers = ui.input(|i| i.modifiers);
             if !modifiers.ctrl && !modifiers.command && !modifiers.shift {
@@ -1081,23 +1306,29 @@ fn grid_item(
     let sub_font   = (name_font * 0.86).clamp(8.5, 10.5);
     let name_font_id = FontId::new(name_font, FontFamily::Proportional);
     let sub_font_id  = FontId::new(sub_font, FontFamily::Proportional);
-    let line_spacing = name_font * 1.20;
-    let sub_line_step = sub_font * 1.25;
+    let line_spacing = name_font * 1.15;
+    let sub_line_step = sub_font * 1.18;
+
+    let icon_area_h = (item_h * 0.48).round();
+    let label_top_y_offset = icon_area_h + 2.0;
 
     // Multi-line filename wrapping:
-    // Standart öğelerde maksimum 3 satır (10-15 karakter daha fazla gösterim).
-    // Yalnızca son satırda ve altında öğe yoksa (can_expand) 20 satıra kadar tam isim göster!
-    let max_lines = if can_expand { 20 } else { 3 };
-    let name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
-
-    let icon_area_h = (item_h * 0.52).round();
-    let label_top_y_offset = icon_area_h + 3.0;
+    // Altında klasör öğe sayısı + boyut (2 alt satır) her zaman sığabilsin diye küçük kartlarda gerekirse 2 satıra indirgeriz.
+    let mut max_lines = if can_expand { 20 } else { 3 };
+    let mut name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
+    if !can_expand && item_h >= 96.0 && name_lines.len() > 2 {
+        let two_sub_needed = label_top_y_offset + (name_lines.len() as f32 * line_spacing + 4.0) + sub_font * 0.7 + 2.0 + sub_line_step + sub_font * 0.65;
+        if two_sub_needed > item_h - 1.5 {
+            max_lines = 2;
+            name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
+        }
+    }
 
     let total_card_h = if !can_expand {
         item_h
     } else {
         let name_pill_h = name_lines.len() as f32 * line_spacing + 4.0;
-        let needed_h = if item_h >= 105.0 {
+        let needed_h = if item_h >= 96.0 {
             label_top_y_offset + name_pill_h + sub_font * 0.7 + 2.0 + sub_line_step + sub_font * 0.7 + 8.0
         } else {
             label_top_y_offset + name_pill_h + 8.0
@@ -1135,8 +1366,8 @@ fn grid_item(
         // y_s asla isim kutucuğunun üstüne çıkamaz!
         let y_s = y_n + pill_h / 2.0 + sub_font * 0.7 + 2.0;
         let y_t = y_s + sub_line_step;
-        // Kart küçüldüğünde (item_h < 105.0) veya yer kalmadığında boyut/tür etiketlerini gizle (overlap önlenir)
-        let show = item_h >= 105.0 && (y_s + sub_font * 0.7 <= rect.min.y + item_h - 2.0);
+        // Kart küçüldüğünde (item_h < 96.0) veya yer kalmadığında boyut/tür etiketlerini gizle (overlap önlenir)
+        let show = item_h >= 96.0 && (y_s + sub_font * 0.7 <= rect.min.y + item_h - 1.5);
         let l_bottom = if show {
             if y_t + sub_font * 0.7 <= rect.min.y + item_h - 1.0 {
                 y_t + sub_font * 0.7
@@ -1156,7 +1387,7 @@ fn grid_item(
         let y_n = label_top_y + pill_h / 2.0;
         let y_s = y_n + pill_h / 2.0 + sub_font * 0.7 + 2.0;
         let y_t = y_s + sub_line_step;
-        let show = item_h >= 105.0;
+        let show = item_h >= 96.0;
         let l_bottom = if show {
             y_t + sub_font * 0.7
         } else {
@@ -1358,35 +1589,22 @@ fn grid_item(
             }
         }
 
-        // Lines 2 & 3: Nemo-style size and type labels (reference screenshot matching)
-        let size_str = if entry.is_dir {
-            format_dir_size_label(state, &entry.path, ui.ctx(), false)
-        } else {
-            format_nemo_size(entry.size)
-        };
-        let display_size = truncate_to_width(ui, &size_str, &sub_font_id, max_text_w);
-
-        let type_str = entry_type_label(entry);
-        let display_type = truncate_to_width(ui, type_str, &sub_font_id, max_text_w);
-
+        // Lines 2 & 3: Klasörlerde öğe sayısı + altında boyut; dosyalarda boyut + altında tür
         if show_details {
-            painter.text(
-                Pos2::new(rect.center().x, y_size),
-                Align2::CENTER_CENTER,
-                display_size,
-                sub_font_id.clone(),
-                c.text_hint(),
+            draw_grid_two_sublines(
+                ui,
+                &painter,
+                c,
+                &state.du_sizes,
+                entry,
+                rect.center().x,
+                max_text_w,
+                y_size,
+                y_type,
+                rect.max.y,
+                &sub_font_id,
+                sub_font,
             );
-
-            if y_type + sub_font * 0.7 <= rect.max.y - 1.0 {
-                painter.text(
-                    Pos2::new(rect.center().x, y_type),
-                    Align2::CENTER_CENTER,
-                    display_type,
-                    sub_font_id,
-                    c.text_hint(),
-                );
-            }
         }
 
         // Git status badge (eğer repo içindeyse ve değiştirildiyse)
@@ -1433,6 +1651,7 @@ fn grid_item(
                 state.selection.select_only(entry.path.clone());
             }
             state.set_action_paths("Seçildi", &[entry.path.clone()]);
+            queue_folder_size_if_selected(state, entry, ui.ctx());
         } else {
             // Clicked in empty cell margin -> clear selection (empty canvas click)
             let modifiers = ui.input(|i| i.modifiers);
@@ -1493,7 +1712,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
     let sp = &t.spacing;
     let s  = &t.shape;
 
-    let row_h = (t.layout.item_height * state.view_scale).clamp(18.0, 80.0);
+    let is_searching = state.search.active;
+    let base_row_h = (t.layout.item_height * state.view_scale).clamp(18.0, 80.0);
+    let row_h = if is_searching { base_row_h.max(38.0) } else { base_row_h };
     let show_thumb = row_h >= 28.0;
 
     let prefix_w = sp.md + 26.0;
@@ -1543,6 +1764,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
             let is_resizing_preview: bool = state.is_resizing_preview;
             let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_panes: bool = state.is_resizing_panes;
             let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
             let is_preview_open = state.panels.active == ActivePanel::Preview;
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
@@ -1558,10 +1780,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let shift = ui.input(|i| i.modifiers.shift);
             let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !pressed_on_any_row && !clicked_on_any_row && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift && !state.is_rubber_banding {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !pressed_on_any_row && !clicked_on_any_row && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column && !ctrl && !shift && !state.is_rubber_banding {
                 state.selection.clear();
             }
-            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -1572,7 +1794,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_list_{}", pane_tag));
 
             // Only start rubber-band if press was NOT on modal/slider, NOT on resize handle, NOT on column headers/resizers, and NOT dragging files
-            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !pressed_in_header && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if safe_bg_rect.contains(origin) {
                         let drag_delta = cur_pos - origin;
@@ -1588,7 +1810,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         }
                     }
                 }
-            } else if !canvas_ok || !is_primary_down || state.drag.dragging || pressed_in_header || is_resizing_preview || is_resizing_sidebar || is_resizing_column {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || pressed_in_header || is_resizing_preview || is_resizing_sidebar || is_resizing_panes || is_resizing_column {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -1861,43 +2083,17 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             }
                         }
                     } else {
-                        // Max visible width for Name strictly clipped inside its dedicated column
-                        let name_right_edge = rect.min.x + layout.name_x_end - 8.0;
-                        let max_name_w = (name_right_edge - actual_name_x).max(24.0);
-                        let name_font_sz = (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0);
-                        let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
-                        let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
-                        let avail_label_w = (max_name_w - sym_reserve).max(16.0);
-                        let name_text = truncate_to_width(ui, &entry.name, &name_font_id, avail_label_w);
-
-                        let name_clip = Rect::from_min_max(
-                            Pos2::new(actual_name_x - 2.0, rect.min.y),
-                            Pos2::new(name_right_edge, rect.max.y),
+                        render_list_name_cell(
+                            ui,
+                            t,
+                            entry,
+                            is_searching,
+                            is_sel,
+                            rect,
+                            row_h,
+                            actual_name_x,
+                            layout.name_x_end,
                         );
-                        let name_painter = ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect()));
-                        let galley = name_painter.layout_no_wrap(
-                            name_text.clone(),
-                            name_font_id.clone(),
-                            if is_sel { c.text_primary() } else { c.text_secondary() },
-                        );
-                        let text_w_real = galley.size().x;
-                        name_painter.galley(
-                            Pos2::new(actual_name_x, rect.min.y + (row_h - galley.size().y) / 2.0),
-                            galley,
-                            Color32::TRANSPARENT,
-                        );
-
-                        // Symlink rozeti: İsim yanında Nerd Font link ikonu
-                        if entry.is_symlink {
-                            let sym_x = (actual_name_x + text_w_real + 6.0).min(name_right_edge - 16.0);
-                            name_painter.text(
-                                Pos2::new(sym_x, rect.min.y + row_h / 2.0),
-                                Align2::LEFT_CENTER,
-                                icon(t, "symlink"),
-                                FontId::new(name_font_sz * 1.05, FontFamily::Monospace),
-                                c.accent(),
-                            );
-                        }
                     }
 
                     // Git status badge
@@ -1984,6 +2180,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                 state.selection.select_only(entry.path.clone());
                             }
                             state.set_action_paths("Seçildi", &[entry.path.clone()]);
+                            queue_folder_size_if_selected(state, entry, ui.ctx());
                         } else if dbl {
                             open_entry(state, entry);
                         }
@@ -1999,6 +2196,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                                 state.selection.select_only(entry.path.clone());
                             }
                             state.set_action_paths("Seçildi", &[entry.path.clone()]);
+                            queue_folder_size_if_selected(state, entry, ui.ctx());
                         } else if (sgl || dbl) && is_sel && !is_ctrl && !is_shift {
                             open_entry(state, entry);
                         } else if sgl && !is_ctrl && !is_shift {
@@ -2417,16 +2615,17 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
 
             let is_resizing_preview: bool = state.is_resizing_preview;
             let is_resizing_sidebar: bool = state.is_resizing_sidebar;
+            let is_resizing_panes: bool = state.is_resizing_panes;
             let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
 
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
             let canvas_ok = canvas_allows_pointer(ui, state, press_origin, is_primary_down, pane_tag);
 
-            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column && !ctrl && !shift {
+            if canvas_ok && ptr_clicked && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column && !ctrl && !shift {
                 state.selection.clear();
             }
-            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && ptr_sec && ptr_in_bg && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let Some(pos) = ptr_pos {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
@@ -2436,7 +2635,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
             let rb_rel_y_id = Id::new(format!("rubber_band_rel_y_compact_{}", pane_tag));
             let rb_init_sel_id = Id::new(format!("rubber_band_init_sel_compact_{}", pane_tag));
 
-            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_column {
+            if canvas_ok && is_primary_down && !state.drag.dragging && !pressed_on_item && !is_resizing_preview && !is_resizing_sidebar && !is_resizing_panes && !is_resizing_column {
                 if let (Some(origin), Some(cur_pos)) = (press_origin, ptr_pos) {
                     if bg_rect.contains(origin) && origin.x > bg_rect.min.x + 16.0 {
                         let drag_delta = cur_pos - origin;
@@ -2454,7 +2653,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         }
                     }
                 }
-            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar {
+            } else if !canvas_ok || !is_primary_down || state.drag.dragging || is_resizing_preview || is_resizing_sidebar || is_resizing_panes {
                 ui.ctx().data_mut(|d| {
                     d.remove::<Pos2>(rb_id);
                     d.remove::<f32>(rb_rel_y_id);
@@ -2689,6 +2888,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                 state.selection.select_only(entry.path.clone());
                             }
                             state.set_action_paths("Seçildi", &[entry.path.clone()]);
+                            queue_folder_size_if_selected(state, entry, ui.ctx());
                         }
 
                         if resp.double_clicked() && !is_renaming {
@@ -2773,6 +2973,7 @@ fn should_begin_item_drag(
         || !drag_originated_on_item
         || is_renaming
         || state.is_rubber_banding
+        || state.is_resizing_panes
         || state.is_resizing_preview
         || state.is_resizing_sidebar
     {
@@ -3595,9 +3796,10 @@ fn attach_delayed_hover_tooltip(
 ) {
     let timer_id = egui::Id::new("file_entry_hover_tracker");
 
-    // Do NOT show tooltip if the user just clicked, is clicking, or if the item is already selected
+    // İmleç basılı tutuluyor veya tıklanıyorken gizle; seçili öğe üzerinde beklendiğinde de bilgi kutusu gösterilsin!
+    let _ = is_sel;
     let any_click = ui.ctx().input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked() || i.pointer.primary_down());
-    if !resp.hovered() || any_click || is_sel {
+    if !resp.hovered() || any_click {
         ui.ctx().data_mut(|d| d.remove::<HoverTimerState>(timer_id));
         return;
     }
@@ -3615,8 +3817,7 @@ fn attach_delayed_hover_tooltip(
             state.start_time = now;
             false
         } else {
-            // Require 750ms of quiet, unclicked hover (Nemo style)
-            state.start_time.elapsed() >= std::time::Duration::from_millis(750)
+            state.start_time.elapsed() >= std::time::Duration::from_millis(500)
         }
     });
 
@@ -3657,7 +3858,25 @@ fn render_entry_hover_tooltip(ui: &mut Ui, t: &AexTheme, entry: &FileEntry) {
                 ui.label(RichText::new(if entry.is_dir { "Klasör" } else if entry.extension.is_empty() { "Dosya" } else { &entry.extension }).color(c.text_secondary()).size(t.typography.size_xs));
                 ui.end_row();
 
-                if !entry.is_dir {
+                if entry.is_dir {
+                    let (cnt_opt, size_opt, calculating) =
+                        crate::backend::du_cache::resolve_dir_display(&entry.path, None, ui.ctx(), true);
+                    if let Some(cnt) = cnt_opt {
+                        ui.label(RichText::new("İçerik:").color(c.text_hint()).size(t.typography.size_xs));
+                        ui.label(RichText::new(format!("{} öğe", cnt)).color(c.text_secondary()).size(t.typography.size_xs));
+                        ui.end_row();
+                    }
+                    ui.label(RichText::new("Boyut:").color(c.text_hint()).size(t.typography.size_xs));
+                    let size_txt = if let Some(sz) = size_opt {
+                        format!("{} ({} bayt)", human_size(sz), sz)
+                    } else if calculating {
+                        "Hesaplanıyor…".to_string()
+                    } else {
+                        "—".to_string()
+                    };
+                    ui.label(RichText::new(size_txt).color(c.text_secondary()).size(t.typography.size_xs));
+                    ui.end_row();
+                } else {
                     ui.label(RichText::new("Boyut:").color(c.text_hint()).size(t.typography.size_xs));
                     ui.label(RichText::new(format!("{} ({} bayt)", human_size(entry.size), entry.size)).color(c.text_secondary()).size(t.typography.size_xs));
                     ui.end_row();
@@ -3880,7 +4099,7 @@ fn draw_grid_thumbnail(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
             ui.painter().rect_stroke(tr, Rounding::same(4.0), Stroke::new(1.0_f32, Color32::from_white_alpha(35)));
             let wait_ms = acc.saturating_sub(elapsed).clamp(16, 200);
-            let win_focused = ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+            let win_focused = crate::backend::workspace_activity::ctx_is_effectively_active(ui.ctx());
             if win_focused {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
             }
@@ -4092,7 +4311,19 @@ fn draw_list_metadata_columns(
             }
             "size" => {
                 let size_display = if entry.is_dir {
-                    format_dir_size_label_from_map(du_sizes, &entry.path, ui.ctx(), true)
+                    let (_, size_opt, calculating) = crate::backend::du_cache::resolve_dir_display(
+                        &entry.path,
+                        du_sizes.get(&entry.path).copied(),
+                        ui.ctx(),
+                        true,
+                    );
+                    if let Some(sz) = size_opt {
+                        human_size(sz)
+                    } else if calculating {
+                        "Hesaplanıyor…".to_string()
+                    } else {
+                        "—".to_string()
+                    }
                 } else {
                     human_size(entry.size)
                 };
@@ -4303,7 +4534,13 @@ pub fn render_snapshot_styled(
                                             (name_lines.len() as f32 * line_spacing + 4.0).clamp(16.0, 52.0)
                                         };
                                         let has_badge = entry.is_dir || entry.size > 0;
-                                        let badge_h = if has_badge { badge_font + 6.0 } else { 0.0 };
+                                        let badge_h = if entry.is_dir {
+                                            badge_font * 2.25 + 6.0
+                                        } else if has_badge {
+                                            badge_font + 6.0
+                                        } else {
+                                            0.0
+                                        };
                                         let total_card_h = thumb_h + label_h + badge_h + 12.0;
 
                                         let (rect, resp) = col_ui.allocate_exact_size(Vec2::new(col_w, total_card_h), Sense::hover());
@@ -4333,14 +4570,7 @@ pub fn render_snapshot_styled(
                                                 painter.text(Pos2::new(rect.center().x, ly), Align2::CENTER_CENTER, disp, font_id.clone(), text_col);
                                             }
                                             if has_badge {
-                                                let badge_text = if entry.is_dir {
-                                                    format_dir_size_label_from_map(&snap.du_sizes, &entry.path, col_ui.ctx(), false)
-                                                } else {
-                                                    format_nemo_size(entry.size)
-                                                };
-                                                let b_font = FontId::new(badge_font, FontFamily::Proportional);
-                                                let trunc = truncate_to_width(col_ui, &badge_text, &b_font, max_text_w);
-                                                painter.text(Pos2::new(rect.center().x, rect.max.y - 6.0), Align2::CENTER_CENTER, trunc, b_font, c.text_hint());
+                                                draw_masonry_badges(col_ui, &painter, c, &snap.du_sizes, entry, rect, max_text_w, badge_font);
                                             }
                                         }
                                     }
@@ -4385,18 +4615,24 @@ pub fn render_snapshot_styled(
                                         let sub_font = (name_font * 0.86).clamp(8.5, 10.5);
                                         let name_font_id = FontId::new(name_font, FontFamily::Proportional);
                                         let sub_font_id = FontId::new(sub_font, FontFamily::Proportional);
-                                        let line_spacing = name_font * 1.20;
-                                        let sub_line_step = sub_font * 1.25;
-                                        let max_lines = if can_expand { 20 } else { 3 };
-                                        let name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
-
-                                        let icon_area_h = (item_h * 0.52).round();
-                                        let label_top_y_offset = icon_area_h + 3.0;
+                                        let line_spacing = name_font * 1.15;
+                                        let sub_line_step = sub_font * 1.18;
+                                        let icon_area_h = (item_h * 0.48).round();
+                                        let label_top_y_offset = icon_area_h + 2.0;
+                                        let mut max_lines = if can_expand { 20 } else { 3 };
+                                        let mut name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
+                                        if !can_expand && item_h >= 96.0 && name_lines.len() > 2 {
+                                            let two_sub_needed = label_top_y_offset + (name_lines.len() as f32 * line_spacing + 4.0) + sub_font * 0.7 + 2.0 + sub_line_step + sub_font * 0.65;
+                                            if two_sub_needed > item_h - 1.5 {
+                                                max_lines = 2;
+                                                name_lines = wrap_name_multiline_measured(ui, &entry.name, &name_font_id, max_text_w, max_lines);
+                                            }
+                                        }
                                         let total_card_h = if !can_expand {
                                             item_h
                                         } else {
                                             let name_pill_h = name_lines.len() as f32 * line_spacing + 4.0;
-                                            let needed_h = if item_h >= 105.0 {
+                                            let needed_h = if item_h >= 96.0 {
                                                 label_top_y_offset + name_pill_h + sub_font * 0.7 + 2.0 + sub_line_step + sub_font * 0.7 + 8.0
                                             } else {
                                                 label_top_y_offset + name_pill_h + 8.0
@@ -4436,7 +4672,7 @@ pub fn render_snapshot_styled(
                                             let y_name = label_top_y + pill_h / 2.0;
                                             let y_size = y_name + pill_h / 2.0 + sub_font * 0.7 + 2.0;
                                             let y_type = y_size + sub_line_step;
-                                            let show_details = item_h >= 105.0 && (!can_expand && (y_size + sub_font * 0.7 <= rect.min.y + item_h - 2.0) || can_expand);
+                                            let show_details = item_h >= 96.0 && (!can_expand && (y_size + sub_font * 0.7 <= rect.min.y + item_h - 1.5) || can_expand);
 
                                             let text_col = if is_sel { Color32::WHITE } else { c.text_primary() };
                                             if is_sel {
@@ -4452,17 +4688,20 @@ pub fn render_snapshot_styled(
                                             }
 
                                             if show_details {
-                                                let size_str = if entry.is_dir {
-                                                    format_dir_size_label_from_map(&snap.du_sizes, &entry.path, ui.ctx(), false)
-                                                } else {
-                                                    format_nemo_size(entry.size)
-                                                };
-                                                let disp_size = truncate_to_width(ui, &size_str, &sub_font_id, max_text_w);
-                                                painter.text(Pos2::new(rect.center().x, y_size), Align2::CENTER_CENTER, disp_size, sub_font_id.clone(), c.text_hint());
-                                                if y_type + sub_font * 0.7 <= rect.max.y - 1.0 {
-                                                    let disp_type = truncate_to_width(ui, entry_type_label(entry), &sub_font_id, max_text_w);
-                                                    painter.text(Pos2::new(rect.center().x, y_type), Align2::CENTER_CENTER, disp_type, sub_font_id, c.text_hint());
-                                                }
+                                                draw_grid_two_sublines(
+                                                    ui,
+                                                    &painter,
+                                                    c,
+                                                    &snap.du_sizes,
+                                                    entry,
+                                                    rect.center().x,
+                                                    max_text_w,
+                                                    y_size,
+                                                    y_type,
+                                                    rect.max.y,
+                                                    &sub_font_id,
+                                                    sub_font,
+                                                );
                                             }
                                         }
                                     }
@@ -4560,7 +4799,9 @@ pub fn render_snapshot_styled(
                     });
             }
             ViewMode::List | ViewMode::Columns => {
-                let row_h = (t.layout.item_height * snap.view_scale).clamp(18.0, 80.0);
+                let is_searching = snap.search.active;
+                let base_row_h = (t.layout.item_height * snap.view_scale).clamp(18.0, 80.0);
+                let row_h = if is_searching { base_row_h.max(38.0) } else { base_row_h };
                 let show_thumb = row_h >= 28.0;
                 let prefix_w = sp.md + 26.0;
                 let initial_avail_w = ui.available_width();
@@ -4634,17 +4875,17 @@ pub fn render_snapshot_styled(
                                     ui.painter().text(Pos2::new(icon_cx, rect.center().y), Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_display_sz, FontFamily::Monospace), icon_color_for(t, entry));
                                 }
 
-                                let name_right_edge = rect.min.x + layout.name_x_end - 8.0;
-                                let max_name_w = (name_right_edge - actual_name_x).max(24.0);
-                                let name_font_sz = (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0);
-                                let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
-                                let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
-                                let avail_label_w = (max_name_w - sym_reserve).max(16.0);
-                                let name_text = truncate_to_width(ui, &entry.name, &name_font_id, avail_label_w);
-                                let name_clip = Rect::from_min_max(Pos2::new(actual_name_x - 2.0, rect.min.y), Pos2::new(name_right_edge, rect.max.y));
-                                let name_painter = ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect()));
-                                let galley = name_painter.layout_no_wrap(name_text, name_font_id, if is_sel { c.text_primary() } else { c.text_secondary() });
-                                name_painter.galley(Pos2::new(actual_name_x, rect.min.y + (row_h - galley.size().y) / 2.0), galley, Color32::TRANSPARENT);
+                                render_list_name_cell(
+                                    ui,
+                                    t,
+                                    entry,
+                                    is_searching,
+                                    is_sel,
+                                    rect,
+                                    row_h,
+                                    actual_name_x,
+                                    layout.name_x_end,
+                                );
 
                                 draw_list_metadata_columns(ui, c, t.typography.size_sm, rect, row_h, &layout.columns, entry, &snap.du_sizes);
 

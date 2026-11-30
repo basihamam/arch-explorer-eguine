@@ -67,6 +67,8 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                         ui.label(RichText::new(format!("{} öğe seçildi", selected.len())).color(c.text_hint()).size(t.typography.size_sm));
                         ui.label(RichText::new("Çoklu seçimde önizleme gösterilmez").color(c.text_hint()).size(t.typography.size_xs));
                     });
+                    ui.add_space(sp.md);
+                    render_current_disk_info_box(ui, t, state);
                     return;
                 }
 
@@ -112,6 +114,8 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                     match cached_res {
                         Ok(preview) => {
                             render_preview(ui, t, &path, &preview, state);
+                            ui.add_space(sp.md);
+                            render_current_disk_info_box(ui, t, state);
                             if !state.preview_cache.contains_key(&path) {
                                 state.preview_cache.insert(path, Ok(preview));
                             }
@@ -456,8 +460,16 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     ui.vertical(|ui| {
         // Size
         let size_str = if is_dir {
-            if let Some(&sz) = state.du_sizes.get(path) {
+            let (_, size_opt, calculating) = crate::backend::du_cache::resolve_dir_display(
+                path,
+                state.du_sizes.get(path).copied(),
+                ui.ctx(),
+                true,
+            );
+            if let Some(sz) = size_opt {
                 human_size(sz)
+            } else if calculating {
+                "Hesaplanıyor…".to_string()
             } else {
                 format!("{} öğe", preview.line_count.unwrap_or(0))
             }
@@ -803,7 +815,7 @@ fn render_gif(ui: &mut Ui, t: &AexTheme, path: &str) {
     );
 
     let wait_ms = acc.saturating_sub(elapsed_ms).clamp(16, 200);
-    let win_focused = ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    let win_focused = crate::backend::workspace_activity::ctx_is_effectively_active(ui.ctx());
     if win_focused {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
     }
@@ -904,9 +916,16 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
     let sp = &t.spacing;
     let item_count = preview.line_count.unwrap_or(0);
 
-    let size_str = if let Some(&sz) = state.du_sizes.get(path) {
+    let (cnt_opt, size_opt, calculating) = crate::backend::du_cache::resolve_dir_display(
+        path,
+        state.du_sizes.get(path).copied(),
+        ui.ctx(),
+        true,
+    );
+    let display_count = cnt_opt.unwrap_or(item_count);
+    let size_str = if let Some(sz) = size_opt {
         format!("  ·  {}", super::human_size(sz))
-    } else {
+    } else if calculating {
         let request_id = egui::Id::new(format!("du_req_{}", path));
         let already_requested: bool = ui.ctx().data_mut(|d| d.get_temp(request_id).unwrap_or(false));
         if !already_requested {
@@ -914,13 +933,15 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
             state.pending_du_request = Some(path.to_string());
         }
         "  ·  Hesaplanıyor…".into()
+    } else {
+        String::new()
     };
 
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(icon(t, "folder_open")).color(t.colors.accent()).size(42.0));
         ui.add_space(sp.xs);
         ui.label(
-            RichText::new(format!("{} öğe{}", item_count, size_str))
+            RichText::new(format!("{} öğe{}", display_count, size_str))
                 .color(c.text_secondary())
                 .size(t.typography.size_base)
                 .strong()
@@ -1863,111 +1884,121 @@ fn render_generic(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
 
 // ── Empty states ──────────────────────────────────────────────────────────────
 
-fn empty_preview(ui: &mut Ui, t: &AexTheme, state: &AppState) {
+/// Bulunulan dizine ait disk kullanım kartını (seçim olsa da olmasa da) önizleme panelinde gösterir.
+pub fn render_current_disk_info_box(ui: &mut Ui, t: &AexTheme, state: &AppState) -> bool {
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    // Bulunulan dizinin diskini bul (getCurrentDisk mantığı)
     let current_path = &state.nav.current_path;
     let disk = state.sidebar.drives.iter()
         .filter(|d| !d.mount_point.is_empty() && current_path.starts_with(&d.mount_point))
         .max_by_key(|d| d.mount_point.len());
 
-    if let Some(d) = disk {
-        ui.add_space(sp.xs);
+    let Some(d) = disk else {
+        return false;
+    };
+
+    ui.add_space(sp.xs);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("MEVCUT DİSK")
+                .color(c.text_hint())
+                .size(9.5)
+                .strong()
+        );
+    });
+    ui.add_space(sp.xs);
+
+    let is_ntfs = d.fs_type.to_lowercase().contains("ntfs");
+    let disk_icon = if is_ntfs { icon(t, "ntfs") } else { icon(t, "drive") };
+    let disk_icon_color = if is_ntfs { Color32::from_rgb(0, 140, 255) } else { c.accent() };
+
+    let disk_fill = if t.effects.glass_panels {
+        Color32::from_rgba_unmultiplied(
+            c.bg_surface0().r(),
+            c.bg_surface0().g(),
+            c.bg_surface0().b(),
+            (t.effects.card_opacity * 80.0) as u8,
+        )
+    } else {
+        c.bg_surface0()
+    };
+
+    egui::Frame {
+        fill: disk_fill,
+        rounding: Rounding::same(t.shape.radius_sm),
+        inner_margin: Margin::same(sp.sm),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("MEVCUT DİSK")
-                    .color(c.text_hint())
-                    .size(9.5)
-                    .strong()
-            );
+            ui.label(RichText::new(disk_icon).color(disk_icon_color).size(16.0));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&d.name).color(c.text_primary()).size(11.0).strong());
+                ui.label(
+                    RichText::new(format!("{} · {}", d.device, d.fs_type))
+                        .color(c.text_hint())
+                        .font(FontId::new(9.0, FontFamily::Monospace))
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(human_size(d.total))
+                        .color(c.text_secondary())
+                        .font(FontId::new(9.5, FontFamily::Monospace))
+                );
+            });
         });
+
         ui.add_space(sp.xs);
 
-        let is_ntfs = d.fs_type.to_lowercase().contains("ntfs");
-        let disk_icon = if is_ntfs { icon(t, "ntfs") } else { icon(t, "drive") };
-        let disk_icon_color = if is_ntfs { Color32::from_rgb(0, 140, 255) } else { c.accent() };
-
-        let disk_fill = if t.effects.glass_panels {
-            Color32::from_rgba_unmultiplied(
-                c.bg_surface0().r(),
-                c.bg_surface0().g(),
-                c.bg_surface0().b(),
-                (t.effects.card_opacity * 80.0) as u8,
-            )
+        let pct = if d.total > 0 {
+            (d.used as f32 / d.total as f32) * 100.0
         } else {
-            c.bg_surface0()
+            0.0
+        };
+        let bar_color = if pct >= 90.0 {
+            c.danger()
+        } else if pct >= 70.0 {
+            c.warning()
+        } else {
+            c.accent()
         };
 
-        egui::Frame {
-            fill: disk_fill,
-            rounding: Rounding::same(t.shape.radius_sm),
-            inner_margin: Margin::same(sp.sm),
-            stroke: Stroke::new(1.0_f32, c.border()),
-            ..Default::default()
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(20.0), 4.0), Sense::hover());
+        ui.painter().rect_filled(bar_rect, Rounding::same(2.0), c.bg_crust());
+        if pct > 0.0 {
+            let fill_w = (bar_rect.width() * (pct / 100.0)).min(bar_rect.width());
+            let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0));
+            ui.painter().rect_filled(fill_rect, Rounding::same(2.0), bar_color);
         }
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(disk_icon).color(disk_icon_color).size(16.0));
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&d.name).color(c.text_primary()).size(11.0).strong());
-                    ui.label(
-                        RichText::new(format!("{} · {}", d.device, d.fs_type))
-                            .color(c.text_hint())
-                            .font(FontId::new(9.0, FontFamily::Monospace))
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(human_size(d.total))
-                            .color(c.text_secondary())
-                            .font(FontId::new(9.5, FontFamily::Monospace))
-                    );
-                });
-            });
 
-            ui.add_space(sp.xs);
-
-            // Usage bar
-            let pct = if d.total > 0 {
-                (d.used as f32 / d.total as f32) * 100.0
-            } else {
-                0.0
-            };
-            let bar_color = if pct >= 90.0 {
-                c.danger()
-            } else if pct >= 70.0 {
-                c.warning()
-            } else {
-                c.accent()
-            };
-
-            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(20.0), 4.0), Sense::hover());
-            ui.painter().rect_filled(bar_rect, Rounding::same(2.0), c.bg_crust());
-            if pct > 0.0 {
-                let fill_w = (bar_rect.width() * (pct / 100.0)).min(bar_rect.width());
-                let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0));
-                ui.painter().rect_filled(fill_rect, Rounding::same(2.0), bar_color);
-            }
-
-            ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{:.0}%", pct))
+                    .color(bar_color)
+                    .size(9.0)
+                    .strong()
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{:.0}%", pct))
-                        .color(bar_color)
+                    RichText::new(format!("{} boş", human_size(d.available)))
+                        .color(c.text_hint())
                         .size(9.0)
-                        .strong()
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} boş", human_size(d.available)))
-                            .color(c.text_hint())
-                            .size(9.0)
-                    );
-                });
             });
         });
+    });
 
+    true
+}
+
+fn empty_preview(ui: &mut Ui, t: &AexTheme, state: &AppState) {
+    let c  = &t.colors;
+    let sp = &t.spacing;
+
+    if render_current_disk_info_box(ui, t, state) {
         ui.add_space(sp.lg);
         ui.vertical_centered(|ui| {
             ui.label(

@@ -328,6 +328,9 @@ pub struct PerfSettings {
     /// Gizli/ayrılmış tüm disk bölümlerini (/boot, EFI, Swap, MSR vb.) göster
     #[serde(default)]
     pub show_all_disks: bool,
+    /// Açıkken imleç pencereden çıktığında animasyonlar durur; kapalıyken sadece başka çalışma alanına geçince durur
+    #[serde(default)]
+    pub pause_when_unfocused: bool,
 }
 
 impl Default for PerfSettings {
@@ -339,6 +342,7 @@ impl Default for PerfSettings {
             animate_grid_gifs: true,
             show_system_disks: true,
             show_all_disks: false,
+            pause_when_unfocused: false,
         }
     }
 }
@@ -1713,6 +1717,7 @@ pub struct AppState {
     pub is_rubber_banding: bool,
     pub is_resizing_sidebar: bool,
     pub is_resizing_preview: bool,
+    pub is_resizing_panes: bool,
     pub git_status: crate::backend::git::GitStatus,
     pub is_video_fullscreen: bool,
     pub conflict_dialog: Option<ConflictDialogState>,
@@ -1915,6 +1920,7 @@ impl AppState {
             is_rubber_banding:        false,
             is_resizing_sidebar:      false,
             is_resizing_preview:      false,
+            is_resizing_panes:        false,
             git_status:               Default::default(),
             is_video_fullscreen:      false,
             conflict_dialog:          None,
@@ -3796,15 +3802,18 @@ mod tests {
         assert!(default_cfg.fast_directory_load);
         assert!(!default_cfg.low_memory_mode);
         assert!(default_cfg.animate_grid_gifs);
+        assert!(!default_cfg.pause_when_unfocused);
 
         let mut modified = default_cfg.clone();
         modified.low_memory_mode = true;
         modified.animate_grid_gifs = false;
+        modified.pause_when_unfocused = true;
         save_perf_settings_to_disk(&modified);
 
         let loaded = load_perf_settings();
         assert!(loaded.low_memory_mode);
         assert!(!loaded.animate_grid_gifs);
+        assert!(loaded.pause_when_unfocused);
         assert_eq!(loaded.max_cached_textures, 300);
 
         // Reset to default

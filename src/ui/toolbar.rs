@@ -871,100 +871,259 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
         d.get_temp(buf_id).unwrap_or_else(|| state.search.query.clone())
     );
 
-    let edit_w = (width - 54.0).max(60.0);
-    let resp = ui.add(
-        egui::TextEdit::singleline(&mut buf)
-            .hint_text(format!("{} Ara…", super::icon(t, "search")))
-            .desired_width(edit_w)
-            .font(FontId::new(t.typography.size_sm, FontFamily::Proportional))
-            .text_color(c.text_primary())
-    );
-    if state.search.request_focus {
-        resp.request_focus();
-        state.search.request_focus = false;
-    }
-    state.search.is_focused = resp.has_focus();
+    let has_filters = state.search.has_custom_filters();
+    let is_focused = state.search.is_focused;
+    let is_open = state.search.filters_open;
+    let bar_active = is_focused || is_open || !buf.is_empty() || has_filters;
+
+    let pill_fill = if t.effects.glass_panels {
+        Color32::from_rgba_unmultiplied(
+            c.bg_surface0().r(),
+            c.bg_surface0().g(),
+            c.bg_surface0().b(),
+            (t.effects.card_opacity * 235.0) as u8,
+        )
+    } else {
+        c.bg_surface0()
+    };
+    let pill_border = if bar_active { c.accent() } else { c.border() };
 
     let mut trigger_now = false;
-    if resp.changed() {
-        // Debounce — fire pending search after 280ms (handled in app.rs)
-        state.pending_search_query = Some(buf.clone());
-        state.pending_search_changed = Some(std::time::Instant::now());
-    }
-    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-        trigger_now = true;
-    }
+    let mut clear_requested = false;
+    let mut filter_toggled = false;
 
-    let has_filters = state.search.has_custom_filters();
-    let filter_btn_col = if state.search.filters_open || has_filters {
-        c.accent()
-    } else {
-        c.text_secondary()
-    };
-    let filter_btn = ui.add(
-        egui::Button::new(RichText::new(if has_filters { "▼*" } else { "▼" }).color(filter_btn_col).size(11.0).strong())
-            .fill(if state.search.filters_open { Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 35) } else { c.bg_surface0() })
-            .stroke(Stroke::new(1.0, if has_filters || state.search.filters_open { c.accent() } else { c.border() }))
-            .rounding(Rounding::same(s.radius_sm))
-    ).on_hover_text("Arama Seçenekleri (Tür, Alt Klasör, Gizli & Çöp Kutusu)");
-    if filter_btn.clicked() {
+    let pill_inner_w = (width - 14.0).max(110.0);
+    let icon_slot_w = 16.0_f32;
+    let right_controls_w = 1.0 + 3.0 + 22.0 + 3.0 + 18.0; // sep + arrow + close
+    let spacing_total = 12.0_f32; // inner item gaps
+    let edit_w = (pill_inner_w - icon_slot_w - right_controls_w - spacing_total).max(36.0);
+
+    let pill_resp = egui::Frame {
+        fill: pill_fill,
+        rounding: Rounding::same(s.radius_md),
+        stroke: Stroke::new(if is_focused || is_open { 1.3_f32 } else { 1.0_f32 }, pill_border),
+        inner_margin: Margin::symmetric(6.0, 2.0),
+        ..Default::default()
+    }.show(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(pill_inner_w, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+
+                // Büyüteç ikonu (sol)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(icon_slot_w, 20.0),
+                    Layout::centered_and_justified(Direction::LeftToRight),
+                    |ui| {
+                        ui.label(
+                            RichText::new(super::icon(t, "search"))
+                                .color(if bar_active { c.accent() } else { c.text_hint() })
+                                .size(13.0),
+                        );
+                    },
+                );
+
+                // Sabit genişlikli çerçevesiz metin girişi (asla daralmayıp okları kaydırmaz!)
+                let te_resp = ui.add_sized(
+                    Vec2::new(edit_w, 20.0),
+                    egui::TextEdit::singleline(&mut buf)
+                        .hint_text("Ara…")
+                        .frame(false)
+                        .font(FontId::new(t.typography.size_sm, FontFamily::Proportional))
+                        .text_color(c.text_primary()),
+                );
+                if state.search.request_focus {
+                    te_resp.request_focus();
+                    state.search.request_focus = false;
+                }
+                state.search.is_focused = te_resp.has_focus();
+
+                if te_resp.changed() {
+                    state.pending_search_query = Some(buf.clone());
+                    state.pending_search_changed = Some(std::time::Instant::now());
+                }
+                if te_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    trigger_now = true;
+                }
+
+                // İnce ayraç çizgisi
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                ui.painter().vline(
+                    sep_rect.center().x,
+                    sep_rect.top()..=sep_rect.bottom(),
+                    Stroke::new(1.0_f32, c.border()),
+                );
+
+                // Aşağı / yukarı vektör chevron butonu (+ aktif filtre noktası)
+                let (arrow_rect, arrow_resp) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new("search_filter_arrow_center"), arrow_rect.center()));
+                if arrow_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let arrow_bg = if is_open {
+                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 45)
+                } else if arrow_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 150)
+                } else if has_filters {
+                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 22)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if arrow_bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(arrow_rect, Rounding::same(s.radius_sm), arrow_bg);
+                }
+                if is_open {
+                    ui.painter().rect_stroke(arrow_rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, c.accent()));
+                }
+                let arrow_col = if is_open || has_filters || arrow_resp.hovered() {
+                    c.accent()
+                } else {
+                    c.text_secondary()
+                };
+                let ac = arrow_rect.center();
+                let cw = 4.0_f32;
+                let ch = 2.4_f32;
+                let (p_left, p_mid, p_right) = if is_open {
+                    (Pos2::new(ac.x - cw, ac.y + ch * 0.6), Pos2::new(ac.x, ac.y - ch), Pos2::new(ac.x + cw, ac.y + ch * 0.6))
+                } else {
+                    (Pos2::new(ac.x - cw, ac.y - ch * 0.6), Pos2::new(ac.x, ac.y + ch), Pos2::new(ac.x + cw, ac.y - ch * 0.6))
+                };
+                ui.painter().line_segment([p_left, p_mid], Stroke::new(1.6_f32, arrow_col));
+                ui.painter().line_segment([p_mid, p_right], Stroke::new(1.6_f32, arrow_col));
+                if has_filters {
+                    ui.painter().circle_filled(
+                        Pos2::new(arrow_rect.right() - 3.5, arrow_rect.top() + 3.5),
+                        2.5,
+                        c.accent(),
+                    );
+                }
+                if arrow_resp.on_hover_text("Arama Seçenekleri ve Filtreler").clicked() {
+                    filter_toggled = true;
+                }
+
+                // Kapat / temizle (vektör çarpı)
+                let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::new(18.0, 20.0), Sense::click());
+                if close_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().circle_filled(
+                        close_rect.center(),
+                        8.5,
+                        Color32::from_rgba_unmultiplied(c.danger().r(), c.danger().g(), c.danger().b(), 36),
+                    );
+                }
+                let cross_col = if close_resp.hovered() { c.danger() } else { c.text_hint() };
+                let cx = close_rect.center();
+                let cr = 3.6_f32;
+                ui.painter().line_segment(
+                    [Pos2::new(cx.x - cr, cx.y - cr), Pos2::new(cx.x + cr, cx.y + cr)],
+                    Stroke::new(1.4_f32, cross_col),
+                );
+                ui.painter().line_segment(
+                    [Pos2::new(cx.x + cr, cx.y - cr), Pos2::new(cx.x - cr, cx.y + cr)],
+                    Stroke::new(1.4_f32, cross_col),
+                );
+                if close_resp.on_hover_text("Aramayı Kapat (Esc)").clicked() {
+                    clear_requested = true;
+                }
+            },
+        );
+    });
+    let anchor_rect = pill_resp.response.rect;
+
+    let just_toggled_id = ui.id().with("search_filters_just_toggled");
+    if filter_toggled {
         state.search.filters_open = !state.search.filters_open;
+        ui.ctx().data_mut(|d| d.insert_temp(just_toggled_id, true));
     }
 
     if state.search.filters_open {
-        let popup_pos = Pos2::new(
-            (filter_btn.rect.right() - 290.0).max(8.0),
-            filter_btn.rect.bottom() + 6.0,
-        );
+        let popup_w = 312.0_f32;
+        let screen = ui.ctx().screen_rect();
+        let px = (anchor_rect.right() - popup_w).clamp(8.0, (screen.right() - popup_w - 8.0).max(8.0));
+        let py = (anchor_rect.bottom() + 6.0).clamp(8.0, (screen.bottom() - 280.0).max(8.0));
+        let popup_pos = Pos2::new(px, py);
+
+        let popup_fill = if t.effects.glass_panels {
+            Color32::from_rgba_unmultiplied(
+                c.bg_mantle().r(),
+                c.bg_mantle().g(),
+                c.bg_mantle().b(),
+                (t.effects.panel_opacity.max(0.92) * 255.0) as u8,
+            )
+        } else {
+            c.bg_mantle()
+        };
+
         let mut close_popup = false;
-        egui::Area::new(ui.id().with("search_filters_popup"))
-            .order(egui::Order::Foreground)
+        let area_resp = egui::Area::new(ui.id().with("search_filters_popup"))
+            .order(egui::Order::Tooltip)
             .fixed_pos(popup_pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame {
-                    fill: c.bg_mantle(),
-                    rounding: Rounding::same(s.radius_md),
-                    stroke: Stroke::new(1.2, c.accent_dim()),
+                    fill: popup_fill,
+                    rounding: Rounding::same(s.radius_md.max(8.0)),
+                    stroke: Stroke::new(1.1_f32, c.accent_dim()),
                     inner_margin: Margin::same(sp.md),
                     shadow: egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, 6.0),
-                        blur: 16.0,
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 18.0,
                         spread: 0.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
                     },
                     ..Default::default()
                 }.show(ui, |ui| {
-                    ui.set_width(290.0);
+                    ui.set_width(popup_w - sp.md * 2.0);
                     ui.horizontal(|ui| {
+                        ui.label(RichText::new(super::icon(t, "search")).color(c.accent()).size(13.0));
+                        ui.add_space(3.0);
                         ui.label(RichText::new("Arama Seçenekleri").color(c.text_primary()).size(t.typography.size_sm).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                            if ui.add(
+                                egui::Button::new(RichText::new("✕").color(c.text_hint()).size(11.0))
+                                    .fill(c.bg_surface0())
+                                    .stroke(Stroke::new(1.0_f32, c.border()))
+                                    .rounding(Rounding::same(s.radius_sm)),
+                            ).clicked() {
                                 close_popup = true;
                             }
-                            if state.search.has_custom_filters() && ui.small_button("Sıfırla").clicked() {
-                                state.search.include_hidden = false;
-                                state.search.include_trash = false;
-                                state.search.recursive = true;
-                                state.search.case_sensitive = false;
-                                state.search.search_in_path = false;
-                                state.search.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
-                                trigger_now = true;
+                            if state.search.has_custom_filters() {
+                                if ui.add(
+                                    egui::Button::new(RichText::new("Sıfırla").color(c.accent()).size(t.typography.size_xs).strong())
+                                        .fill(Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 24))
+                                        .stroke(Stroke::new(1.0_f32, c.accent_dim()))
+                                        .rounding(Rounding::same(s.radius_sm)),
+                                ).clicked() {
+                                    state.search.include_hidden = false;
+                                    state.search.include_trash = false;
+                                    state.search.recursive = true;
+                                    state.search.case_sensitive = false;
+                                    state.search.search_in_path = false;
+                                    state.search.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
+                                    trigger_now = true;
+                                }
                             }
                         });
                     });
-                    ui.add_space(sp.xs);
-                    ui.label(RichText::new("Dosya Türü").color(c.text_hint()).size(t.typography.size_xs));
-                    ui.add_space(2.0);
+
+                    ui.add_space(sp.sm);
+                    ui.label(RichText::new("DOSYA TÜRÜ").color(c.text_hint()).size(10.0).strong());
+                    ui.add_space(4.0);
                     use crate::backend::fs_ops::SearchTypeFilter::*;
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                         for f in [All, Folders, Files, Images, Videos, Audio, Documents, Archives] {
                             let active = state.search.type_filter == f;
                             let chip = ui.add(
-                                egui::Button::new(RichText::new(f.label()).color(if active { Color32::WHITE } else { c.text_secondary() }).size(t.typography.size_xs))
-                                    .fill(if active { c.accent() } else { c.bg_surface0() })
-                                    .stroke(Stroke::new(1.0, if active { c.accent() } else { c.border() }))
-                                    .rounding(Rounding::same(s.radius_sm))
+                                egui::Button::new(
+                                    RichText::new(f.label())
+                                        .color(if active { Color32::WHITE } else { c.text_secondary() })
+                                        .size(t.typography.size_xs),
+                                )
+                                .fill(if active { c.accent() } else { c.bg_surface0() })
+                                .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
+                                .rounding(Rounding::same(s.radius_md)),
                             );
                             if chip.clicked() {
                                 state.search.type_filter = f;
@@ -972,28 +1131,47 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                             }
                         }
                     });
-                    ui.add_space(sp.sm);
-                    ui.separator();
-                    ui.add_space(sp.xs);
 
-                    if ui.checkbox(&mut state.search.recursive, RichText::new("Alt klasörlerde ara (Özyinelemeli)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                        trigger_now = true;
-                    }
-                    if ui.checkbox(&mut state.search.search_in_path, RichText::new("Klasör yolunda da eşleştir").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                        trigger_now = true;
-                    }
-                    if ui.checkbox(&mut state.search.case_sensitive, RichText::new("Büyük/küçük harf duyarlı").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                        trigger_now = true;
-                    }
-                    if ui.checkbox(&mut state.search.include_hidden, RichText::new("Gizli klasör ve dosyaları dahil et (.cache, .git)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                        trigger_now = true;
-                    }
-                    if ui.checkbox(&mut state.search.include_trash, RichText::new("Çöp Kutusu (.trashinfo) dahil et").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                        trigger_now = true;
-                    }
+                    ui.add_space(sp.sm);
+                    ui.label(RichText::new("KAPSAM & EŞLEŞTİRME").color(c.text_hint()).size(10.0).strong());
+                    ui.add_space(4.0);
+
+                    egui::Frame {
+                        fill: c.bg_surface0(),
+                        rounding: Rounding::same(s.radius_sm),
+                        stroke: Stroke::new(1.0_f32, c.border()),
+                        inner_margin: Margin::same(sp.sm),
+                        ..Default::default()
+                    }.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+                        if ui.checkbox(&mut state.search.recursive, RichText::new("Alt klasörlerde ara (Özyinelemeli)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                            trigger_now = true;
+                        }
+                        if ui.checkbox(&mut state.search.search_in_path, RichText::new("Klasör yolunda da eşleştir").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                            trigger_now = true;
+                        }
+                        if ui.checkbox(&mut state.search.case_sensitive, RichText::new("Büyük/küçük harf duyarlı").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                            trigger_now = true;
+                        }
+                        if ui.checkbox(&mut state.search.include_hidden, RichText::new("Gizli klasör ve dosyaları dahil et (.cache, .git)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                            trigger_now = true;
+                        }
+                        if ui.checkbox(&mut state.search.include_trash, RichText::new("Çöp Kutusu (.trashinfo) dahil et").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                            trigger_now = true;
+                        }
+                    });
                 });
             });
-        if close_popup {
+
+        let just_toggled: bool = ui.ctx().data_mut(|d| d.get_temp(just_toggled_id).unwrap_or(false));
+        ui.ctx().data_mut(|d| d.insert_temp(just_toggled_id, false));
+        let clicked_outside = !just_toggled && ui.ctx().input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().map_or(false, |p| {
+                    !area_resp.response.rect.contains(p) && !anchor_rect.contains(p)
+                })
+        });
+        if close_popup || clicked_outside {
             state.search.filters_open = false;
         }
     }
@@ -1005,12 +1183,22 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
 
     ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
 
-    if ui.small_button("✕").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+    if clear_requested {
         state.search.clear();
         state.needs_reload = true;
         ui.ctx().data_mut(|d| {
             d.remove::<String>(buf_id);
         });
+    } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+        if state.search.filters_open {
+            state.search.filters_open = false;
+        } else {
+            state.search.clear();
+            state.needs_reload = true;
+            ui.ctx().data_mut(|d| {
+                d.remove::<String>(buf_id);
+            });
+        }
     }
 }
 

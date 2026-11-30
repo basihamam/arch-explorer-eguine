@@ -3502,4 +3502,265 @@ mod tests {
         let reloaded_false = AppState::new();
         assert!(!reloaded_false.dir.show_hidden, "Gizli dosyalar kapatılınca false korunmalı!");
     }
+
+    #[test]
+    fn test_57_dual_pane_resize_blocks_rubber_band() {
+        use crate::state::{AppState, ViewMode};
+        use crate::theme::defaults::default_theme;
+
+        let ctx = egui::Context::default();
+        let theme = default_theme();
+        let mut st = AppState::new();
+        st.dual_pane = true;
+        st.view_mode = ViewMode::Grid;
+        st.is_resizing_panes = true;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(egui::Pos2::new(640.0, 300.0)),
+                egui::Event::PointerButton {
+                    pos: egui::Pos2::new(640.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(egui::Pos2::new(560.0, 420.0)),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render_tagged(ui, &theme, &mut st, "test_pane_resize");
+            });
+        });
+        assert!(!st.is_rubber_banding, "Panes boyutu ayarlanırken multi-selection marquee ASLA açılmamalı!");
+    }
+
+    #[test]
+    fn test_58_grid_folder_two_lines_size_below_items() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::AppState;
+        use crate::ui::file_grid::format_grid_two_lines;
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir_flat = std::env::temp_dir().join(format!("aex_twoline_flat_{}", uniq));
+        std::fs::create_dir_all(&dir_flat).unwrap();
+        let payload = vec![b'a'; 1536];
+        std::fs::write(dir_flat.join("a.bin"), &payload).unwrap();
+        let flat_path = dir_flat.to_string_lossy().to_string();
+
+        let dir_nested = std::env::temp_dir().join(format!("aex_twoline_nested_{}", uniq));
+        std::fs::create_dir_all(dir_nested.join("sub")).unwrap();
+        std::fs::write(dir_nested.join("sub").join("deep.bin"), &vec![b'b'; 4096]).unwrap();
+        let nested_path = dir_nested.to_string_lossy().to_string();
+
+        let ctx = egui::Context::default();
+        let mut st = AppState::new();
+
+        crate::backend::du_cache::request_dir_info(&flat_path, ctx.clone());
+        crate::backend::du_cache::request_dir_info(&nested_path, ctx.clone());
+        for _ in 0..40 {
+            if crate::backend::du_cache::get_dir_info_full(&flat_path).is_some()
+                && crate::backend::du_cache::get_dir_info_full(&nested_path).is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let make_entry = |p: &str| FileEntry {
+            name: "folder".into(),
+            path: p.into(),
+            is_dir: true,
+            size: 0,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: String::new(),
+            mime_type: "inode/directory".into(),
+            extension: String::new(),
+            hidden: false,
+            is_symlink: false,
+            is_executable: false,
+        };
+
+        let (l1_flat, l2_flat) = format_grid_two_lines(&st.du_sizes, &make_entry(&flat_path), &ctx);
+        assert_eq!(l1_flat, "1 öğe", "1. satırda sadece öğe sayısı olmalı!");
+        assert!(!l1_flat.contains('·'), "Boyut öğe sayısıyla aynı satırda olmamalı!");
+        assert_eq!(l2_flat, "1.5 kB", "2. satırda klasör boyutu altta görünmeli!");
+
+        // Recursive dir with pre-populated size
+        st.du_sizes.insert(nested_path.clone(), 2 * 1024 * 1024);
+        let (l1_nested, l2_nested) = format_grid_two_lines(&st.du_sizes, &make_entry(&nested_path), &ctx);
+        assert_eq!(l1_nested, "1 öğe");
+        assert_eq!(l2_nested, "2.0 MB");
+
+        assert!(crate::backend::du_cache::is_virtual_or_protected_dir("/proc/1"));
+        assert!(!crate::backend::du_cache::is_virtual_or_protected_dir(&flat_path));
+
+        // Btrfs inline-extent small files: compute_and_cache must fall back to `du -sb` instead of returning 0 B
+        let computed_rec = crate::backend::du_cache::compute_and_cache(nested_path.clone());
+        assert!(computed_rec >= 4096, "Alt klasörlü dizin için compute_and_cache en az 4096 B dönmeli, gerçek: {}", computed_rec);
+        crate::backend::du_cache::invalidate(&nested_path);
+
+        let _ = std::fs::remove_dir_all(&dir_flat);
+        let _ = std::fs::remove_dir_all(&dir_nested);
+    }
+
+    #[test]
+    fn test_59_preview_disk_info_box_visible_when_selected() {
+        use crate::backend::fs_ops::DriveInfo;
+        use crate::state::{ActivePanel, AppState};
+        use crate::theme::defaults::default_theme;
+
+        let ctx = egui::Context::default();
+        let theme = default_theme();
+        let mut st = AppState::new();
+        st.nav.current_path = "/home/aiuser".into();
+        st.panels.active = ActivePanel::Preview;
+        st.sidebar.drives.push(DriveInfo {
+            name: "Arch NVMe".into(),
+            device: "/dev/nvme0n1p2".into(),
+            mount_point: "/".into(),
+            fs_type: "btrfs".into(),
+            total: 500_000_000_000,
+            used: 150_000_000_000,
+            available: 350_000_000_000,
+        });
+        st.selection.select_only("/home/aiuser/a.txt".into());
+        st.selection.selected.insert("/home/aiuser/b.txt".into());
+
+        let mut disk_box_rendered = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                disk_box_rendered = crate::ui::preview_panel::render_current_disk_info_box(ui, &theme, &st);
+            });
+        });
+        assert!(disk_box_rendered, "Öğe(ler) seçiliyken bile mevcut disk bilgi kutusu render edilmeli!");
+    }
+
+    #[test]
+    fn test_60_search_toolbar_filters_and_list_paths() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, ViewMode};
+        use crate::theme::defaults::default_theme;
+
+        let ctx = egui::Context::default();
+        let theme = default_theme();
+        let mut st = AppState::new();
+        st.search.active = true;
+        st.search.query = "gif".into();
+        st.search.filters_open = true;
+        st.view_mode = ViewMode::List;
+        st.dir.entries = std::sync::Arc::new(vec![FileEntry {
+            name: "dans.gif".into(),
+            path: "/home/cikti/test_alani/01_Resimler/dans.gif".into(),
+            is_dir: false,
+            size: 12345,
+            modified: "2026-11-30".into(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: "-rw-r--r--".into(),
+            mime_type: "image/gif".into(),
+            extension: "gif".into(),
+            hidden: false,
+            is_symlink: false,
+            is_executable: false,
+        }]);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+                crate::ui::file_grid::render_tagged(ui, &theme, &mut st, "test_search_list");
+            });
+        });
+        assert!(st.search.filters_open, "filters_open test renderde açık kalmalı!");
+
+        // Simüle edilen arama oku tıklaması (filters_open false -> click on chevron -> true kalmalı!)
+        st.search.filters_open = false;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        let arrow_pos: Option<egui::Pos2> = ctx.data_mut(|d| d.get_temp(egui::Id::new("search_filter_arrow_center")));
+        let arrow_pos = arrow_pos.expect("search_filter_arrow_center kayıtlı olmalı");
+        // Press
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(arrow_pos),
+                egui::Event::PointerButton {
+                    pos: arrow_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        // Release
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: arrow_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        // Idle frame after click
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            events: vec![egui::Event::PointerMoved(arrow_pos)],
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        assert!(st.search.filters_open, "Arama oku tıklamasından sonraki karede de filters_open=true kalmalı!");
+    }
+
+    #[test]
+    fn test_61_workspace_activity_hyprland_and_pause_setting() {
+        use crate::backend::workspace_activity::{compute_effective_activity, parse_hypr_workspace_active};
+
+        let monitors = r#"[{"id":0,"activeWorkspace":{"id":2},"specialWorkspace":{"id":0}},{"id":1,"activeWorkspace":{"id":5},"specialWorkspace":{"id":0}}]"#;
+        let clients_ws2 = r#"[{"pid":4242,"mapped":true,"hidden":false,"workspace":{"id":2}}]"#;
+        let clients_ws5 = r#"[{"pid":4242,"mapped":true,"hidden":false,"workspace":{"id":5}}]"#;
+        let clients_ws3 = r#"[{"pid":4242,"mapped":true,"hidden":false,"workspace":{"id":3}}]"#;
+
+        assert_eq!(parse_hypr_workspace_active(monitors, clients_ws2, 4242), Some(true));
+        assert_eq!(parse_hypr_workspace_active(monitors, clients_ws5, 4242), Some(true), "İkinci monitördeki aktif workspace de aktif sayılmalı!");
+        assert_eq!(parse_hypr_workspace_active(monitors, clients_ws3, 4242), Some(false), "Başka workspace'teyken false dönmeli!");
+        assert_eq!(parse_hypr_workspace_active(monitors, clients_ws3, 9999), None);
+
+        // Setting true (pause_when_unfocused=true): imleç çıkar çıkmaz durur
+        assert!(!compute_effective_activity(Some(false), Some(false), true));
+        assert!(compute_effective_activity(Some(true), Some(false), true));
+        // Minimized her durumda durur
+        assert!(!compute_effective_activity(Some(false), Some(true), false));
+        // Odak varken setting false ise her durumda çalışır
+        assert!(compute_effective_activity(Some(true), Some(false), false));
+    }
 }
