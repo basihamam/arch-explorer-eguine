@@ -64,7 +64,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button(icon(t, "close")).clicked() {
                                 state.media_player.stop();
-                                state.panels.close();
+                                state.panels.close_preview();
                             }
                         });
                     });
@@ -92,7 +92,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button(icon(t, "close")).clicked() {
                                 state.media_player.stop();
-                                state.panels.close();
+                                state.panels.close_preview();
                             }
                         });
                     });
@@ -165,7 +165,7 @@ pub(crate) fn render_path_preview_into_ui(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button(icon(t, "close")).clicked() {
                                     state.media_player.stop();
-                                    state.panels.close();
+                                    state.panels.close_preview();
                                 }
                             });
                         });
@@ -200,7 +200,7 @@ pub(crate) fn render_path_preview_into_ui(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button(icon(t, "close")).clicked() {
-                        state.panels.close();
+                        state.panels.close_preview();
                     }
                 });
             });
@@ -244,7 +244,7 @@ pub(crate) fn render_path_preview_into_ui(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button(icon(t, "close")).clicked() {
-                    state.panels.close();
+                    state.panels.close_preview();
                 }
             });
         });
@@ -437,7 +437,7 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button(icon(t, "close")).clicked() {
                     state.media_player.stop();
-                    state.panels.close();
+                    state.panels.close_preview();
                 }
             });
         });

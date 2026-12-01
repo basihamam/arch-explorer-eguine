@@ -15,5 +15,6 @@ pub mod sys_deps;
 pub mod workspace_activity;
 pub mod file_tags;
 pub mod storage_cleaner;
+pub mod disk_tools;
 pub mod plugins;
 pub mod diff;

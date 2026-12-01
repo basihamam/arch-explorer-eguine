@@ -14,7 +14,8 @@ use super::icon;
 
 // ── Ortak Modal Backdrop Yardımcıları ─────────────────────────────────────────
 
-fn render_modal_backdrop(ctx: &Context, id_salt: &str, panel_rect: Rect, state: &mut AppState) -> bool {
+pub(crate) fn render_modal_backdrop(ctx: &Context, id_salt: &str, panel_rect: Rect, state: &mut AppState) -> (bool, f32) {
+    let anim_t = super::anim_modal_progress(ctx);
     let mut should_close = false;
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new(id_salt))
@@ -24,7 +25,7 @@ fn render_modal_backdrop(ctx: &Context, id_salt: &str, panel_rect: Rect, state: 
             ui.painter().rect_filled(
                 screen,
                 Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (145.0 * anim_t).round() as u8),
             );
             let r = ui.allocate_rect(screen, Sense::click());
             let click_pos = ctx.input(|i| i.pointer.interact_pos());
@@ -36,7 +37,7 @@ fn render_modal_backdrop(ctx: &Context, id_salt: &str, panel_rect: Rect, state: 
         state.media_player.stop();
         state.panels.close();
     }
-    should_close
+    (should_close, anim_t)
 }
 
 fn overlay_frame(t: &AexTheme) -> egui::Frame {
@@ -75,7 +76,8 @@ pub fn render_quick_look(
     let ph = (screen.height() * 0.74).clamp(380.0, 620.0);
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
-    if render_modal_backdrop(ctx, "quick_look_backdrop", d_rect, state) {
+    let (closed, anim_t) = render_modal_backdrop(ctx, "quick_look_backdrop", d_rect, state);
+    if closed {
         return;
     }
 
@@ -109,8 +111,9 @@ pub fn render_quick_look(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
 
+    let slide_y = (1.0 - anim_t) * 14.0;
     egui::Area::new(Id::new("quick_look_modal"))
-        .fixed_pos(d_rect.min)
+        .fixed_pos(d_rect.min + Vec2::new(0.0, slide_y))
         .order(Order::Foreground)
         .show(ctx, |ui| {
             overlay_frame(t).show(ui, |ui| {
@@ -235,7 +238,8 @@ pub fn render_diff_overlay(
     let ph = (screen.height() * 0.80).clamp(400.0, 680.0);
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
-    if render_modal_backdrop(ctx, "diff_modal_backdrop", d_rect, state) {
+    let (closed, anim_t) = render_modal_backdrop(ctx, "diff_modal_backdrop", d_rect, state);
+    if closed {
         return;
     }
 
@@ -267,7 +271,7 @@ pub fn render_diff_overlay(
     let mut refresh_diff = false;
 
     egui::Area::new(Id::new("diff_overlay_modal"))
-        .fixed_pos(d_rect.min)
+        .fixed_pos(d_rect.min + Vec2::new(0.0, (1.0 - anim_t) * 14.0))
         .order(Order::Foreground)
         .show(ctx, |ui| {
             overlay_frame(t).show(ui, |ui| {
@@ -484,7 +488,8 @@ pub fn render_command_palette(
     let top_pos = Pos2::new(screen.center().x - pw / 2.0, (screen.top() + 72.0).min(screen.center().y - ph / 2.0));
     let d_rect = Rect::from_min_size(top_pos, Vec2::new(pw, ph));
 
-    if render_modal_backdrop(ctx, "cmd_palette_backdrop", d_rect, state) {
+    let (closed, anim_t) = render_modal_backdrop(ctx, "cmd_palette_backdrop", d_rect, state);
+    if closed {
         return;
     }
 
@@ -531,7 +536,7 @@ pub fn render_command_palette(
     let mut triggered_action: Option<PaletteAction> = None;
 
     egui::Area::new(Id::new("cmd_palette_modal"))
-        .fixed_pos(d_rect.min)
+        .fixed_pos(d_rect.min + Vec2::new(0.0, (1.0 - anim_t) * 14.0))
         .order(Order::Foreground)
         .show(ctx, |ui| {
             overlay_frame(t).show(ui, |ui| {
@@ -763,13 +768,8 @@ fn execute_palette_action(
                 ctx.clone(),
             );
         }
-        PaletteAction::OpenStorage => {
-            if state.storage_view.scope_path.is_empty() {
-                state.storage_view.scope_path = state.nav.current_path.clone();
-            }
-            state.panels.open_storage_view();
-        }
-        PaletteAction::OpenDevices => state.panels.open_devices_view(),
+        PaletteAction::OpenStorage => state.open_storage_page(None),
+        PaletteAction::OpenDevices => state.open_devices_page(),
         PaletteAction::OpenPlugins => state.panels.open_plugins(),
         PaletteAction::OpenCommands => state.panels.open_commands(),
         PaletteAction::OpenSettings => state.panels.open_settings(),

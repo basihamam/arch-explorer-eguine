@@ -682,7 +682,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let is_resizing_sidebar: bool = state.is_resizing_sidebar;
             let is_resizing_panes: bool = state.is_resizing_panes;
             let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
-            let is_preview_open = state.panels.active == ActivePanel::Preview;
+            let is_preview_open = state.panels.is_preview_open();
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
             let safe_left_margin = 16.0;
@@ -1768,7 +1768,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             let is_resizing_sidebar: bool = state.is_resizing_sidebar;
             let is_resizing_panes: bool = state.is_resizing_panes;
             let is_resizing_column: bool = ui.ctx().data_mut(|d| d.get_temp(Id::new(format!("is_resizing_column_{}", pane_tag))).unwrap_or(false));
-            let is_preview_open = state.panels.active == ActivePanel::Preview;
+            let is_preview_open = state.panels.is_preview_open();
             let scroll_bar_w = (ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin).max(18.0) + 10.0;
             let safe_right_margin = if is_preview_open { 36.0 } else { scroll_bar_w };
             let safe_left_margin = 16.0;

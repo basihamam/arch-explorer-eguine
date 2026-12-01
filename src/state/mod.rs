@@ -562,6 +562,24 @@ pub struct ContextMenuState {
 
 // ─── NavigationState ─────────────────────────────────────────────────────────
 
+pub const VIRTUAL_DEVICES_PATH: &str = "aex://devices";
+pub const VIRTUAL_STORAGE_PATH: &str = "aex://storage";
+
+pub fn is_virtual_location(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/'),
+        VIRTUAL_DEVICES_PATH | VIRTUAL_STORAGE_PATH
+    )
+}
+
+pub fn virtual_location_label(path: &str) -> Option<&'static str> {
+    match path.trim_end_matches('/') {
+        VIRTUAL_DEVICES_PATH => Some("Aygıtlar"),
+        VIRTUAL_STORAGE_PATH => Some("Depolama & Temizlik"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct NavigationState {
     pub current_path: String,
@@ -604,7 +622,7 @@ impl NavigationState {
     }
 
     pub fn can_go_up(&self) -> bool {
-        self.current_path != "/"
+        !is_virtual_location(&self.current_path) && self.current_path != "/"
     }
 
     /// Breadcrumb tıklandığında veya üst dizine geçildiğinde geçmişi akıllı yönet
@@ -636,7 +654,9 @@ impl NavigationState {
         // Kullanıcı yukarı veya geri gidiyor demektir!
         // İleri geçmişi yok etmek yerine hedefi araya ekleyip history_idx'i oraya çekelim,
         // böylece sağ ok (ileri) aktif kalır ve az önce çıkılan klasöre ileri ok ile dönülebilir!
-        let is_parent = if trimmed_target.is_empty() {
+        let is_parent = if is_virtual_location(&self.current_path) || self.current_path.starts_with("adb://") {
+            false
+        } else if trimmed_target.is_empty() {
             true
         } else {
             trimmed_current.starts_with(&trimmed_target)
@@ -697,6 +717,9 @@ impl NavigationState {
     }
 
     pub fn go_up(&mut self) -> Option<String> {
+        if is_virtual_location(&self.current_path) {
+            return None;
+        }
         let trimmed = self.current_path.trim_end_matches('/');
         if trimmed.is_empty() || trimmed == "/" {
             return None;
@@ -749,10 +772,21 @@ impl DirectoryState {
             self.entries.clone()
         } else {
             if self.last_query != query {
-                let filtered: Vec<FileEntry> = self.entries.iter()
-                    .filter(|e| (self.show_hidden || !e.hidden) && e.name.to_lowercase().contains(&query.to_lowercase()))
+                let q_lower = query.to_lowercase();
+                let mut filtered: Vec<FileEntry> = self.entries.iter()
+                    .filter(|e| (self.show_hidden || !e.hidden) && e.name.to_lowercase().contains(&q_lower))
                     .cloned()
                     .collect();
+                filtered.sort_by(|a, b| {
+                    let a_l = a.name.to_lowercase();
+                    let b_l = b.name.to_lowercase();
+                    let a_rank = if a_l == q_lower { 0 } else if a_l.starts_with(&q_lower) { 1 } else { 2 };
+                    let b_rank = if b_l == q_lower { 0 } else if b_l.starts_with(&q_lower) { 1 } else { 2 };
+                    a_rank
+                        .cmp(&b_rank)
+                        .then_with(|| b.is_dir.cmp(&a.is_dir))
+                        .then_with(|| a_l.cmp(&b_l))
+                });
                 self.search_cache = std::sync::Arc::new(filtered);
                 self.last_query = query.to_string();
             }
@@ -863,6 +897,7 @@ impl SidebarState {
 
 pub struct PanelState {
     pub active: ActivePanel,
+    pub preview_open: bool,
     pub context_menu: Option<ContextMenuState>,
 }
 
@@ -870,12 +905,44 @@ impl PanelState {
     fn new() -> Self {
         Self {
             active: ActivePanel::Preview,
+            preview_open: true,
             context_menu: None,
         }
     }
 
+    pub fn is_preview_open(&self) -> bool {
+        self.preview_open || self.active == ActivePanel::Preview
+    }
+
     pub fn close(&mut self) {
-        self.active = ActivePanel::None;
+        if self.active == ActivePanel::Preview {
+            self.preview_open = false;
+            self.active = ActivePanel::None;
+        } else {
+            self.active = if self.preview_open {
+                ActivePanel::Preview
+            } else {
+                ActivePanel::None
+            };
+        }
+    }
+
+    /// Yalnızca modal/tam-tuval görünümlerini kapatır; kenarda sabitlenen Preview'i açık bırakır.
+    pub fn close_modal_or_canvas(&mut self) {
+        if self.active != ActivePanel::Preview {
+            self.active = if self.preview_open {
+                ActivePanel::Preview
+            } else {
+                ActivePanel::None
+            };
+        }
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview_open = false;
+        if self.active == ActivePanel::Preview {
+            self.active = ActivePanel::None;
+        }
     }
 
     pub fn close_context_menu(&mut self) {
@@ -887,7 +954,10 @@ impl PanelState {
     }
 
     pub fn open_preview(&mut self) {
-        self.active = ActivePanel::Preview;
+        self.preview_open = true;
+        if self.active == ActivePanel::None {
+            self.active = ActivePanel::Preview;
+        }
     }
 
     pub fn open_mount(&mut self) {
@@ -947,8 +1017,8 @@ impl PanelState {
     }
 
     pub fn toggle_preview(&mut self) {
-        if self.active == ActivePanel::Preview {
-            self.close();
+        if self.is_preview_open() {
+            self.close_preview();
         } else {
             self.open_preview();
         }
@@ -1109,6 +1179,7 @@ pub struct SearchState {
     pub query: String,
     pub is_focused: bool,
     pub request_focus: bool,
+    pub buf_sync_needed: bool,
     pub filters_open: bool,
     pub include_hidden: bool,
     pub include_trash: bool,
@@ -1125,6 +1196,7 @@ impl SearchState {
             query: String::new(),
             is_focused: false,
             request_focus: false,
+            buf_sync_needed: false,
             filters_open: false,
             include_hidden: false,
             include_trash: false,
@@ -1161,6 +1233,8 @@ impl SearchState {
         self.query.clear();
         self.is_focused = false;
         self.request_focus = false;
+        self.buf_sync_needed = true;
+        self.recursive = true;
         self.filters_open = false;
     }
 }
@@ -1774,6 +1848,8 @@ pub struct AppState {
     pub pending_new_window: Option<Option<String>>,
     pub disk_rename_dialog: Option<DiskRenameDialogState>,
     pub disk_properties_dialog: Option<crate::backend::mounts::BlockDevice>,
+    pub ntfs_fix_dialog: Option<NtfsFixDialogState>,
+    pub pending_auto_open_mount: Option<String>,
     pub sys_deps_report: Option<crate::backend::sys_deps::SysDepsReport>,
     pub show_sys_deps_modal: bool,
     pub active_tag_filter: Option<String>,
@@ -1781,18 +1857,56 @@ pub struct AppState {
     pub plugin_last_output: Option<(String, bool, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct NtfsFixDialogState {
+    pub device: String,
+    pub label: String,
+    pub reason: String,
+    pub has_ntfsfix: bool,
+    pub password_buf: String,
+    pub show_password: bool,
+    pub needs_password: bool,
+    pub error: Option<String>,
+    pub busy: bool,
+    pub auto_open: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum StorageTab {
     #[default]
+    Disks,
     Tree,
     Duplicates,
     Cleanup,
+}
+
+#[derive(Clone, Debug)]
+pub struct StorageFormatDialogState {
+    pub device: String,
+    pub display_name: String,
+    pub current_fs: String,
+    pub mount_point: String,
+    pub target_fs: String,
+    pub new_label: String,
+    pub confirm_text: String,
+    pub password_buf: String,
+    pub show_password: bool,
+    pub error: Option<String>,
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StorageViewState {
     pub tab: StorageTab,
     pub scope_path: String,
+    pub scope_edit_buf: String,
+    pub physical_disks: Vec<crate::backend::disk_tools::PhysicalDiskInfo>,
+    pub disks_loading: bool,
+    pub disks_loaded_once: bool,
+    pub selected_partition: Option<String>,
+    pub disk_busy: bool,
+    pub disk_action_output: Option<(String, bool, String)>,
+    pub format_dialog: Option<StorageFormatDialogState>,
     pub tree_scanning: bool,
     pub tree_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
     pub tree_result: Option<crate::backend::storage_cleaner::StorageAnalysisResult>,
@@ -2025,6 +2139,8 @@ impl AppState {
             pending_new_window:       None,
             disk_rename_dialog:       None,
             disk_properties_dialog:   None,
+            ntfs_fix_dialog:          None,
+            pending_auto_open_mount:  None,
             sys_deps_report:          None,
             show_sys_deps_modal:      false,
             active_tag_filter:        None,
@@ -2081,9 +2197,13 @@ impl AppState {
     }
 
     pub fn to_session_snapshot(&self) -> SessionState {
-        let left_paths: Vec<String> = self.tabs.tabs.iter().map(|t| t.path.clone()).collect();
+        let fallback = self.active_pane_dir();
+        let sanitize = |p: &String| -> String {
+            if is_virtual_location(p) { fallback.clone() } else { p.clone() }
+        };
+        let left_paths: Vec<String> = self.tabs.tabs.iter().map(|t| sanitize(&t.path)).collect();
         let right_data = self.right_pane.as_ref().map(|rp| {
-            let r_paths: Vec<String> = rp.tabs.tabs.iter().map(|t| t.path.clone()).collect();
+            let r_paths: Vec<String> = rp.tabs.tabs.iter().map(|t| sanitize(&t.path)).collect();
             (r_paths, rp.tabs.active_idx)
         });
 
@@ -2213,7 +2333,18 @@ impl AppState {
     // ── Navigation ────────────────────────────────────────────────────────────
 
     pub fn active_pane_dir(&self) -> String {
-        self.nav.current_path.clone()
+        if !is_virtual_location(&self.nav.current_path) {
+            return self.nav.current_path.clone();
+        }
+        let idx = self.nav.history_idx.min(self.nav.history.len().saturating_sub(1));
+        for p in self.nav.history.iter().take(idx + 1).rev() {
+            if !is_virtual_location(p) {
+                return p.clone();
+            }
+        }
+        dirs::home_dir()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/".into())
     }
 
     pub fn active_context_path(&self) -> String {
@@ -2222,7 +2353,9 @@ impl AppState {
 
     pub fn sync_terminal_cwd(&mut self) {
         let dir = self.active_pane_dir();
-        self.terminal.cwd = dir;
+        if !is_virtual_location(&dir) {
+            self.terminal.cwd = dir;
+        }
     }
 
     pub fn apply_dir_view_settings(&mut self, path: &str) {
@@ -2281,39 +2414,97 @@ impl AppState {
         self.dir.sort();
     }
 
-    pub fn navigate(&mut self, path: String) {
-        self.active_tag_filter = None;
-        self.nav.push(path.clone());
-        // Aktif tab'ın görünen path/label'ını güncelle
+    fn sync_after_location_change(&mut self, from_cached: bool) {
+        let path = self.nav.current_path.clone();
         self.tabs.active_mut().path = path.clone();
         self.tabs.active_mut().update_label();
+        if path.trim_end_matches('/') == VIRTUAL_DEVICES_PATH {
+            self.panels.open_devices_view();
+            self.dir.is_loading = false;
+            self.needs_reload = false;
+            return;
+        }
+        if path.trim_end_matches('/') == VIRTUAL_STORAGE_PATH {
+            if self.storage_view.scope_path.is_empty() {
+                self.storage_view.scope_path = self.active_pane_dir();
+            }
+            self.panels.open_storage_view();
+            self.dir.is_loading = false;
+            self.needs_reload = false;
+            return;
+        }
         self.apply_dir_view_settings(&path);
+        if self.panels.active.is_canvas_view() {
+            self.panels.close_modal_or_canvas();
+        }
+        self.dir.is_loading = false;
+        self.needs_reload = !from_cached;
+        self.sync_terminal_cwd();
+    }
+
+    pub fn open_devices_page(&mut self) {
+        self.active_tag_filter = None;
+        if self.nav.current_path != VIRTUAL_DEVICES_PATH {
+            self.nav.push(VIRTUAL_DEVICES_PATH.to_string());
+        }
         self.selection.clear();
         self.search.clear();
         self.panels.close_context_menu();
-        if self.panels.active.is_canvas_view() {
-            self.panels.close();
+        self.sync_after_location_change(true);
+    }
+
+    pub fn open_storage_page(&mut self, scope: Option<String>) {
+        self.active_tag_filter = None;
+        if let Some(sc) = scope.filter(|s| !s.is_empty() && !is_virtual_location(s)) {
+            self.storage_view.scope_path = sc;
+        } else if self.storage_view.scope_path.is_empty() || is_virtual_location(&self.storage_view.scope_path) {
+            self.storage_view.scope_path = self.active_pane_dir();
         }
-        self.dir.is_loading = false;
-        self.needs_reload = true;
-        self.sync_terminal_cwd();
+        if self.nav.current_path != VIRTUAL_STORAGE_PATH {
+            self.nav.push(VIRTUAL_STORAGE_PATH.to_string());
+        }
+        self.selection.clear();
+        self.search.clear();
+        self.panels.close_context_menu();
+        self.sync_after_location_change(true);
+    }
+
+    pub fn apply_folder_typeahead(&mut self, typed: &str) -> bool {
+        let cleaned: String = typed
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        if cleaned.is_empty() || is_virtual_location(&self.nav.current_path) {
+            return false;
+        }
+        if !self.search.active {
+            self.search.recursive = false;
+        }
+        self.search.active = true;
+        self.search.query.push_str(&cleaned);
+        self.search.buf_sync_needed = true;
+        self.search.request_focus = true;
+        self.pending_search_query = Some(self.search.query.clone());
+        self.pending_search_changed = Some(std::time::Instant::now());
+        true
+    }
+
+    pub fn navigate(&mut self, path: String) {
+        self.active_tag_filter = None;
+        self.nav.push(path);
+        self.selection.clear();
+        self.search.clear();
+        self.panels.close_context_menu();
+        self.sync_after_location_change(false);
     }
 
     pub fn navigate_breadcrumb(&mut self, path: String) {
         self.active_tag_filter = None;
-        self.nav.navigate_breadcrumb(path.clone());
-        self.tabs.active_mut().path = self.nav.current_path.clone();
-        self.tabs.active_mut().update_label();
-        self.apply_dir_view_settings(&self.nav.current_path.clone());
+        self.nav.navigate_breadcrumb(path);
         self.selection.clear();
         self.search.clear();
         self.panels.close_context_menu();
-        if self.panels.active.is_canvas_view() {
-            self.panels.close();
-        }
-        self.dir.is_loading = false;
-        self.needs_reload = true;
-        self.sync_terminal_cwd();
+        self.sync_after_location_change(false);
     }
 
     pub fn open_tag_filter(&mut self, tag: &str) {
@@ -2455,10 +2646,10 @@ impl AppState {
             }
         }
 
-        if !had_cached_entries {
+        if !had_cached_entries && !is_virtual_location(&self.nav.current_path) {
             self.needs_reload = true;
         }
-        self.sync_terminal_cwd();
+        self.sync_after_location_change(had_cached_entries);
     }
 
     pub fn open_in_new_tab(&mut self, path: String) {
@@ -2627,49 +2818,28 @@ impl AppState {
 
     pub fn go_back(&mut self) {
         if self.nav.go_back().is_some() {
-            let path = self.nav.current_path.clone();
-            self.tabs.active_mut().path = path.clone();
-            self.tabs.active_mut().update_label();
-            self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active.is_canvas_view() {
-                self.panels.close();
-            }
-            self.needs_reload = true;
-            self.sync_terminal_cwd();
+            self.panels.close_context_menu();
+            self.sync_after_location_change(false);
         }
     }
 
     pub fn go_forward(&mut self) {
         if self.nav.go_forward().is_some() {
-            let path = self.nav.current_path.clone();
-            self.tabs.active_mut().path = path.clone();
-            self.tabs.active_mut().update_label();
-            self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active.is_canvas_view() {
-                self.panels.close();
-            }
-            self.needs_reload = true;
-            self.sync_terminal_cwd();
+            self.panels.close_context_menu();
+            self.sync_after_location_change(false);
         }
     }
 
     pub fn go_up(&mut self) {
         if self.nav.go_up().is_some() {
-            let path = self.nav.current_path.clone();
-            self.tabs.active_mut().path = path.clone();
-            self.tabs.active_mut().update_label();
-            self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active.is_canvas_view() {
-                self.panels.close();
-            }
-            self.needs_reload = true;
-            self.sync_terminal_cwd();
+            self.panels.close_context_menu();
+            self.sync_after_location_change(false);
         }
     }
 
@@ -3504,18 +3674,26 @@ pub struct TabEntry {
 
 impl TabEntry {
     pub fn new(path: String) -> Self {
-        let label = std::path::Path::new(&path)
-            .file_name().map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.clone());
+        let label = virtual_location_label(&path)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_name().map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone())
+            });
         let mut history = VecDeque::new();
         history.push_back(path.clone());
         Self { path: path.clone(), history, history_idx: 0, selection: HashSet::new(), search_query: String::new(), label, entries: None, view_mode: None, sort_by: None, sort_asc: None, view_scale: None, media_grid_style: None }
     }
 
     pub fn update_label(&mut self) {
-        self.label = std::path::Path::new(&self.path)
-            .file_name().map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.path.clone());
+        self.label = virtual_location_label(&self.path)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&self.path)
+                    .file_name().map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.path.clone())
+            });
     }
 }
 
@@ -3784,7 +3962,12 @@ mod tests {
         assert_eq!(state.panels.active, ActivePanel::DevicesView);
 
         state.navigate("/home".to_string());
-        assert_eq!(state.panels.active, ActivePanel::None);
+        let expected_after_close = if state.panels.preview_open {
+            ActivePanel::Preview
+        } else {
+            ActivePanel::None
+        };
+        assert_eq!(state.panels.active, expected_after_close);
         assert_eq!(state.nav.current_path, "/home");
     }
 

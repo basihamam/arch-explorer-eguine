@@ -106,8 +106,9 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
 
         // Search mode indicator
         if state.search.active && !state.search.query.is_empty() {
+            let match_count = state.dir.visible_entries(&state.search.query).len();
             ui.label(RichText::new(format!("Arama: \"{}\"  —  {} sonuç",
-                state.search.query, total))
+                state.search.query, match_count))
                 .color(c.accent()).size(t.typography.size_xs));
         } else if state.dir.is_loading {
             ui.spinner();

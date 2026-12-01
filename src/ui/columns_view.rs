@@ -541,12 +541,13 @@ fn draw_column_row(
 ) {
     let c = &t.colors;
     let s = &t.shape;
+    let hov_t = super::anim_hover(ui, ui.id().with(("col_row", &entry.path)), hovered);
     if selected {
-        let bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 52);
+        let bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), (52.0 + hov_t * 22.0) as u8);
         ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
         ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, c.accent()));
-    } else if hovered {
-        let bg = Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 150);
+    } else if hov_t > 0.01 {
+        let bg = Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), (150.0 * hov_t) as u8);
         ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
     }
 

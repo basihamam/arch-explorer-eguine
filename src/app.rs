@@ -41,6 +41,13 @@ pub enum BackendMsg {
         device: String,
         label: String,
     },
+    MountNeedsNtfsFix {
+        device: String,
+        label: String,
+        reason: String,
+        has_ntfsfix: bool,
+        auto_open: bool,
+    },
     DiskRenameDone {
         success: bool,
         message: String,
@@ -298,6 +305,11 @@ impl ArchExplorer {
 
     pub fn load_directory_for(state: &mut AppState, tx: &Sender<BackendMsg>) {
         let path = state.nav.current_path.clone();
+        if crate::state::is_virtual_location(&path) {
+            state.dir.is_loading = false;
+            state.needs_reload = false;
+            return;
+        }
         let hidden = state.dir.show_hidden;
         let tx = tx.clone();
 
@@ -369,6 +381,11 @@ impl ArchExplorer {
     pub fn load_inactive_pane_directory(state: &mut AppState, tx: &Sender<BackendMsg>) {
         let Some(ref mut rp) = state.right_pane else { return; };
         let path = rp.nav.current_path.clone();
+        if crate::state::is_virtual_location(&path) {
+            rp.dir.is_loading = false;
+            rp.needs_reload = false;
+            return;
+        }
         let hidden = rp.dir.show_hidden;
         rp.dir.is_loading = true;
         rp.needs_reload = false;
@@ -407,6 +424,109 @@ impl ArchExplorer {
                 }
             }
         });
+    }
+
+    fn apply_mount_done(state: &mut AppState, success: bool, message: String, mount_point: String) -> bool {
+        if success {
+            state.ntfs_fix_dialog = None;
+            state.mount_flow_reset = true;
+            if state.panels.active == crate::state::ActivePanel::Mount {
+                state.panels.close_modal_or_canvas();
+            }
+            if state.pending_auto_open_mount.take().is_some() && !mount_point.is_empty() {
+                state.panels.close_modal_or_canvas();
+                state.navigate(mount_point.clone());
+                state.notify.success(format!("Bağlandı ve açıldı: {}", mount_point));
+            } else if message.contains("Zaten mounted") {
+                state.notify.info(format!("Already mounted: {}", mount_point));
+            } else {
+                state.notify.success(format!("Mounted: {}", mount_point));
+            }
+            return true;
+        }
+        state.pending_auto_open_mount = None;
+        state.mount_flow_reset = true;
+        if let Some(ref mut dlg) = state.ntfs_fix_dialog {
+            dlg.busy = false;
+            dlg.error = Some(message.clone());
+        } else if crate::backend::mounts::is_ntfs_dirty_or_hibernated(&message) || message == "NTFS3G_MISSING" {
+            state.notify.warning("NTFS disk doğrudan bağlanamadı — onarım veya salt-okunur seçenekleri açılıyor.".into());
+        } else {
+            state.notify.error(message);
+        }
+        false
+    }
+
+    fn apply_mount_needs_ntfs_fix(
+        state: &mut AppState,
+        device: String,
+        label: String,
+        reason: String,
+        has_ntfsfix: bool,
+        auto_open: bool,
+    ) {
+        state.mount_flow_reset = true;
+        let needs_pw = reason.starts_with("PASSWORD_REQUIRED")
+            || crate::backend::fs_ops::get_root_password().is_none();
+        let existing_pw = state
+            .ntfs_fix_dialog
+            .as_ref()
+            .map(|d| d.password_buf.clone())
+            .unwrap_or_default();
+        let err_msg = if reason.starts_with("PASSWORD_REQUIRED") {
+            Some("Yetkilendirme için yönetici şifresi gerekiyor.".to_string())
+        } else {
+            None
+        };
+        state.ntfs_fix_dialog = Some(crate::state::NtfsFixDialogState {
+            device: device.clone(),
+            label,
+            reason,
+            has_ntfsfix,
+            password_buf: existing_pw,
+            show_password: false,
+            needs_password: needs_pw,
+            error: err_msg,
+            busy: false,
+            auto_open,
+        });
+        if has_ntfsfix {
+            state.notify.warning(format!("{} için ntfsfix / Windows Hızlı Başlatma uyarısı", device));
+        } else {
+            state.notify.error(format!("{}: ntfs-3g paketi bulunamadı (pacman -S ntfs-3g)", device));
+        }
+    }
+
+    fn process_search_debounce(state: &mut AppState, tx: &Sender<BackendMsg>) {
+        if let Some(t) = state.pending_search_changed {
+            if t.elapsed() > std::time::Duration::from_millis(280) {
+                state.pending_search_changed = None;
+                let q = state.pending_search_query.take().unwrap_or_default();
+                let opts = state.search.options();
+                let is_local_only = !opts.recursive
+                    && !opts.search_in_path
+                    && !opts.include_trash
+                    && opts.type_filter == crate::backend::fs_ops::SearchTypeFilter::All
+                    && !state.nav.current_path.starts_with("adb://");
+                if is_local_only {
+                    state.search.query = q;
+                    state.dir.is_loading = false;
+                } else if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
+                    let tx = tx.clone();
+                    let dir = state.nav.current_path.clone();
+                    let query = q.clone();
+                    state.dir.is_loading = true;
+                    std::thread::spawn(move || {
+                        let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
+                        tx.send(BackendMsg::SearchDone(results)).ok();
+                    });
+                    state.search.query = q;
+                } else {
+                    state.search.query.clear();
+                    state.needs_reload = true;
+                }
+            }
+        }
     }
 
     fn listing_matches_path(requested_path: &str, listing_path: &str) -> bool {
@@ -1126,20 +1246,8 @@ impl ArchExplorer {
                     self.state.sidebar.adb_devices = adb_devs;
                 }
                 BackendMsg::MountDone { success, message, mount_point } => {
-                    if success {
-                        // "Zaten mounted" mesajını info olarak göster
-                        if message.contains("Zaten mounted") {
-                            self.state.notify.info(format!("Already mounted: {}", mount_point));
-                        } else {
-                            self.state.notify.success(format!("Mounted: {}", mount_point));
-                        }
-                        self.state.mount_flow_reset = true;
+                    if Self::apply_mount_done(&mut self.state, success, message, mount_point) {
                         self.load_sidebar_data();
-                    } else if message == "HIBERNATION: Windows hızlı başlatma açık — Windows'ta kapatın" {
-                        self.state.notify.warning(message);
-                        self.state.mount_flow_reset = true;
-                    } else {
-                        self.state.notify.error(message);
                     }
                 }
                 BackendMsg::UnmountDone { success, message, target } => {
@@ -1178,6 +1286,14 @@ impl ArchExplorer {
                 }
                 BackendMsg::MountWrongPassword { device, label } => {
                     self.state.pending_mount_wrong = Some((device, label));
+                    if let Some(ref mut dlg) = self.state.ntfs_fix_dialog {
+                        dlg.busy = false;
+                        dlg.needs_password = true;
+                        dlg.error = Some("Hatalı yönetici (sudo) şifresi — tekrar deneyin.".into());
+                    }
+                }
+                BackendMsg::MountNeedsNtfsFix { device, label, reason, has_ntfsfix, auto_open } => {
+                    Self::apply_mount_needs_ntfs_fix(&mut self.state, device, label, reason, has_ntfsfix, auto_open);
                 }
                 BackendMsg::DiskRenameDone { success, message, .. } => {
                     if let Some(ref mut dlg) = self.state.disk_rename_dialog {
@@ -1515,19 +1631,7 @@ impl ArchExplorer {
                 sw.state.sidebar.adb_devices = adb_devs;
             }
             BackendMsg::MountDone { success, message, mount_point } => {
-                if success {
-                    if message.contains("Zaten mounted") {
-                        sw.state.notify.info(format!("Already mounted: {}", mount_point));
-                    } else {
-                        sw.state.notify.success(format!("Mounted: {}", mount_point));
-                    }
-                    sw.state.mount_flow_reset = true;
-                } else if message == "HIBERNATION: Windows hızlı başlatma açık — Windows'ta kapatın" {
-                    sw.state.notify.warning(message);
-                    sw.state.mount_flow_reset = true;
-                } else {
-                    sw.state.notify.error(message);
-                }
+                Self::apply_mount_done(&mut sw.state, success, message, mount_point);
             }
             BackendMsg::UnmountDone { success, message, target } => {
                 if success {
@@ -1560,6 +1664,14 @@ impl ArchExplorer {
             }
             BackendMsg::MountWrongPassword { device, label } => {
                 sw.state.pending_mount_wrong = Some((device, label));
+                if let Some(ref mut dlg) = sw.state.ntfs_fix_dialog {
+                    dlg.busy = false;
+                    dlg.needs_password = true;
+                    dlg.error = Some("Hatalı yönetici (sudo) şifresi — tekrar deneyin.".into());
+                }
+            }
+            BackendMsg::MountNeedsNtfsFix { device, label, reason, has_ntfsfix, auto_open } => {
+                Self::apply_mount_needs_ntfs_fix(&mut sw.state, device, label, reason, has_ntfsfix, auto_open);
             }
             BackendMsg::DiskRenameDone { success, message, .. } => {
                 if let Some(ref mut dlg) = sw.state.disk_rename_dialog {
@@ -1861,27 +1973,7 @@ impl eframe::App for ArchExplorer {
         }
 
         // 3b. Search debounce — 280ms sonra tetikle
-        if let Some(t) = self.state.pending_search_changed {
-            if t.elapsed() > std::time::Duration::from_millis(280) {
-                self.state.pending_search_changed = None;
-                let q = self.state.pending_search_query.take().unwrap_or_default();
-                let opts = self.state.search.options();
-                if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
-                    let tx    = self.tx.clone();
-                    let dir   = self.state.nav.current_path.clone();
-                    let query = q.clone();
-                    self.state.dir.is_loading = true;
-                    std::thread::spawn(move || {
-                        let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
-                        tx.send(BackendMsg::SearchDone(results)).ok();
-                    });
-                    self.state.search.query = q;
-                } else {
-                    self.state.search.query.clear();
-                    self.state.needs_reload = true;
-                }
-            }
-        }
+        Self::process_search_debounce(&mut self.state, &self.tx);
 
         // 3c. Checksum request
         if let Some(path) = self.state.pending_checksum_request.take() {
@@ -1995,27 +2087,7 @@ impl eframe::App for ArchExplorer {
             }
 
             // D. Search debounce
-            if let Some(t) = sw.state.pending_search_changed {
-                if t.elapsed() > std::time::Duration::from_millis(280) {
-                    sw.state.pending_search_changed = None;
-                    let q = sw.state.pending_search_query.take().unwrap_or_default();
-                    let opts = sw.state.search.options();
-                    if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
-                        let tx = sw.tx.clone();
-                        let dir = sw.state.nav.current_path.clone();
-                        let query = q.clone();
-                        sw.state.dir.is_loading = true;
-                        std::thread::spawn(move || {
-                            let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
-                            tx.send(BackendMsg::SearchDone(results)).ok();
-                        });
-                        sw.state.search.query = q;
-                    } else {
-                        sw.state.search.query.clear();
-                        sw.state.needs_reload = true;
-                    }
-                }
-            }
+            Self::process_search_debounce(&mut sw.state, &sw.tx);
 
             // E. Checksum request
             if let Some(path) = sw.state.pending_checksum_request.take() {
@@ -2274,7 +2346,10 @@ impl ArchExplorer {
             let any_dialog_open = modal_open
                 || state.pending_root_auth.is_some()
                 || state.conflict_dialog.is_some()
-                || state.delete_error_dialog.is_some();
+                || state.delete_error_dialog.is_some()
+                || state.disk_rename_dialog.is_some()
+                || state.ntfs_fix_dialog.is_some()
+                || state.storage_view.format_dialog.is_some();
             let text_input_active = term_typing
                 || search_focused
                 || state.rename_target.is_some()
@@ -2651,6 +2726,29 @@ impl ArchExplorer {
                 }
             }
 
+            // Klasör içi doğrudan harf/rakam yazarak arama (Type-Ahead Search)
+            if !text_input_active
+                && !any_dialog_open
+                && state.panels.context_menu.is_none()
+                && !state.drag.dragging
+                && !crate::state::is_virtual_location(&state.nav.current_path)
+                && !(i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt)
+            {
+                let mut typed = String::new();
+                for ev in &i.events {
+                    if let egui::Event::Text(txt) = ev {
+                        for ch in txt.chars() {
+                            if !ch.is_control() && !ch.is_whitespace() && ch.is_alphanumeric() {
+                                typed.push(ch);
+                            }
+                        }
+                    }
+                }
+                if !typed.is_empty() {
+                    state.apply_folder_typeahead(&typed);
+                }
+            }
+
             // Search focus
             if chord(Key::F, true, false, false) && !term_typing {
                 if !ctrl_held { *last_ctrl_time = None; }
@@ -2704,16 +2802,35 @@ impl ArchExplorer {
                     || state.delete_error_dialog.is_some()
                 {
                     // Kendi modal Escape işleyicisi yönetir; arka plan seçimini bozma
+                } else if state.ntfs_fix_dialog.as_ref().map_or(false, |d| !d.busy) {
+                    state.ntfs_fix_dialog = None;
+                } else if state.storage_view.format_dialog.as_ref().map_or(false, |d| !d.busy) {
+                    state.storage_view.format_dialog = None;
                 } else if state.rename_target.is_some() {
                     state.cancel_rename();
                 } else if state.panels.active != crate::state::ActivePanel::None {
                     if state.panels.active == crate::state::ActivePanel::Preview {
-                        state.media_player.stop();
+                        if state.preview_mode == crate::state::PreviewBehaviorMode::AlwaysOpen {
+                            if state.search.active {
+                                state.search.clear();
+                            } else {
+                                state.selection.clear();
+                            }
+                        } else {
+                            state.media_player.stop();
+                            state.panels.close_preview();
+                        }
+                    } else if state.panels.active.is_canvas_view()
+                        && crate::state::is_virtual_location(&state.nav.current_path)
+                        && state.nav.can_go_back()
+                    {
+                        state.go_back();
+                    } else {
+                        if state.panels.active == crate::state::ActivePanel::BulkRename {
+                            clear_bulk_rename_data = true;
+                        }
+                        state.panels.close();
                     }
-                    if state.panels.active == crate::state::ActivePanel::BulkRename {
-                        clear_bulk_rename_data = true;
-                    }
-                    state.panels.close();
                 } else if state.search.active {
                     state.search.clear();
                 } else {
@@ -2729,9 +2846,9 @@ impl ArchExplorer {
 
             // Preview toggle — F3
             if i.key_pressed(Key::F3) {
-                if state.panels.active == crate::state::ActivePanel::Preview {
+                if state.panels.is_preview_open() {
                     state.media_player.stop();
-                    state.panels.close();
+                    state.panels.close_preview();
                 } else {
                     state.panels.open_preview();
                 }
@@ -2875,18 +2992,18 @@ impl ArchExplorer {
         if !state.is_rubber_banding {
             match state.preview_mode {
                 crate::state::PreviewBehaviorMode::AlwaysOpen => {
-                    if state.panels.active == crate::state::ActivePanel::None {
+                    if !state.panels.is_preview_open() {
                         state.panels.open_preview();
                     }
                 }
                 crate::state::PreviewBehaviorMode::AutoOnSelect => {
                     if sel_changed {
                         if !sel_paths.is_empty() {
-                            if state.panels.active == crate::state::ActivePanel::None {
+                            if !state.panels.is_preview_open() {
                                 state.panels.open_preview();
                             }
-                        } else if state.panels.active == crate::state::ActivePanel::Preview {
-                            state.panels.close();
+                        } else if state.panels.is_preview_open() {
+                            state.panels.close_preview();
                         }
                     }
                 }
@@ -2912,14 +3029,14 @@ impl ArchExplorer {
                                 false
                             };
                             if should_open {
-                                if state.panels.active == crate::state::ActivePanel::None {
+                                if !state.panels.is_preview_open() {
                                     state.panels.open_preview();
                                 }
-                            } else if state.panels.active == crate::state::ActivePanel::Preview {
-                                state.panels.close();
+                            } else if state.panels.is_preview_open() {
+                                state.panels.close_preview();
                             }
-                        } else if state.panels.active == crate::state::ActivePanel::Preview {
-                            state.panels.close();
+                        } else if state.panels.is_preview_open() {
+                            state.panels.close_preview();
                         }
                     }
                 }
@@ -2928,7 +3045,7 @@ impl ArchExplorer {
         state.selection_prev = sel_paths;
 
         // Medya oynatıcı kontrolü: Eğer önizleme paneli açık değilse veya seçili dosya çalınan medyadan farklıysa durdur!
-        let preview_is_open = t.layout.preview_visible && state.panels.active == crate::state::ActivePanel::Preview;
+        let preview_is_open = t.layout.preview_visible && state.panels.is_preview_open();
         if !preview_is_open {
             if state.media_player.is_playing || state.media_player.is_paused {
                 state.media_player.stop();
@@ -2943,7 +3060,7 @@ impl ArchExplorer {
         let mut preview_is_resizing = false;
 
         if t.layout.preview_visible
-            && state.panels.active == crate::state::ActivePanel::Preview
+            && state.panels.is_preview_open()
         {
             let screen_w = ctx.screen_rect().width();
             let min_pw = 160.0_f32;
@@ -3246,7 +3363,18 @@ impl ArchExplorer {
             }
         });
 
-        // ── Modal Paneller (overlay olarak) ─────────────────────────────
+        // ── Modal Paneller (overlay olarak + açılış animasyonu izleyici) ─────────
+        {
+            let anim_tag = format!("{:?}", state.panels.active);
+            let prev_id = egui::Id::new("aex_prev_active_panel_tag");
+            let prev_tag: Option<String> = ctx.data_mut(|d| d.get_temp(prev_id));
+            if prev_tag.as_deref() != Some(&anim_tag) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(prev_id, anim_tag);
+                    d.insert_temp(egui::Id::new("aex_active_modal_opened_at"), std::time::Instant::now());
+                });
+            }
+        }
         match state.panels.active.clone() {
             crate::state::ActivePanel::Mount => {
                 crate::ui::mount_panel::render(ctx, t, state, tx, runtime);
@@ -3324,6 +3452,9 @@ impl ArchExplorer {
         // ── Disk Rename & Properties Dialogs ─────────────────────────────
         if state.disk_rename_dialog.is_some() {
             render_disk_rename_dialog(ctx, t, state, tx);
+        }
+        if state.ntfs_fix_dialog.is_some() {
+            crate::ui::mount_panel::render_ntfs_fix_dialog(ctx, t, state, tx);
         }
         if state.disk_properties_dialog.is_some() {
             render_disk_properties_dialog(ctx, t, state);
@@ -3752,6 +3883,7 @@ pub(crate) fn render_active_pane(
     pane_tag: &str,
     tx: &std::sync::mpsc::Sender<BackendMsg>,
 ) {
+    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
     match state.panels.active {
         crate::state::ActivePanel::DevicesView => {
             crate::ui::devices_view::render(ui, t, state, tx);
@@ -3773,6 +3905,7 @@ pub(crate) fn render_inactive_pane(
     state: &mut AppState,
     tx: &std::sync::mpsc::Sender<BackendMsg>,
 ) {
+    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
     if snap.is_devices_view {
         crate::ui::devices_view::render(ui, t, state, tx);
     } else if snap.is_storage_view {

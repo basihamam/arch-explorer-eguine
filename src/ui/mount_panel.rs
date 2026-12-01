@@ -126,6 +126,12 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<Bac
                                                                         .block_on(crate::backend::mounts::mount_device(d2.device.clone(), if d2.label.is_empty() { None } else { Some(d2.label.clone()) }));
                                                                     match r2 {
                                                                         Ok(mr) if mr.success => { tx2.send(BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok(); }
+                                                                        Ok(mr) if crate::backend::mounts::is_ntfs_dirty_or_hibernated(&mr.message) || mr.message == "NTFS3G_MISSING" => {
+                                                                            tx2.send(BackendMsg::MountNeedsNtfsFix {
+                                                                                device: d2.device, label: d2.label, reason: mr.message,
+                                                                                has_ntfsfix: crate::backend::mounts::has_ntfs3g_tools(), auto_open: false,
+                                                                            }).ok();
+                                                                        }
                                                                         Ok(mr) if mr.message.starts_with("PASSWORD_REQUIRED") => { tx2.send(BackendMsg::MountNeedsPassword { device: d2.device, label: d2.label, error: mr.message }).ok(); }
                                                                         Ok(mr) => { tx2.send(BackendMsg::MountDone { success: false, message: mr.message, mount_point: String::new() }).ok(); }
                                                                         Err(e) => { tx2.send(BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok(); }
@@ -139,6 +145,12 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<Bac
                                                                 .block_on(crate::backend::mounts::mount_device(d2.device.clone(), if d2.label.is_empty() { None } else { Some(d2.label.clone()) }));
                                                             match r {
                                                                 Ok(mr) if mr.success => { tx2.send(BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok(); }
+                                                                Ok(mr) if crate::backend::mounts::is_ntfs_dirty_or_hibernated(&mr.message) || mr.message == "NTFS3G_MISSING" => {
+                                                                    tx2.send(BackendMsg::MountNeedsNtfsFix {
+                                                                        device: d2.device, label: d2.label, reason: mr.message,
+                                                                        has_ntfsfix: crate::backend::mounts::has_ntfs3g_tools(), auto_open: false,
+                                                                    }).ok();
+                                                                }
                                                                 Ok(mr) if mr.message.starts_with("PASSWORD_REQUIRED") => { tx2.send(BackendMsg::MountNeedsPassword { device: d2.device, label: d2.label, error: mr.message }).ok(); }
                                                                 Ok(mr) => { tx2.send(BackendMsg::MountDone { success: false, message: mr.message, mount_point: String::new() }).ok(); }
                                                                 Err(e) => { tx2.send(BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok(); }
@@ -326,4 +338,225 @@ fn do_sudo_mount(device: &str, label: &str, password: &str, remember: bool, tx: 
         }
     });
     MountFlow::Mounting(device.to_string())
+}
+
+pub fn render_ntfs_fix_dialog(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    state: &mut AppState,
+    tx: &Sender<BackendMsg>,
+) {
+    let Some(mut dlg) = state.ntfs_fix_dialog.clone() else { return; };
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    let anim = crate::ui::anim_modal_progress(ctx);
+    let screen = ctx.screen_rect();
+    let backdrop = egui::Area::new(Id::new("ntfs_fix_backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (145.0 * anim) as u8),
+            );
+            resp
+        });
+    if backdrop.inner.clicked() && !dlg.busy {
+        state.ntfs_fix_dialog = None;
+        return;
+    }
+
+    let mut close_now = false;
+    let win_w = 480.0_f32.min(screen.width() - 32.0);
+    let y_off = (1.0 - anim) * 14.0;
+    egui::Window::new("ntfs_fix_dialog_win")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(win_w, 0.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, y_off))
+        .order(egui::Order::Foreground)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(c.bg_mantle())
+                .stroke(Stroke::new(1.2, c.warning()))
+                .rounding(Rounding::same(s.radius_lg))
+                .inner_margin(Margin::same(sp.lg)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⚠ NTFS / Bağlama Uyarısı").color(c.warning()).strong().size(t.typography.size_lg));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(!dlg.busy, egui::Button::new(RichText::new("✕").color(c.text_hint())).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+            ui.add_space(sp.xs);
+            ui.label(
+                RichText::new(format!("{} ({})", if dlg.label.is_empty() { &dlg.device } else { &dlg.label }, dlg.device))
+                    .color(c.text_primary())
+                    .strong()
+                    .size(t.typography.size_sm),
+            );
+            ui.add_space(sp.xs);
+            ui.label(
+                RichText::new("Windows Hızlı Başlatma (Fast Startup) veya kirli NTFS bayrağı (dirty bit) nedeniyle yazılabilir bağlama reddedildi.")
+                    .color(c.text_secondary())
+                    .size(t.typography.size_sm),
+            );
+            ui.add_space(sp.xs);
+
+            if dlg.has_ntfsfix {
+                egui::Frame {
+                    fill: Color32::from_rgba_unmultiplied(c.success().r(), c.success().g(), c.success().b(), 22),
+                    stroke: Stroke::new(1.0, c.success()),
+                    rounding: Rounding::same(s.radius_sm),
+                    inner_margin: Margin::same(sp.sm),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.label(RichText::new("✓ ntfs-3g / ntfsfix kurulu — 'ntfsfix -d ile Onar & Bağla' ile kirli bayrağı temizleyip doğrudan açabilirsiniz.").color(c.success()).size(t.typography.size_xs));
+                });
+            } else {
+                egui::Frame {
+                    fill: Color32::from_rgba_unmultiplied(c.danger().r(), c.danger().g(), c.danger().b(), 24),
+                    stroke: Stroke::new(1.0, c.danger()),
+                    rounding: Rounding::same(s.radius_sm),
+                    inner_margin: Margin::same(sp.sm),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.label(RichText::new("✗ ntfs-3g / ntfsfix sistemde bulunamadı!").color(c.danger()).strong().size(t.typography.size_xs));
+                    ui.label(RichText::new("Kurmak için terminalde çalıştırın:  sudo pacman -S ntfs-3g  (Debian/Ubuntu: sudo apt install ntfs-3g)").color(c.text_primary()).size(t.typography.size_xs));
+                });
+            }
+
+            if !dlg.reason.trim().is_empty() && dlg.reason != "HIBERNATION_WARNING" {
+                ui.add_space(sp.xs);
+                ui.label(RichText::new(format!("Sistem yanıtı: {}", dlg.reason.trim())).color(c.text_hint()).size(t.typography.size_xs));
+            }
+
+            if dlg.needs_password || crate::backend::fs_ops::get_root_password().is_none() {
+                ui.add_space(sp.sm);
+                ui.label(RichText::new("Yönetici (sudo) Şifresi (pkexec yoksa / opsiyonel):").color(c.text_secondary()).size(t.typography.size_xs));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(ui.available_width() - 40.0, 26.0),
+                        egui::TextEdit::singleline(&mut dlg.password_buf)
+                            .password(!dlg.show_password)
+                            .hint_text("sudo şifresi (veya boş bırakıp pkexec deneyin)…"),
+                    );
+                    if ui.button(if dlg.show_password { "🙈" } else { "👁" }).clicked() {
+                        dlg.show_password = !dlg.show_password;
+                    }
+                });
+            }
+
+            if let Some(ref err) = dlg.error {
+                ui.add_space(sp.xs);
+                ui.label(RichText::new(err).color(c.danger()).size(t.typography.size_xs));
+            }
+
+            ui.add_space(sp.md);
+            ui.horizontal(|ui| {
+                let repair_btn = ui.add_enabled(
+                    dlg.has_ntfsfix && !dlg.busy,
+                    egui::Button::new(RichText::new(if dlg.busy { "İşleniyor…" } else { "🔧 ntfsfix -d ile Onar & Bağla" }).color(Color32::WHITE).size(t.typography.size_sm))
+                        .fill(if dlg.has_ntfsfix { c.accent() } else { c.bg_surface1() })
+                        .rounding(Rounding::same(s.radius_sm)),
+                );
+                if repair_btn.clicked() {
+                    dlg.busy = true;
+                    dlg.error = None;
+                    let d = dlg.device.clone();
+                    let l = if dlg.label.is_empty() { None } else { Some(dlg.label.clone()) };
+                    let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                    if dlg.auto_open {
+                        state.pending_auto_open_mount = Some(d.clone());
+                    }
+                    let tx2 = tx.clone();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        match rt.block_on(crate::backend::mounts::repair_ntfs_and_mount(d.clone(), l.clone(), pw)) {
+                            Ok(mr) if mr.success => {
+                                tx2.send(BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok();
+                            }
+                            Ok(mr) if mr.message == "WRONG_PASSWORD" => {
+                                tx2.send(BackendMsg::MountWrongPassword { device: d, label: l.unwrap_or_default() }).ok();
+                            }
+                            Ok(mr) => {
+                                tx2.send(BackendMsg::MountNeedsNtfsFix {
+                                    device: d,
+                                    label: l.unwrap_or_default(),
+                                    reason: mr.message,
+                                    has_ntfsfix: crate::backend::mounts::has_ntfs3g_tools(),
+                                    auto_open: dlg.auto_open,
+                                }).ok();
+                            }
+                            Err(e) => {
+                                tx2.send(BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok();
+                            }
+                        }
+                    });
+                }
+
+                let ro_btn = ui.add_enabled(
+                    !dlg.busy,
+                    egui::Button::new(RichText::new("📖 Salt-Okunur (RO) Bağla").color(c.text_primary()).size(t.typography.size_sm))
+                        .fill(c.bg_surface0())
+                        .stroke(Stroke::new(1.0, c.border()))
+                        .rounding(Rounding::same(s.radius_sm)),
+                );
+                if ro_btn.clicked() {
+                    dlg.busy = true;
+                    dlg.error = None;
+                    let d = dlg.device.clone();
+                    let l = if dlg.label.is_empty() { None } else { Some(dlg.label.clone()) };
+                    let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                    if dlg.auto_open {
+                        state.pending_auto_open_mount = Some(d.clone());
+                    }
+                    let tx2 = tx.clone();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        match rt.block_on(crate::backend::mounts::mount_ntfs_readonly(d.clone(), l.clone(), pw)) {
+                            Ok(mr) if mr.success => {
+                                tx2.send(BackendMsg::MountDone { success: true, message: mr.message, mount_point: mr.mount_point }).ok();
+                            }
+                            Ok(mr) if mr.message == "WRONG_PASSWORD" => {
+                                tx2.send(BackendMsg::MountWrongPassword { device: d, label: l.unwrap_or_default() }).ok();
+                            }
+                            Ok(mr) => {
+                                tx2.send(BackendMsg::MountNeedsNtfsFix {
+                                    device: d,
+                                    label: l.unwrap_or_default(),
+                                    reason: mr.message,
+                                    has_ntfsfix: crate::backend::mounts::has_ntfs3g_tools(),
+                                    auto_open: dlg.auto_open,
+                                }).ok();
+                            }
+                            Err(e) => {
+                                tx2.send(BackendMsg::MountDone { success: false, message: e, mount_point: String::new() }).ok();
+                            }
+                        }
+                    });
+                }
+
+                if ui.add_enabled(!dlg.busy, egui::Button::new(RichText::new("İptal").color(c.text_secondary()).size(t.typography.size_sm)).fill(Color32::TRANSPARENT)).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if close_now {
+        state.ntfs_fix_dialog = None;
+    } else {
+        state.ntfs_fix_dialog = Some(dlg);
+    }
 }

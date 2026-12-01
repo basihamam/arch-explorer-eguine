@@ -84,7 +84,7 @@ pub fn render(
 
                 let bms = state.sidebar.bookmarks.clone();
                 for bm in &bms {
-                    bookmark_item(ui, t, state, bm);
+                    bookmark_item(ui, t, state, bm, tx);
                 }
 
                 ui.add_space(sp.md);
@@ -109,7 +109,7 @@ pub fn render(
                         let is_dev_open = state.panels.active == crate::state::ActivePanel::DevicesView;
                         let icon_color = if is_dev_open { c.accent() } else { c.text_hint() };
                         if ui.add(egui::Button::new(RichText::new("◉").color(icon_color).size(12.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                            state.panels.open_devices_view();
+                            state.open_devices_page();
                         }
                     });
                 });
@@ -134,7 +134,7 @@ pub fn render(
                     if is_dev_active { c.text_primary() } else { c.text_secondary() },
                 );
                 if resp.clicked() {
-                    state.panels.open_devices_view();
+                    state.open_devices_page();
                 }
 
                 ui.add_space(2.0);
@@ -180,13 +180,10 @@ pub fn render(
             ui.add_space(sp.xs);
 
             quick_item(ui, t, state, icon(t, "drive"), "Devices", None, |s| {
-                s.panels.open_devices_view();
+                s.open_devices_page();
             });
             quick_item(ui, t, state, icon(t, "disk"), "Depolama & Temizlik", None, |s| {
-                if s.storage_view.scope_path.is_empty() {
-                    s.storage_view.scope_path = s.nav.current_path.clone();
-                }
-                s.panels.open_storage_view();
+                s.open_storage_page(None);
             });
             let home_dir = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
             quick_item(ui, t, state, icon(t, "home"), "Home", home_dir.clone(), move |s| {
@@ -319,7 +316,66 @@ fn section_header(ui: &mut Ui, t: &AexTheme, label: &str) {
 
 // ── Bookmark item ──────────────────────────────────────────────────────────
 
-fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark) {
+pub fn find_matching_unmounted_device(
+    devices: &[crate::backend::mounts::BlockDevice],
+    bm_path: &str,
+    bm_name: &str,
+) -> Option<crate::backend::mounts::BlockDevice> {
+    if bm_path.starts_with("adb://")
+        || bm_path.starts_with("trash:")
+        || crate::state::is_virtual_location(bm_path)
+    {
+        return None;
+    }
+    if std::path::Path::new(bm_path).exists() {
+        return None;
+    }
+    let clean_bm = bm_path.trim_end_matches('/');
+    let bm_name_l = bm_name.trim().to_lowercase();
+
+    // /run/media/<user>/<LABEL>/... veya /mnt/<LABEL>/... veya /media/<LABEL>/...
+    let mut candidate_tokens: Vec<String> = Vec::new();
+    let comps: Vec<&str> = clean_bm.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.len() >= 4 && comps[0] == "run" && comps[1] == "media" {
+        candidate_tokens.push(comps[3].to_lowercase());
+    } else if comps.len() >= 2 && (comps[0] == "mnt" || comps[0] == "media") {
+        candidate_tokens.push(comps[1].to_lowercase());
+    }
+    if let Some(last) = std::path::Path::new(clean_bm).file_name().and_then(|n| n.to_str()) {
+        candidate_tokens.push(last.to_lowercase());
+    }
+
+    devices.iter().find(|d| {
+        if d.is_mounted {
+            return false;
+        }
+        if clean_bm == d.device {
+            return true;
+        }
+        let lbl = d.label.trim().to_lowercase();
+        let plbl = d.part_label.trim().to_lowercase();
+        let friendly = d.friendly_name().trim().to_lowercase();
+        let kname = d.device.rsplit('/').next().unwrap_or("").to_lowercase();
+
+        for tok in &candidate_tokens {
+            if !lbl.is_empty() && *tok == lbl { return true; }
+            if !plbl.is_empty() && *tok == plbl { return true; }
+            if !friendly.is_empty() && *tok == friendly { return true; }
+            if !kname.is_empty() && *tok == kname { return true; }
+        }
+        if !bm_name_l.is_empty() {
+            if !lbl.is_empty() && (bm_name_l == lbl || bm_name_l.contains(&lbl)) {
+                return true;
+            }
+            if !plbl.is_empty() && bm_name_l == plbl {
+                return true;
+            }
+        }
+        false
+    }).cloned()
+}
+
+fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark, tx: &Sender<BackendMsg>) {
     let c  = &t.colors;
     let sp = &t.spacing;
     let s  = &t.shape;
@@ -418,10 +474,12 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     );
 
     if resp.clicked() {
-        state.panels.close();
+        state.panels.close_modal_or_canvas();
         if bm_name.to_lowercase() == "terminal" || bm_icon == "terminal" {
             let cur = state.active_context_path();
             state.open_terminal(Some(cur));
+        } else if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, &bm_path, &bm_name) {
+            trigger_direct_mount_and_open(state, &dev, tx);
         } else {
             state.navigate(bm_path.clone());
         }
@@ -439,13 +497,17 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
     // Context menu
     resp.context_menu(|ui| {
         if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
-            state.panels.close();
+            state.panels.close_modal_or_canvas();
             state.open_in_new_tab(bm_path.clone());
             ui.close_menu();
         }
         if ui.button("Aç / Open").clicked() {
-            state.panels.close();
-            state.navigate(bm_path.clone());
+            state.panels.close_modal_or_canvas();
+            if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, &bm_path, &bm_name) {
+                trigger_direct_mount_and_open(state, &dev, tx);
+            } else {
+                state.navigate(bm_path.clone());
+            }
             ui.close_menu();
         }
         ui.separator();
@@ -659,11 +721,11 @@ fn device_sidebar_item(
     if resp.clicked() {
         if dev.is_mounted {
             if let Some(ref mp) = dev.mount_point {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.navigate(mp.clone());
             }
         } else {
-            state.panels.open_mount();
+            trigger_direct_mount_and_open(state, dev, tx);
         }
     }
 
@@ -821,7 +883,7 @@ fn adb_sidebar_item(
 
     if resp.clicked() {
         if adb_dev.is_authorized {
-            state.panels.close();
+            state.panels.close_modal_or_canvas();
             state.navigate(target_path.clone());
         } else {
             state.notify.warning("Lütfen telefondan USB Hata Ayıklama iznini onaylayın!".to_string());
@@ -832,7 +894,7 @@ fn adb_sidebar_item(
     resp.context_menu(|ui| {
         if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
             if adb_dev.is_authorized {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.open_in_new_tab(adb_new_tab_path.clone());
             } else {
                 state.notify.warning("Lütfen telefondan USB Hata Ayıklama iznini onaylayın!".to_string());
@@ -841,7 +903,7 @@ fn adb_sidebar_item(
         }
         if ui.button("Open").clicked() {
             if adb_dev.is_authorized {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.navigate(adb_new_tab_path.clone());
             } else {
                 state.notify.warning("Lütfen telefondan USB Hata Ayıklama iznini onaylayın!".to_string());
@@ -934,12 +996,12 @@ fn quick_item(
         let tp = target_path.clone();
         resp.context_menu(|ui| {
             if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.open_in_new_tab(tp.clone());
                 ui.close_menu();
             }
             if ui.button("Open").clicked() {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.navigate(tp.clone());
                 ui.close_menu();
             }
@@ -978,12 +1040,13 @@ fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
     let h = t.layout.item_height;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hov_t = super::anim_hover(ui, resp.id.with("sb_row_hov"), resp.hovered());
 
     if ui.is_rect_visible(rect) {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 36)
-        } else if resp.hovered() {
-            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 210)
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), (36.0 + hov_t * 18.0) as u8)
+        } else if hov_t > 0.01 {
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), (135.0 + hov_t * 85.0) as u8)
         } else if !t.assets.sidebar_image.trim().is_empty() {
             Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 145)
         } else {
@@ -992,8 +1055,10 @@ fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
         ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
 
         if is_active {
+            let bar_h = rect.height() * (0.65 + 0.35 * (1.0 - hov_t * 0.1));
+            let bar_top = rect.center().y - bar_h / 2.0;
             ui.painter().rect_filled(
-                Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+                Rect::from_min_size(Pos2::new(rect.min.x, bar_top), Vec2::new(2.5, bar_h)),
                 Rounding::same(1.0),
                 c.accent(),
             );
@@ -1052,15 +1117,49 @@ pub fn spawn_unmount_device(target: String, tx: &Sender<BackendMsg>) {
     });
 }
 
+pub fn trigger_direct_mount_and_open(
+    state: &mut AppState,
+    dev: &crate::backend::mounts::BlockDevice,
+    tx: &Sender<BackendMsg>,
+) {
+    state.pending_auto_open_mount = Some(dev.device.clone());
+    state.notify.info(format!("Disk bağlanıyor: {}…", dev.friendly_name()));
+    spawn_mount_device_ex(dev.device.clone(), dev.label.clone(), true, tx);
+}
+
 pub fn spawn_mount_device(device: String, label: String, tx: &Sender<BackendMsg>) {
+    spawn_mount_device_ex(device, label, false, tx);
+}
+
+pub fn spawn_mount_device_ex(device: String, label: String, auto_open: bool, tx: &Sender<BackendMsg>) {
     let tx_thread = tx.clone();
     std::thread::spawn(move || {
         let lbl_opt = if label.is_empty() { None } else { Some(label.clone()) };
-        let r = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
-            .block_on(crate::backend::mounts::mount_device(device.clone(), lbl_opt));
+            .unwrap();
+        let mut r = rt.block_on(crate::backend::mounts::mount_device(device.clone(), lbl_opt.clone()));
+
+        if let Ok(ref mr) = r {
+            if !mr.success && mr.message.starts_with("PASSWORD_REQUIRED") {
+                if let Some(cached_pw) = crate::backend::fs_ops::get_root_password() {
+                    if let Ok(mr2) = rt.block_on(crate::backend::mounts::mount_ntfs_with_password(
+                        device.clone(),
+                        cached_pw,
+                        lbl_opt,
+                        None,
+                    )) {
+                        if mr2.success || mr2.message != "WRONG_PASSWORD" {
+                            r = Ok(mr2);
+                        } else {
+                            crate::backend::fs_ops::clear_root_password();
+                        }
+                    }
+                }
+            }
+        }
+
         match r {
             Ok(mr) if mr.success => {
                 tx_thread
@@ -1068,6 +1167,19 @@ pub fn spawn_mount_device(device: String, label: String, tx: &Sender<BackendMsg>
                         success: true,
                         message: mr.message,
                         mount_point: mr.mount_point,
+                    })
+                    .ok();
+            }
+            Ok(mr) if crate::backend::mounts::is_ntfs_dirty_or_hibernated(&mr.message)
+                || mr.message == "NTFS3G_MISSING" =>
+            {
+                tx_thread
+                    .send(crate::app::BackendMsg::MountNeedsNtfsFix {
+                        device,
+                        label,
+                        reason: mr.message,
+                        has_ntfsfix: crate::backend::mounts::has_ntfs3g_tools(),
+                        auto_open,
                     })
                     .ok();
             }
@@ -1113,12 +1225,12 @@ pub fn render_disk_context_menu(
     if dev.is_mounted {
         if let Some(ref mp) = dev.mount_point {
             if ui.button(format!("{} Aç", icon(t, "folder_open"))).clicked() {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.navigate(mp.clone());
                 ui.close_menu();
             }
             if ui.button(format!("{} Yeni Sekmede Aç", icon(t, "folder"))).clicked() {
-                state.panels.close();
+                state.panels.close_modal_or_canvas();
                 state.open_in_new_tab(mp.clone());
                 ui.close_menu();
             }

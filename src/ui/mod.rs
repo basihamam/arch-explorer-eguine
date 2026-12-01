@@ -287,3 +287,39 @@ pub fn human_size(bytes: u64) -> String {
     else if bytes < K*K*K*K { format!("{:.2} GB", bytes as f64 / (K*K*K) as f64) }
     else                    { format!("{:.2} TB", bytes as f64 / (K*K*K*K) as f64) }
 }
+
+/// Parlak veya koyu vurgu renginin üstünde net okunan yazı rengini döndürür.
+pub fn readable_on(bg: egui::Color32) -> egui::Color32 {
+    let lum = 0.2126 * (bg.r() as f32) + 0.7152 * (bg.g() as f32) + 0.0722 * (bg.b() as f32);
+    if lum > 155.0 {
+        egui::Color32::from_rgb(20, 22, 30)
+    } else {
+        egui::Color32::from_rgb(245, 245, 252)
+    }
+}
+
+/// Kart / satır üzeri yumuşak hover geçiş faktörü (0.0..=1.0).
+pub fn anim_hover(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(id, hovered, 0.13)
+}
+
+/// Modal ve overlay açılışları için hafif cubic-out animasyon faktörü (0.0..=1.0).
+pub fn anim_modal_progress(ctx: &egui::Context) -> f32 {
+    let start = ctx.data_mut(|d| {
+        let id = egui::Id::new("aex_active_modal_opened_at");
+        if let Some(t) = d.get_temp::<std::time::Instant>(id) {
+            t
+        } else {
+            let now = std::time::Instant::now();
+            d.insert_temp(id, now);
+            now
+        }
+    });
+    let elapsed = start.elapsed().as_secs_f32();
+    let raw = (elapsed / 0.16).clamp(0.0, 1.0);
+    if raw < 1.0 {
+        ctx.request_repaint();
+    }
+    let inv = 1.0 - raw;
+    1.0 - inv * inv * inv
+}

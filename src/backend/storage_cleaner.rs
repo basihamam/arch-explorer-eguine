@@ -116,6 +116,13 @@ pub enum StorageAsyncResult {
         freed_bytes: u64,
         errors: Vec<String>,
     },
+    DisksLoaded(Vec<crate::backend::disk_tools::PhysicalDiskInfo>),
+    DiskActionDone {
+        title: String,
+        success: bool,
+        output: String,
+    },
+    PickedScopePath(String),
 }
 
 /// Seçilen duplicate dosya yollarını güvenle çöp kutusuna taşır ve boyut önbelleğini temizler.

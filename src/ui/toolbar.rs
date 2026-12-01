@@ -178,13 +178,13 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // ── Preview Toggle (F3) ───────────────────────────────────
                 if show_preview {
-                    let preview_active = state.panels.active == crate::state::ActivePanel::Preview;
+                    let preview_active = state.panels.is_preview_open();
                     let preview_color = if preview_active { c.accent() } else { c.text_hint() };
                     let preview_resp = icon_btn(ui, t, icon(t, "preview"), preview_color).on_hover_text("Preview (F3)");
                     if preview_resp.clicked() {
                         if preview_active {
                             state.media_player.stop();
-                            state.panels.close();
+                            state.panels.close_preview();
                         } else {
                             state.panels.open_preview();
                         }
@@ -492,7 +492,15 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
             if icon_resp.clicked() {
                 wants_edit = true;
             }
-            let icon_str = if is_adb { icon(t, "phone") } else { "◈" };
+            let icon_str = if path.trim_end_matches('/') == crate::state::VIRTUAL_DEVICES_PATH {
+                icon(t, "drive")
+            } else if path.trim_end_matches('/') == crate::state::VIRTUAL_STORAGE_PATH {
+                icon(t, "disk")
+            } else if is_adb {
+                icon(t, "phone")
+            } else {
+                "◈"
+            };
             ui.painter().text(
                 Pos2::new(x + icon_w / 2.0, y_center),
                 Align2::CENTER_CENTER,
@@ -501,6 +509,20 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
                 c.accent(),
             );
             x += icon_w;
+        }
+
+        if let Some(vlabel) = crate::state::virtual_location_label(&path) {
+            ui.painter().text(
+                Pos2::new(x + 6.0, y_center),
+                Align2::LEFT_CENTER,
+                vlabel,
+                FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                c.text_primary(),
+            );
+            if outer_resp.clicked() {
+                wants_edit = true;
+            }
+            return (outer_resp, wants_edit);
         }
 
         let is_adb_prefix = path.starts_with("adb://");
@@ -874,9 +896,16 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
     let sp = &t.spacing;
 
     let buf_id = ui.id().with("search_buf");
-    let mut buf: String = ui.ctx().data_mut(|d|
-        d.get_temp(buf_id).unwrap_or_else(|| state.search.query.clone())
-    );
+    let mut buf: String = if state.search.buf_sync_needed {
+        state.search.buf_sync_needed = false;
+        let synced = state.search.query.clone();
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, synced.clone()));
+        synced
+    } else {
+        ui.ctx().data_mut(|d|
+            d.get_temp(buf_id).unwrap_or_else(|| state.search.query.clone())
+        )
+    };
 
     let has_filters = state.search.has_custom_filters();
     let is_focused = state.search.is_focused;
@@ -942,11 +971,23 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                 );
                 if state.search.request_focus {
                     te_resp.request_focus();
+                    let end = egui::text::CCursor::new(buf.chars().count());
+                    let mut te_state = egui::TextEdit::load_state(ui.ctx(), te_resp.id).unwrap_or_default();
+                    te_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    te_state.store(ui.ctx(), te_resp.id);
                     state.search.request_focus = false;
                 }
                 state.search.is_focused = te_resp.has_focus();
 
                 if te_resp.changed() {
+                    if !state.search.recursive
+                        && !state.search.search_in_path
+                        && !state.search.include_trash
+                        && state.search.type_filter == crate::backend::fs_ops::SearchTypeFilter::All
+                        && !state.nav.current_path.starts_with("adb://")
+                    {
+                        state.search.query = buf.clone();
+                    }
                     state.pending_search_query = Some(buf.clone());
                     state.pending_search_changed = Some(std::time::Instant::now());
                 }

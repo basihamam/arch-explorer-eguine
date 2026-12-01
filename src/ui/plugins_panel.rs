@@ -40,12 +40,13 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<Bac
     let ph = 540.0_f32.min((screen.height() - 60.0).max(360.0));
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
+    let anim_t = super::anim_modal_progress(ctx);
     egui::Area::new(Id::new("plugins_backdrop"))
         .fixed_pos(screen.min)
         .order(Order::Background)
         .show(ctx, |ui| {
             ui.painter()
-                .rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+                .rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, (135.0 * anim_t).round() as u8));
             let r = ui.allocate_rect(screen, Sense::click());
             let click_pos = ctx.input(|i| i.pointer.interact_pos());
             if r.clicked() && click_pos.map(|p| !d_rect.contains(p) && p.y > 36.0).unwrap_or(false) {
@@ -68,7 +69,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<Bac
     let plugins_dir = plugins_root_dir();
 
     egui::Area::new(Id::new("plugins_panel_modal"))
-        .fixed_pos(d_rect.min)
+        .fixed_pos(d_rect.min + Vec2::new(0.0, (1.0 - anim_t) * 14.0))
         .order(Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame {

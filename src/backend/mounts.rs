@@ -1237,8 +1237,171 @@ fn run_cmd(args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(combined) } else { Err(combined) }
 }
 
+pub fn has_ntfs3g_tools() -> bool {
+    let check = |bin: &str| {
+        std::path::Path::new(&format!("/usr/bin/{}", bin)).exists()
+            || std::path::Path::new(&format!("/bin/{}", bin)).exists()
+            || Command::new("which").arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+    };
+    check("ntfsfix") || check("mount.ntfs-3g") || check("ntfs-3g")
+}
+
+pub fn is_ntfs_dirty_or_hibernated(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains("hiberfil")
+        || l.contains("hibernat")
+        || l.contains("hibernation_warning")
+        || l.contains("ntfs_needs_fix")
+        || l.contains("dirty")
+        || l.contains("ntfsfix")
+        || l.contains("unclean")
+        || l.contains("unsafe state")
+        || l.contains("windows cache")
+        || l.contains("$logfile")
+        || l.contains("refused to mount")
+}
+
 fn is_hibernation(s: &str) -> bool {
-    s.contains("hiberfil") || s.contains("hiberfile") || s.contains("hibernat")
+    is_ntfs_dirty_or_hibernated(s)
+}
+
+pub async fn repair_ntfs_and_mount(
+    device: String,
+    label: Option<String>,
+    password: Option<String>,
+) -> Result<MountResult, String> {
+    if !has_ntfs3g_tools() {
+        return Ok(MountResult {
+            success: false,
+            mount_point: String::new(),
+            message: "NTFS3G_MISSING".into(),
+        });
+    }
+    let eff_pw = password
+        .filter(|p| !p.is_empty())
+        .or_else(crate::backend::fs_ops::get_root_password);
+    if let Some(pw) = eff_pw {
+        match sudo_ntfsfix(&device, &pw) {
+            Ok(_) => {
+                crate::backend::fs_ops::set_root_password(pw.clone());
+                let res = mount_device(device.clone(), label.clone()).await?;
+                if res.success {
+                    return Ok(res);
+                }
+                return mount_ntfs_with_password(device, pw, label, None).await;
+            }
+            Err(e) if e == "WRONG_PASSWORD" => {
+                crate::backend::fs_ops::clear_root_password();
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: "WRONG_PASSWORD".into(),
+                });
+            }
+            Err(e) => {
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: format!("ntfsfix başarısız: {}", e.trim()),
+                });
+            }
+        }
+    }
+
+    match run_cmd(&["pkexec", "ntfsfix", "-d", &device]) {
+        Ok(_) => mount_device(device, label).await,
+        Err(e) => Ok(MountResult {
+            success: false,
+            mount_point: String::new(),
+            message: format!("PASSWORD_REQUIRED|ntfsfix -d için yetki gerekli: {}", e.trim()),
+        }),
+    }
+}
+
+pub async fn mount_ntfs_readonly(
+    device: String,
+    label: Option<String>,
+    password: Option<String>,
+) -> Result<MountResult, String> {
+    if let Some(mp) = get_mount_status(device.clone()) {
+        return Ok(MountResult {
+            success: true,
+            mount_point: mp.clone(),
+            message: format!("Zaten mounted (RO): {}", mp),
+        });
+    }
+    let mp_dir = make_mount_point(&device, label.as_deref().unwrap_or(""));
+
+    // 1) pkexec mount -o ro
+    let sh_ro = format!(
+        "mkdir -p '{}' && mount -o ro '{}' '{}'",
+        mp_dir.replace('\'', "'\\''"),
+        device.replace('\'', "'\\''"),
+        mp_dir.replace('\'', "'\\''")
+    );
+    if run_cmd(&["pkexec", "sh", "-c", &sh_ro]).is_ok() {
+        return Ok(MountResult {
+            success: true,
+            mount_point: mp_dir.clone(),
+            message: format!("Salt-okunur bağlandı: {}", mp_dir),
+        });
+    }
+
+    // 2) sudo mount -o ro
+    let eff_pw = password
+        .filter(|p| !p.is_empty())
+        .or_else(crate::backend::fs_ops::get_root_password);
+    if let Some(pw) = eff_pw {
+        match sudo_mkdir(&mp_dir, &pw) {
+            Ok(_) => {}
+            Err(e) if e == "WRONG_PASSWORD" => {
+                crate::backend::fs_ops::clear_root_password();
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: "WRONG_PASSWORD".into(),
+                });
+            }
+            Err(e) => {
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: e,
+                });
+            }
+        }
+        match sudo_run_cmd(&["mount", "-o", "ro", &device, &mp_dir], &pw) {
+            Ok(_) => {
+                crate::backend::fs_ops::set_root_password(pw);
+                return Ok(MountResult {
+                    success: true,
+                    mount_point: mp_dir.clone(),
+                    message: format!("Salt-okunur bağlandı: {}", mp_dir),
+                });
+            }
+            Err(e) if e == "WRONG_PASSWORD" => {
+                crate::backend::fs_ops::clear_root_password();
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: "WRONG_PASSWORD".into(),
+                });
+            }
+            Err(e) => {
+                return Ok(MountResult {
+                    success: false,
+                    mount_point: String::new(),
+                    message: e,
+                });
+            }
+        }
+    }
+
+    Ok(MountResult {
+        success: false,
+        mount_point: String::new(),
+        message: "PASSWORD_REQUIRED|Salt-okunur bağlama için yönetici şifresi gerekli".into(),
+    })
 }
 
 fn is_wrong_password(s: &str) -> bool {

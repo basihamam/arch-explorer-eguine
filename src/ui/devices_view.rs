@@ -328,7 +328,7 @@ fn drive_card(
 
     // Tıklama — içine gir
     if !ejected_click && (resp.double_clicked() || resp.clicked()) {
-        state.panels.close();
+        state.panels.close_modal_or_canvas();
         state.navigate(drive.mount_point.clone());
     }
 
@@ -436,7 +436,7 @@ fn unmounted_card(
             FontId::new(t.typography.size_xs, FontFamily::Proportional), btn_color);
 
         if btn_resp.clicked() || resp.clicked() || resp.double_clicked() {
-            state.panels.open_mount();
+            crate::ui::sidebar::trigger_direct_mount_and_open(state, dev, tx);
         }
     }
     resp.context_menu(|ui| {
@@ -562,7 +562,7 @@ fn adb_card(
 
     if resp.clicked() || resp.double_clicked() {
         if adb_dev.is_authorized {
-            state.panels.close();
+            state.panels.close_modal_or_canvas();
             state.navigate(target_path);
         } else {
             state.notify.warning("Lütfen telefondan USB Hata Ayıklama iznini onaylayın!".to_string());

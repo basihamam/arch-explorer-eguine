@@ -1760,7 +1760,7 @@ mod tests {
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Comma, Modifiers::CTRL);
         assert_eq!(state.panels.active, ActivePanel::Settings);
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
-        assert_eq!(state.panels.active, ActivePanel::None);
+        assert_ne!(state.panels.active, ActivePanel::Settings);
 
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F, Modifiers::CTRL);
         assert!(state.search.active);
@@ -1825,7 +1825,7 @@ mod tests {
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::F2, Modifiers::NONE);
         assert_eq!(state.panels.active, ActivePanel::BulkRename);
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
-        assert_eq!(state.panels.active, ActivePanel::None);
+        assert_ne!(state.panels.active, ActivePanel::BulkRename);
 
         // 5. F2 on single file + Enter commit rename + F2 Escape cancel
         let new_file_str = dir_a.join("New File.txt").to_string_lossy().to_string();
@@ -1932,7 +1932,7 @@ mod tests {
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
         assert_eq!(state.nav.current_path, base_dir, "Enter while modal open must not open folder");
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Escape, Modifiers::NONE);
-        assert_eq!(state.panels.active, ActivePanel::None);
+        assert_ne!(state.panels.active, ActivePanel::Settings);
 
         // 4. Enter with nothing blocking DOES open selected folder
         send_key(&ctx, &mut state, &tx, &mut last_paste, &mut last_ctrl, Key::Enter, Modifiers::NONE);
@@ -2213,12 +2213,15 @@ mod tests {
         click_at(&ctx, &mut state, Pos2::new(1030.0, 62.0), 2.7);
         assert_eq!(state.view_mode, ViewMode::Grid, "Toolbar Grid button must switch to Grid view");
 
-        // Önceki panel kapatıldığı için başlangıç None: ilk tık Preview açar, ikinci tık kapatır
-        assert_eq!(state.panels.active, ActivePanel::None);
+        // Önceki modallar (Settings/Commands/Mount/Network) Preview'i kapatmaz:
+        // ilk Toolbar Preview tıkı açık Preview'i kapatır, ikinci tık tekrar açar!
+        assert!(state.panels.is_preview_open(), "Modal açılıp kapanınca Preview açık kalmalı");
         click_at(&ctx, &mut state, Pos2::new(1250.0, 62.0), 2.9);
-        assert_eq!(state.panels.active, ActivePanel::Preview, "Toolbar Preview button must toggle preview on");
+        assert!(!state.panels.is_preview_open(), "Toolbar Preview button must toggle preview off");
+        assert_eq!(state.panels.active, ActivePanel::None);
         click_at(&ctx, &mut state, Pos2::new(1250.0, 62.0), 2.95);
-        assert_eq!(state.panels.active, ActivePanel::None, "Toolbar Preview button second click must toggle preview off");
+        assert!(state.panels.is_preview_open(), "Toolbar Preview button second click must toggle preview on");
+        assert_eq!(state.panels.active, ActivePanel::Preview);
 
         // 3. Context Menu render & click Copy Path
         let sample_entry = state.dir.entries[0].clone();
@@ -2550,7 +2553,7 @@ mod tests {
         let mut r_esc = RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() };
         r_esc.events.push(Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
         let _ = ctx.run(r_esc, |ctx| { crate::ui::settings::render(ctx, &active_theme, &mut state, &mut engine); });
-        assert_eq!(state.panels.active, ActivePanel::None, "Settings Escape must close Settings");
+        assert_ne!(state.panels.active, ActivePanel::Settings, "Settings Escape must close Settings");
 
         // 2. Properties panel render on read-only file 07_
         let readonly_file = format!("{}/07_Yetki_ve_Guvenlik_Testi/salt_okunur_dosya.txt", TEST_ALANI);
@@ -3877,7 +3880,7 @@ mod tests {
             cancelled: false,
         });
 
-        for tab in [StorageTab::Tree, StorageTab::Duplicates, StorageTab::Cleanup] {
+        for tab in [StorageTab::Disks, StorageTab::Tree, StorageTab::Duplicates, StorageTab::Cleanup] {
             st.storage_view.tab = tab;
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 760.0))),
@@ -4028,5 +4031,299 @@ mod tests {
         });
         assert_eq!(st.panels.active, ActivePanel::CommandPalette, "Ctrl+Shift+P CommandPalette açmalı!");
         assert!(!st.dual_pane, "Ctrl+Shift+P Ctrl+P Dual Pane'i tetiklememeli!");
+    }
+
+    #[test]
+    fn test_68_sticky_preview_persists_across_dialogs_and_bookmarks() {
+        use crate::state::{ActivePanel, AppState, PreviewBehaviorMode};
+
+        let mut st = AppState::new();
+        st.preview_mode = PreviewBehaviorMode::AlwaysOpen;
+        st.panels.open_preview();
+        assert!(st.panels.is_preview_open());
+        assert_eq!(st.panels.active, ActivePanel::Preview);
+
+        // Disks (Mount) aç-kapa → Preview açık kalmalı!
+        st.panels.open_mount();
+        assert_eq!(st.panels.active, ActivePanel::Mount);
+        assert!(st.panels.is_preview_open());
+        st.panels.close_modal_or_canvas();
+        assert_eq!(st.panels.active, ActivePanel::Preview);
+
+        // Plugins aç-kapa → Preview açık kalmalı!
+        st.panels.open_plugins();
+        assert_eq!(st.panels.active, ActivePanel::Plugins);
+        assert!(st.panels.is_preview_open());
+        st.panels.close();
+        assert_eq!(st.panels.active, ActivePanel::Preview);
+
+        // Bookmark / klasör geçişi → Preview kapanmamalı!
+        st.panels.close_modal_or_canvas();
+        st.navigate("/tmp".to_string());
+        assert!(st.panels.is_preview_open());
+        assert_eq!(st.panels.active, ActivePanel::Preview);
+
+        // Yalnızca açıkça close_preview() (F3 / X) kapatmalı
+        st.panels.close_preview();
+        assert!(!st.panels.is_preview_open());
+        assert_eq!(st.panels.active, ActivePanel::None);
+    }
+
+    #[test]
+    fn test_69_kasane_teto_external_theme_pack_loads() {
+        let _guard = ThemeCfgGuard::acquire();
+        let avail = crate::theme::list_available_themes();
+        assert!(
+            avail.iter().any(|n| n.id.eq_ignore_ascii_case("kasane-teto") || n.name.eq_ignore_ascii_case("Kasane Teto")),
+            "kasane-teto harici tema paketi ~/.config/arch-explorer/themes içinde bulunmalı"
+        );
+        let (theme, watches) = crate::theme::load_theme_with_watches("kasane-teto")
+            .expect("kasane-teto teması yüklenebilmeli");
+        assert_eq!(theme.meta.name, "Kasane Teto");
+        assert_eq!(theme.colors.accent.to_lowercase(), "#ff2e55");
+        assert!(!theme.assets.mascot_gif.is_empty());
+        assert!(theme.assets.mascot_gif.contains("teto_chibi.gif"));
+        assert!(theme.effects.sidebar_backdrop_opacity > 0.1);
+        assert!(theme.effects.preview_backdrop_opacity > 0.1);
+        assert!(theme.effects.text_shadow_enabled);
+        assert!(theme.sidebar.show_tags);
+        assert!(!watches.is_empty(), "kasane-teto SCSS/Lua izleme yolları yüklenmeli");
+    }
+
+    #[test]
+    fn test_70_folder_type_ahead_search_and_ranking() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::AppState;
+
+        let make_entry = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            is_symlink: false,
+            size: if is_dir { 0 } else { 10 },
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: if is_dir { "rwxr-xr-x".into() } else { "rw-r--r--".into() },
+            mime_type: if is_dir { "inode/directory".into() } else { "text/plain".into() },
+            extension: if is_dir { String::new() } else { "txt".into() },
+            hidden: false,
+            is_executable: false,
+        };
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.panels.close_preview();
+        st.navigate("/tmp".to_string());
+        st.dir.entries = std::sync::Arc::new(vec![
+            make_entry("arka.txt", "/tmp/arka.txt", false),
+            make_entry("kalem.txt", "/tmp/kalem.txt", false),
+            make_entry("kasa", "/tmp/kasa", true),
+        ]);
+
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let raw_text = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0))),
+            events: vec![egui::Event::Text("k".to_string())],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_text, |ctx| {
+            crate::app::ArchExplorer::handle_shortcuts_for_window(
+                &mut st,
+                &tx,
+                &mut last_paste,
+                &mut last_ctrl,
+                ctx,
+            );
+        });
+        assert!(st.search.active, "Klasörde harfe basınca arama kutusu açılmalı");
+        assert!(!st.search.recursive, "Doğrudan harf arama aktif klasör kapsamıyla başlamalı");
+        assert_eq!(st.search.query, "k");
+        assert!(st.search.request_focus);
+        assert!(st.search.buf_sync_needed);
+
+        let vis = st.dir.visible_entries(&st.search.query);
+        assert_eq!(vis.len(), 3);
+        assert_eq!(vis[0].name, "kasa", "'k' önekiyle başlayan klasör ilk sırada gelmeli");
+        assert_eq!(vis[1].name, "kalem.txt", "'k' önekiyle başlayan dosya alt dize eşleşmesinden önce gelmeli");
+        assert_eq!(vis[2].name, "arka.txt");
+    }
+
+    #[test]
+    fn test_71_virtual_history_devices_and_storage_back_forward() {
+        use crate::state::{ActivePanel, AppState, VIRTUAL_DEVICES_PATH, VIRTUAL_STORAGE_PATH};
+
+        let mut st = AppState::new();
+        st.panels.close_preview();
+        st.navigate("/tmp".to_string());
+        assert_eq!(st.nav.current_path, "/tmp");
+
+        st.open_devices_page();
+        assert_eq!(st.nav.current_path, VIRTUAL_DEVICES_PATH);
+        assert_eq!(st.panels.active, ActivePanel::DevicesView);
+
+        st.open_storage_page(Some("/tmp".to_string()));
+        assert_eq!(st.nav.current_path, VIRTUAL_STORAGE_PATH);
+        assert_eq!(st.panels.active, ActivePanel::StorageView);
+        assert_eq!(st.storage_view.scope_path, "/tmp");
+
+        st.go_back();
+        assert_eq!(st.nav.current_path, VIRTUAL_DEVICES_PATH);
+        assert_eq!(st.panels.active, ActivePanel::DevicesView);
+
+        st.go_back();
+        assert_eq!(st.nav.current_path, "/tmp");
+        assert_eq!(st.panels.active, ActivePanel::None);
+
+        st.go_forward();
+        assert_eq!(st.nav.current_path, VIRTUAL_DEVICES_PATH);
+        assert_eq!(st.panels.active, ActivePanel::DevicesView);
+
+        st.go_forward();
+        assert_eq!(st.nav.current_path, VIRTUAL_STORAGE_PATH);
+        assert_eq!(st.panels.active, ActivePanel::StorageView);
+    }
+
+    #[test]
+    fn test_72_direct_bookmark_mount_match_and_ntfs_detection() {
+        use crate::backend::mounts::{is_ntfs_dirty_or_hibernated, BlockDevice};
+        use crate::state::{AppState, NtfsFixDialogState};
+
+        let devs = vec![BlockDevice {
+            name: "nvme0n1p2".into(),
+            device: "/dev/nvme0n1p2".into(),
+            size: "256 GB".into(),
+            fs_type: "ntfs".into(),
+            label: "Win11".into(),
+            model: "NVMe".into(),
+            part_label: "Basic data".into(),
+            is_system: false,
+            mount_point: None,
+            is_mounted: false,
+            is_windows: true,
+            uuid: "1234".into(),
+            is_removable: false,
+        }];
+        let matched = crate::ui::sidebar::find_matching_unmounted_device(&devs, "/run/media/aiuser/Win11", "Win11");
+        assert!(matched.is_some(), "Bağlı olmayan disk bookmark'ı eşleşmeli");
+        assert_eq!(matched.unwrap().device, "/dev/nvme0n1p2");
+
+        assert!(is_ntfs_dirty_or_hibernated("HIBERNATION_WARNING"));
+        assert!(is_ntfs_dirty_or_hibernated("Volume is dirty, please run ntfsfix"));
+        assert!(is_ntfs_dirty_or_hibernated("Metadata kept in Windows cache, refused to mount"));
+        assert!(!is_ntfs_dirty_or_hibernated("Mounted OK"));
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.ntfs_fix_dialog = Some(NtfsFixDialogState {
+            device: "/dev/nvme0n1p2".into(),
+            label: "Win11".into(),
+            reason: "Windows cache dirty".into(),
+            has_ntfsfix: true,
+            password_buf: String::new(),
+            show_password: false,
+            needs_password: false,
+            error: None,
+            busy: false,
+            auto_open: true,
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            crate::ui::mount_panel::render_ntfs_fix_dialog(ctx, &theme, &mut st, &tx);
+        });
+        assert!(st.ntfs_fix_dialog.is_some());
+    }
+
+    #[test]
+    fn test_73_storage_disk_management_manual_scan_and_semantic_colors() {
+        use crate::backend::disk_tools::{PartitionInfo, PhysicalDiskInfo};
+        use crate::state::{AppState, StorageTab};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+
+        // Açılışta Disks sekmesi gelmeli ve Tree/Cleanup zoraki otomatik tarama başlatmamalı!
+        assert_eq!(st.storage_view.tab, StorageTab::Disks);
+        st.storage_view.scope_path = "/tmp".to_string();
+        st.storage_view.disks_loaded_once = true;
+        st.storage_view.physical_disks = vec![PhysicalDiskInfo {
+            name: "nvme0n1".into(),
+            device: "/dev/nvme0n1".into(),
+            model: "Test NVMe".into(),
+            transport: "NVME".into(),
+            part_table: "GPT".into(),
+            size_bytes: 500_000_000_000,
+            removable: false,
+            partitions: vec![
+                PartitionInfo {
+                    name: "nvme0n1p1".into(),
+                    device: "/dev/nvme0n1p1".into(),
+                    parent_disk: "nvme0n1".into(),
+                    size_bytes: 200_000_000_000,
+                    used_bytes: 60_000_000_000,
+                    avail_bytes: 140_000_000_000,
+                    used_pct: 0.30,
+                    fs_type: "ext4".into(),
+                    label: "Data".into(),
+                    mount_point: "/mnt/data".into(),
+                    ..Default::default()
+                },
+                PartitionInfo {
+                    name: "nvme0n1p2".into(),
+                    device: "/dev/nvme0n1p2".into(),
+                    parent_disk: "nvme0n1".into(),
+                    size_bytes: 200_000_000_000,
+                    used_bytes: 188_000_000_000,
+                    avail_bytes: 12_000_000_000,
+                    used_pct: 0.94,
+                    fs_type: "ntfs".into(),
+                    label: "Games".into(),
+                    mount_point: String::new(),
+                    ..Default::default()
+                },
+            ],
+            unallocated_bytes: 100_000_000_000,
+        }];
+
+        for tab in [StorageTab::Disks, StorageTab::Tree, StorageTab::Cleanup] {
+            st.storage_view.tab = tab;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1150.0, 760.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::storage_view::render(ui, &theme, &mut st, &tx);
+                });
+            });
+        }
+        assert!(!st.storage_view.tree_scanning, "Tree açılışta zoraki tarama başlatmamalı");
+        assert!(!st.storage_view.clean_scanning, "Cleanup açılışta zoraki tarama başlatmamalı");
+
+        assert_eq!(
+            crate::ui::storage_view::semantic_health_color(&theme, 0.20, 0.72, 0.88, false),
+            theme.colors.success()
+        );
+        assert_eq!(
+            crate::ui::storage_view::semantic_health_color(&theme, 0.55, 0.72, 0.88, false),
+            theme.colors.info()
+        );
+        assert_eq!(
+            crate::ui::storage_view::semantic_health_color(&theme, 0.78, 0.72, 0.88, false),
+            theme.colors.warning()
+        );
+        assert_eq!(
+            crate::ui::storage_view::semantic_health_color(&theme, 0.95, 0.72, 0.88, false),
+            theme.colors.danger()
+        );
     }
 }
