@@ -48,7 +48,7 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
             ViewMode::Grid    => grid_view(ui, t, state, &entries, pane_tag),
             ViewMode::List    => list_view(ui, t, state, &entries, pane_tag),
             ViewMode::Compact => compact_view(ui, t, state, &entries, pane_tag),
-            ViewMode::Columns => list_view(ui, t, state, &entries, pane_tag), // TODO
+            ViewMode::Columns => super::columns_view::render(ui, t, state, &entries, pane_tag),
         }
 
         // Cancel drag if mouse was released outside any target
@@ -1212,6 +1212,7 @@ fn masonry_grid_item(
         if has_badge {
             draw_masonry_badges(ui, &painter, c, &state.du_sizes, entry, rect, max_text_w, badge_font);
         }
+        draw_entry_tag_badges(&painter, t, &entry.path, rect.min + Vec2::new(6.0, 6.0));
     }
 
     if !state.drag.dragging && !is_renaming && resp.hovered() && is_hovered_on_item {
@@ -1622,6 +1623,7 @@ fn grid_item(
                 Color32::from_rgb(15, 15, 20),
             );
         }
+        draw_entry_tag_badges(&painter, t, &entry.path, rect.min + Vec2::new(6.0, 6.0));
     }
 
     if !state.drag.dragging && !is_renaming && resp.hovered() && is_hovered_on_item {
@@ -2096,7 +2098,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                         );
                     }
 
-                    // Git status badge
+                    // Git status badge & File Color Tag / Star
                     if let Some((b_str, b_col)) = git_badge_for(state, entry) {
                         let badge_x = rect.min.x + layout.name_x_end - 12.0;
                         let b_rect = Rect::from_center_size(
@@ -2112,6 +2114,12 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             Color32::from_rgb(15, 15, 20),
                         );
                     }
+                    draw_entry_tag_badges(
+                        ui.painter(),
+                        t,
+                        &entry.path,
+                        Pos2::new(rect.min.x + layout.name_x_end - 32.0, rect.min.y + row_h / 2.0 - 5.0),
+                    );
 
                     // Dynamically position & STRICTLY CLIP every metadata column so texts never overlap:
                     draw_list_metadata_columns(
@@ -4027,6 +4035,29 @@ fn ensure_list_thumbnail(ui: &mut Ui, path: &str, max_lru: usize) -> Option<egui
     None
 }
 
+pub(crate) fn draw_entry_tag_badges(painter: &Painter, t: &AexTheme, path: &str, pos: Pos2) {
+    let Some(meta) = crate::backend::file_tags::get_tag(path) else {
+        return;
+    };
+    let mut x = pos.x;
+    if let Some(ref color_name) = meta.color_tag {
+        let dot_col = t.colors.tag_color_by_name(color_name);
+        let cpos = Pos2::new(x + 5.0, pos.y + 5.0);
+        painter.circle_filled(cpos, 4.5, dot_col);
+        painter.circle_stroke(cpos, 4.5, Stroke::new(1.0_f32, Color32::from_black_alpha(150)));
+        x += 12.0;
+    }
+    if meta.starred {
+        painter.text(
+            Pos2::new(x + 5.0, pos.y + 5.0),
+            Align2::CENTER_CENTER,
+            "★",
+            FontId::proportional(11.0),
+            t.colors.warning(),
+        );
+    }
+}
+
 fn draw_grid_thumbnail(
     ui: &mut Ui,
     _t: &AexTheme,
@@ -4038,8 +4069,6 @@ fn draw_grid_thumbnail(
     is_cut: bool,
     opacity: f32,
 ) -> bool {
-
-
     let ext      = entry.extension.to_lowercase();
     let is_gif   = ext == "gif";
     let is_media = matches!(ext.as_str(),
@@ -4047,14 +4076,55 @@ fn draw_grid_thumbnail(
         |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"
         |"mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
 
-    if !is_media || entry.is_dir { return false; }
+    // Harici SCSS/Lua tema `folder-cover: true` açtıysa klasör içinde folder.jpg/cover.png varsa minyatür kapak göster
+    let effective_target = if entry.is_dir {
+        if !_t.effects.folder_cover_enabled {
+            return false;
+        }
+        let cov_id = egui::Id::new(format!("folder_cover_path_{}", entry.path));
+        let cached: Option<Option<String>> = ui.ctx().data_mut(|d| d.get_temp(cov_id));
+        match cached {
+            Some(Some(p)) => p,
+            Some(None) => return false,
+            None => {
+                let req_id = egui::Id::new(format!("folder_cover_req_{}", entry.path));
+                let asking: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
+                if !asking && !crate::backend::du_cache::is_virtual_or_protected_dir(&entry.path) {
+                    ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+                    let dir_c = entry.path.clone();
+                    let ctx_c = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let found = ["folder.jpg", "folder.png", "folder.webp", "cover.jpg", "cover.png", ".folder.png"]
+                            .iter()
+                            .map(|name| std::path::Path::new(&dir_c).join(name))
+                            .find(|p| p.is_file())
+                            .map(|p| p.to_string_lossy().to_string());
+                        ctx_c.data_mut(|d| d.insert_temp(cov_id, found));
+                        ctx_c.request_repaint();
+                    });
+                }
+                return false;
+            }
+        }
+    } else {
+        if !is_media {
+            return false;
+        }
+        entry.path.clone()
+    };
 
     let icon_area_h = (item_h * 0.52).round();
     let max_thumb_w = (item_w - 12.0).max(24.0);
     let max_thumb_h = (icon_area_h - 6.0).max(24.0);
     let thumb_center = Pos2::new(rect.center().x, rect.min.y + 3.0 + max_thumb_h / 2.0);
-    let tint = Color32::from_rgba_unmultiplied(255, 255, 255,
-        if is_cut { 102 } else { (255.0 * opacity) as u8 });
+    let tint_alpha = if is_cut {
+        102
+    } else if entry.is_dir {
+        (255.0 * opacity * _t.effects.folder_cover_opacity.clamp(0.1, 1.0)) as u8
+    } else {
+        (255.0 * opacity) as u8
+    };
+    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, tint_alpha);
 
     // ── GIF: animated frames (unbounded when enabled in Performance Settings) ─
     let animate_gifs: bool = ui.ctx().data_mut(|d| {
@@ -4162,7 +4232,7 @@ fn draw_grid_thumbnail(
     }
 
     // ── Static image: disk-cached thumbnail ──────────────────────────────
-    let cache_key = format!("thumb_{}_{}_{}", entry.path, thumb_q.suffix(), root_epoch);
+    let cache_key = format!("thumb_{}_{}_{}", effective_target, thumb_q.suffix(), root_epoch);
     let thumb_id  = egui::Id::new(&cache_key);
     let handle: Option<egui::TextureHandle> =
         ui.ctx().data_mut(|d| d.get_temp(thumb_id));
@@ -4184,10 +4254,10 @@ fn draw_grid_thumbnail(
     }
 
     // Load from disk or generate in background
-    let req_id = egui::Id::new(format!("treq_{}_{}_{}", entry.path, thumb_q.suffix(), root_epoch));
+    let req_id = egui::Id::new(format!("treq_{}_{}_{}", effective_target, thumb_q.suffix(), root_epoch));
     let loading: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
     if !loading {
-        let path_c = entry.path.clone();
+        let path_c = effective_target.clone();
         let ctx_c  = ui.ctx().clone();
         let key    = cache_key.clone();
         let spawned = crate::backend::thumbnails::try_spawn_worker(move || {

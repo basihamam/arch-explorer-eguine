@@ -2,6 +2,7 @@
 pub mod sidebar;
 pub mod toolbar;
 pub mod file_grid;
+pub mod columns_view;
 pub mod context_menu;
 pub mod tab_bar;
 pub mod titlebar;
@@ -12,7 +13,10 @@ pub mod settings;
 pub mod bulk_rename;
 pub mod notifications;
 pub mod devices_view;
+pub mod storage_view;
 pub mod commands_panel;
+pub mod plugins_panel;
+pub mod quick_overlays;
 pub mod properties;
 pub mod network;
 pub mod open_with;
@@ -68,6 +72,9 @@ pub fn icon(t: &AexTheme, name: &str) -> &'static str {
             "list"         => "\u{f03a}",
             "grid"         => "\u{f00a}",
             "compact"      => "\u{f00b}",
+            "columns"      => "\u{f0db}",
+            "chart"        => "\u{f200}",
+            "compare"      => "\u{f0ec}",
             "more" | "dots" => "\u{f142}",
             "visible"      => "\u{f06e}",
             "hidden"       => "\u{f070}",
@@ -132,11 +139,17 @@ pub fn icon(t: &AexTheme, name: &str) -> &'static str {
             "rename"       => "✏",
             "check" | "success" => "✓",
             "compact"      => "📑",
+            "columns"      => "▥",
+            "chart"        => "◔",
+            "compare"      => "⇄",
             "more" | "dots" => "⋮",
             _              => "📄", // dog-eared paper
         },
         IconStyle::Minimal => match name {
             "compact"     => "[C]",
+            "columns"     => "[M]",
+            "chart"       => "[%]",
+            "compare"     => "[=]",
             "more" | "dots" => "[:]",
             "folder"      => "[D]",
             "folder_open" => "[O]",

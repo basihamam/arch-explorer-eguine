@@ -96,6 +96,14 @@ pub enum BackendMsg {
         message: String,
         progress: f32,
     },
+    // Depolama analiz / duplicate / temizlik sonucu
+    StorageMsg(crate::backend::storage_cleaner::StorageAsyncResult),
+    // Harici eklenti çalıştırma sonucu
+    PluginDone {
+        name: String,
+        success: bool,
+        output: String,
+    },
 }
 
 static UI_HEARTBEAT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1409,6 +1417,12 @@ impl ArchExplorer {
                     self.state.refresh();
                     self.load_current_directory();
                 }
+                BackendMsg::StorageMsg(res) => {
+                    crate::ui::storage_view::apply_async_result(&mut self.state, res);
+                }
+                BackendMsg::PluginDone { name, success, output } => {
+                    apply_plugin_done(&mut self.state, name, success, output);
+                }
             }
         }
     }
@@ -1720,8 +1734,34 @@ impl ArchExplorer {
                 sw.state.refresh();
                 Self::load_directory_for(&mut sw.state, &sw.tx);
             }
+            BackendMsg::StorageMsg(res) => {
+                crate::ui::storage_view::apply_async_result(&mut sw.state, res);
+            }
+            BackendMsg::PluginDone { name, success, output } => {
+                apply_plugin_done(&mut sw.state, name, success, output);
+            }
         }
     }
+}
+
+fn apply_plugin_done(state: &mut AppState, name: String, success: bool, output: String) {
+    let first_line = output.trim().lines().next().unwrap_or("").trim().to_string();
+    if success {
+        if first_line.is_empty() {
+            state.notify.success(format!("Eklenti tamamlandı: {}", name));
+        } else {
+            state.notify.success(format!("{}: {}", name, first_line));
+        }
+        state.needs_reload = true;
+    } else {
+        let msg = if first_line.is_empty() {
+            format!("Eklenti başarısız: {}", name)
+        } else {
+            format!("{} hata: {}", name, first_line)
+        };
+        state.notify.error(msg);
+    }
+    state.plugin_last_output = Some((name, success, output));
 }
 
 impl eframe::App for ArchExplorer {
@@ -2309,6 +2349,16 @@ impl ArchExplorer {
                 state.go_up();
             }
 
+            // Ctrl+Shift+P — Komut Paleti (Command Palette)
+            if chord(Key::P, true, true, false) && !term_typing {
+                if !ctrl_held { *last_ctrl_time = None; }
+                if state.panels.active == crate::state::ActivePanel::CommandPalette {
+                    state.panels.close();
+                } else {
+                    state.panels.open_command_palette();
+                }
+            }
+
             // Ctrl+P — Dual Pane toggle
             if chord(Key::P, true, false, false) {
                 if !ctrl_held { *last_ctrl_time = None; }
@@ -2473,7 +2523,7 @@ impl ArchExplorer {
                 state.selection.select_all(&entries);
             }
 
-            // View modes: Ctrl+1 (Grid), Ctrl+2 (List), Ctrl+3 (Compact)
+            // View modes: Ctrl+1 (Grid), Ctrl+2 (List), Ctrl+3 (Compact), Ctrl+4 (Miller Columns)
             if !text_input_active && !any_dialog_open {
                 if chord(Key::Num1, true, false, false) {
                     if !ctrl_held { *last_ctrl_time = None; }
@@ -2486,6 +2536,31 @@ impl ArchExplorer {
                 if chord(Key::Num3, true, false, false) {
                     if !ctrl_held { *last_ctrl_time = None; }
                     state.set_view_mode_for_current_dir(crate::state::ViewMode::Compact);
+                }
+                if chord(Key::Num4, true, false, false) {
+                    if !ctrl_held { *last_ctrl_time = None; }
+                    state.set_view_mode_for_current_dir(crate::state::ViewMode::Columns);
+                }
+            }
+
+            // Miller Columns yatay sütun gezinmesi (Sol = üst dizin, Sağ = seçili klasöre gir)
+            if state.view_mode == crate::state::ViewMode::Columns
+                && !text_input_active
+                && !any_dialog_open
+                && !state.media_player.is_playing
+                && !state.media_player.is_paused
+                && !i.modifiers.alt
+                && !i.modifiers.ctrl
+            {
+                if i.key_pressed(Key::ArrowLeft) {
+                    state.go_up();
+                } else if i.key_pressed(Key::ArrowRight) {
+                    let sel = state.selected_paths();
+                    if sel.len() == 1 {
+                        if let Some(entry) = state.dir.entries.iter().find(|e| e.path == sel[0] && e.is_dir) {
+                            state.navigate(entry.path.clone());
+                        }
+                    }
                 }
             }
 
@@ -2562,6 +2637,17 @@ impl ArchExplorer {
                 }
                 if i.key_pressed(Key::Space) {
                     state.media_player.toggle_pause();
+                }
+            } else if i.key_pressed(Key::Space) && !text_input_active {
+                if matches!(state.panels.active, crate::state::ActivePanel::QuickLook(_)) {
+                    state.media_player.stop();
+                    state.panels.close();
+                } else if !any_dialog_open && state.panels.context_menu.is_none() {
+                    let target = state.selection.last_clicked.clone()
+                        .or_else(|| state.selected_paths().into_iter().next());
+                    if let Some(p) = target {
+                        state.panels.open_quick_look(p);
+                    }
                 }
             }
 
@@ -3140,16 +3226,22 @@ impl ArchExplorer {
                     // ── Single Pane (normal) ─────────────────────────────────
                     crate::ui::toolbar::render(ui, t, state);
                     ui.add_space(t.spacing.sm);
-                    if state.panels.active == crate::state::ActivePanel::DevicesView {
-                        crate::ui::devices_view::render(ui, t, state, tx);
-                    } else {
-                        let single_tag = format!("{}_single", window_tag);
-                        crate::ui::file_grid::render_tagged(ui, t, state, &single_tag);
+                    match state.panels.active {
+                        crate::state::ActivePanel::DevicesView => {
+                            crate::ui::devices_view::render(ui, t, state, tx);
+                        }
+                        crate::state::ActivePanel::StorageView => {
+                            crate::ui::storage_view::render(ui, t, state, tx);
+                        }
+                        _ => {
+                            let single_tag = format!("{}_single", window_tag);
+                            crate::ui::file_grid::render_tagged(ui, t, state, &single_tag);
+                        }
                     }
                 }
             });
 
-            if state.panels.active != crate::state::ActivePanel::DevicesView {
+            if !state.panels.active.is_canvas_view() {
                 crate::ui::theme_assets::render_corner_mascot(ui, t, panel_rect, state.perf_settings.animate_grid_gifs);
             }
         });
@@ -3190,6 +3282,18 @@ impl ArchExplorer {
             }
             crate::state::ActivePanel::Commands => {
                 crate::ui::commands_panel::render(ctx, t, state);
+            }
+            crate::state::ActivePanel::Plugins => {
+                crate::ui::plugins_panel::render(ctx, t, state, tx);
+            }
+            crate::state::ActivePanel::QuickLook(path) => {
+                crate::ui::quick_overlays::render_quick_look(ctx, t, state, &path, tx);
+            }
+            crate::state::ActivePanel::Diff(left, right) => {
+                crate::ui::quick_overlays::render_diff_overlay(ctx, t, state, &left, &right);
+            }
+            crate::state::ActivePanel::CommandPalette => {
+                crate::ui::quick_overlays::render_command_palette(ctx, t, state, theme_engine, tx);
             }
             _ => {}
         }
@@ -3648,10 +3752,16 @@ pub(crate) fn render_active_pane(
     pane_tag: &str,
     tx: &std::sync::mpsc::Sender<BackendMsg>,
 ) {
-    if state.panels.active == crate::state::ActivePanel::DevicesView {
-        crate::ui::devices_view::render(ui, t, state, tx);
-    } else {
-        crate::ui::file_grid::render_tagged(ui, t, state, pane_tag);
+    match state.panels.active {
+        crate::state::ActivePanel::DevicesView => {
+            crate::ui::devices_view::render(ui, t, state, tx);
+        }
+        crate::state::ActivePanel::StorageView => {
+            crate::ui::storage_view::render(ui, t, state, tx);
+        }
+        _ => {
+            crate::ui::file_grid::render_tagged(ui, t, state, pane_tag);
+        }
     }
 }
 
@@ -3665,6 +3775,8 @@ pub(crate) fn render_inactive_pane(
 ) {
     if snap.is_devices_view {
         crate::ui::devices_view::render(ui, t, state, tx);
+    } else if snap.is_storage_view {
+        crate::ui::storage_view::render(ui, t, state, tx);
     } else {
         crate::ui::file_grid::render_snapshot_styled(
             ui,

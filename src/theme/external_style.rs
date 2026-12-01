@@ -259,6 +259,50 @@ fn apply_property(theme: &mut AexTheme, section: &str, key_raw: &str, val_raw: &
         ("card", "glow-opacity") | ("file-card", "glow-opacity") | (_, "card-glow-opacity") => {
             if let Some(v) = parse_f32_token(&cleaned) { theme.assets.card_glow_opacity = v.clamp(0.0, 1.0); }
         }
+
+        // Kullanıcı Teması (SCSS/Lua) Okunabilirlik & Klasör Etiketi Kancaları
+        ("sidebar", "backdrop") | ("sidebar", "backdrop-opacity")
+        | (_, "sidebar-backdrop") | (_, "sidebar-backdrop-opacity") => {
+            if let Some(v) = parse_f32_token(&cleaned) {
+                theme.effects.sidebar_backdrop_opacity = v.clamp(0.0, 1.0);
+            } else if let Some(b) = parse_bool_token(&cleaned) {
+                theme.effects.sidebar_backdrop_opacity = if b { 0.45 } else { 0.0 };
+            }
+        }
+        ("sidebar", "backdrop-color") | (_, "sidebar-backdrop-color") => {
+            if let Some(c) = color_opt() { theme.effects.sidebar_backdrop_color = c; }
+        }
+        ("preview", "backdrop") | ("preview", "backdrop-opacity")
+        | (_, "preview-backdrop") | (_, "preview-backdrop-opacity") => {
+            if let Some(v) = parse_f32_token(&cleaned) {
+                theme.effects.preview_backdrop_opacity = v.clamp(0.0, 1.0);
+            } else if let Some(b) = parse_bool_token(&cleaned) {
+                theme.effects.preview_backdrop_opacity = if b { 0.40 } else { 0.0 };
+            }
+        }
+        (_, "text-shadow") | (_, "text-shadow-enabled") | ("sidebar", "text-shadow") => {
+            if let Some(b) = parse_bool_token(&cleaned) { theme.effects.text_shadow_enabled = b; }
+        }
+        (_, "text-shadow-color") | ("sidebar", "text-shadow-color") => {
+            if let Some(c) = color_opt() { theme.effects.text_shadow_color = c; }
+        }
+        ("sidebar", "show-tags") | (_, "show-tags") => {
+            if let Some(b) = parse_bool_token(&cleaned) { theme.sidebar.show_tags = b; }
+        }
+        ("file-card", "folder-cover") | ("card", "folder-cover")
+        | (_, "folder-cover") | (_, "folder-cover-enabled") => {
+            if let Some(b) = parse_bool_token(&cleaned) { theme.effects.folder_cover_enabled = b; }
+        }
+        ("file-card", "folder-cover-opacity") | ("card", "folder-cover-opacity")
+        | (_, "folder-cover-opacity") => {
+            if let Some(v) = parse_f32_token(&cleaned) { theme.effects.folder_cover_opacity = v.clamp(0.05, 1.0); }
+        }
+        (_, "tag-red") | ("tags", "red") => { if let Some(c) = color_opt() { theme.colors.tag_red = c; } }
+        (_, "tag-amber") | ("tags", "amber") => { if let Some(c) = color_opt() { theme.colors.tag_amber = c; } }
+        (_, "tag-green") | ("tags", "green") => { if let Some(c) = color_opt() { theme.colors.tag_green = c; } }
+        (_, "tag-blue") | ("tags", "blue") => { if let Some(c) = color_opt() { theme.colors.tag_blue = c; } }
+        (_, "tag-purple") | ("tags", "purple") => { if let Some(c) = color_opt() { theme.colors.tag_purple = c; } }
+        (_, "tag-pink") | ("tags", "pink") => { if let Some(c) = color_opt() { theme.colors.tag_pink = c; } }
         _ => {}
     }
 }

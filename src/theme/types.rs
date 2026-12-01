@@ -144,7 +144,28 @@ pub struct AexColors {
     // Borders
     pub border:       String,
     pub border_focus: String,
+
+    // User-themable file/folder tags (SCSS/Lua üzerinden özelleştirilebilir)
+    #[serde(default = "default_tag_red")]
+    pub tag_red:    String,
+    #[serde(default = "default_tag_amber")]
+    pub tag_amber:  String,
+    #[serde(default = "default_tag_green")]
+    pub tag_green:  String,
+    #[serde(default = "default_tag_blue")]
+    pub tag_blue:   String,
+    #[serde(default = "default_tag_purple")]
+    pub tag_purple: String,
+    #[serde(default = "default_tag_pink")]
+    pub tag_pink:   String,
 }
+
+fn default_tag_red() -> String    { "#ff5f6d".into() }
+fn default_tag_amber() -> String  { "#ffd166".into() }
+fn default_tag_green() -> String  { "#5aff8e".into() }
+fn default_tag_blue() -> String   { "#4ea8de".into() }
+fn default_tag_purple() -> String { "#c77dff".into() }
+fn default_tag_pink() -> String   { "#ff6b9d".into() }
 
 impl Default for AexColors {
     fn default() -> Self {
@@ -169,6 +190,12 @@ impl Default for AexColors {
             info:    "#8264ff".into(),
             border:       "#232336".into(),
             border_focus: "#ff6b9d".into(),
+            tag_red:      default_tag_red(),
+            tag_amber:    default_tag_amber(),
+            tag_green:    default_tag_green(),
+            tag_blue:     default_tag_blue(),
+            tag_purple:   default_tag_purple(),
+            tag_pink:     default_tag_pink(),
         }
     }
 }
@@ -194,6 +221,19 @@ impl AexColors {
     pub fn info(&self)    -> Color32 { hex_to_color32(&self.info) }
     pub fn border(&self)       -> Color32 { hex_to_color32(&self.border) }
     pub fn border_focus(&self) -> Color32 { hex_to_color32(&self.border_focus) }
+
+    pub fn tag_color_by_name(&self, name: &str) -> Color32 {
+        match name.to_lowercase().as_str() {
+            "red"     => hex_to_color32(&self.tag_red),
+            "amber"   => hex_to_color32(&self.tag_amber),
+            "green"   => hex_to_color32(&self.tag_green),
+            "blue"    => hex_to_color32(&self.tag_blue),
+            "purple"  => hex_to_color32(&self.tag_purple),
+            "pink"    => hex_to_color32(&self.tag_pink),
+            "starred" => self.warning(),
+            _         => self.accent(),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -287,6 +327,9 @@ fn default_sidebar_opacity() -> f32 { 0.75 }
 fn default_panel_opacity() -> f32 { 0.90 }
 fn default_card_opacity() -> f32 { 0.85 }
 fn default_toolbar_opacity() -> f32 { 0.80 }
+fn default_backdrop_color() -> String { "#090810".into() }
+fn default_text_shadow_color() -> String { "#000000b8".into() }
+fn default_folder_cover_opacity() -> f32 { 0.85 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -307,6 +350,24 @@ pub struct AexEffects {
     pub shadow_offset_y: f32,
     pub shadow_blur:    f32,
     pub shadow_color:   String,
+    /// Harici SCSS/Lua tema tarafından açılabilen kenar çubuğu okunabilirlik karartması (0.0 = kapalı)
+    #[serde(default)]
+    pub sidebar_backdrop_opacity: f32,
+    #[serde(default = "default_backdrop_color")]
+    pub sidebar_backdrop_color: String,
+    /// Harici SCSS/Lua tema tarafından açılabilen önizleme paneli okunabilirlik karartması (0.0 = kapalı)
+    #[serde(default)]
+    pub preview_backdrop_opacity: f32,
+    /// Resimli arkaplanlarda metin gölgesi kancası (varsayılan kapalı — SCSS/Lua'dan açılır)
+    #[serde(default)]
+    pub text_shadow_enabled: bool,
+    #[serde(default = "default_text_shadow_color")]
+    pub text_shadow_color: String,
+    /// Klasör içinde `folder.jpg`/`cover.png` varsa ızgara kapak görseli olarak kullan (SCSS/Lua'dan açılır)
+    #[serde(default)]
+    pub folder_cover_enabled: bool,
+    #[serde(default = "default_folder_cover_opacity")]
+    pub folder_cover_opacity: f32,
 }
 
 impl Default for AexEffects {
@@ -324,6 +385,13 @@ impl Default for AexEffects {
             shadow_offset_y: 4.0,
             shadow_blur:     16.0,
             shadow_color:    "#00000060".into(),
+            sidebar_backdrop_opacity: 0.0,
+            sidebar_backdrop_color: default_backdrop_color(),
+            preview_backdrop_opacity: 0.0,
+            text_shadow_enabled: false,
+            text_shadow_color: default_text_shadow_color(),
+            folder_cover_enabled: false,
+            folder_cover_opacity: default_folder_cover_opacity(),
         }
     }
 }

@@ -52,10 +52,22 @@ pub enum ActivePanel {
     Properties(String),
     Compress,
     Commands,
+    Plugins,
     Network,
     DevicesView,
+    StorageView,
     BulkRename,
     Checksum(String, String, String), // path, md5, sha256
+    QuickLook(String),
+    Diff(String, String),
+    CommandPalette,
+}
+
+impl ActivePanel {
+    /// Tam tuval (central panel) kaplayan görünümler.
+    pub fn is_canvas_view(&self) -> bool {
+        matches!(self, Self::DevicesView | Self::StorageView)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -894,12 +906,20 @@ impl PanelState {
         self.active = ActivePanel::Commands;
     }
 
+    pub fn open_plugins(&mut self) {
+        self.active = ActivePanel::Plugins;
+    }
+
     pub fn open_network(&mut self) {
         self.active = ActivePanel::Network;
     }
 
     pub fn open_devices_view(&mut self) {
         self.active = ActivePanel::DevicesView;
+    }
+
+    pub fn open_storage_view(&mut self) {
+        self.active = ActivePanel::StorageView;
     }
 
     pub fn open_compress(&mut self) {
@@ -912,6 +932,26 @@ impl PanelState {
 
     pub fn open_properties(&mut self, path: String) {
         self.active = ActivePanel::Properties(path);
+    }
+
+    pub fn open_quick_look(&mut self, path: String) {
+        self.active = ActivePanel::QuickLook(path);
+    }
+
+    pub fn open_diff(&mut self, left: String, right: String) {
+        self.active = ActivePanel::Diff(left, right);
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.active = ActivePanel::CommandPalette;
+    }
+
+    pub fn toggle_preview(&mut self) {
+        if self.active == ActivePanel::Preview {
+            self.close();
+        } else {
+            self.open_preview();
+        }
     }
 }
 
@@ -1736,6 +1776,37 @@ pub struct AppState {
     pub disk_properties_dialog: Option<crate::backend::mounts::BlockDevice>,
     pub sys_deps_report: Option<crate::backend::sys_deps::SysDepsReport>,
     pub show_sys_deps_modal: bool,
+    pub active_tag_filter: Option<String>,
+    pub storage_view: StorageViewState,
+    pub plugin_last_output: Option<(String, bool, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StorageTab {
+    #[default]
+    Tree,
+    Duplicates,
+    Cleanup,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StorageViewState {
+    pub tab: StorageTab,
+    pub scope_path: String,
+    pub tree_scanning: bool,
+    pub tree_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
+    pub tree_result: Option<crate::backend::storage_cleaner::StorageAnalysisResult>,
+    pub tree_last_root: Option<String>,
+    pub dup_scanning: bool,
+    pub dup_deleting: bool,
+    pub dup_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
+    pub dup_result: Option<crate::backend::storage_cleaner::DuplicateScanResult>,
+    pub dup_min_size_idx: usize,
+    pub dup_filter_text: String,
+    pub clean_scanning: bool,
+    pub clean_running: bool,
+    pub clean_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
+    pub clean_result: Option<crate::backend::storage_cleaner::CleanupScanResult>,
 }
 
 #[derive(Clone, Debug)]
@@ -1956,6 +2027,9 @@ impl AppState {
             disk_properties_dialog:   None,
             sys_deps_report:          None,
             show_sys_deps_modal:      false,
+            active_tag_filter:        None,
+            storage_view:             StorageViewState::default(),
+            plugin_last_output:       None,
         };
 
         app_state.dir.show_hidden = crate::theme::load_saved_show_hidden().unwrap_or(false);
@@ -2160,6 +2234,7 @@ impl AppState {
                 "list" => ViewMode::List,
                 "grid" => ViewMode::Grid,
                 "compact" => ViewMode::Compact,
+                "columns" => ViewMode::Columns,
                 _ => ViewMode::Grid,
             };
             self.view_mode = mode.clone();
@@ -2207,6 +2282,7 @@ impl AppState {
     }
 
     pub fn navigate(&mut self, path: String) {
+        self.active_tag_filter = None;
         self.nav.push(path.clone());
         // Aktif tab'ın görünen path/label'ını güncelle
         self.tabs.active_mut().path = path.clone();
@@ -2215,7 +2291,7 @@ impl AppState {
         self.selection.clear();
         self.search.clear();
         self.panels.close_context_menu();
-        if self.panels.active == ActivePanel::DevicesView {
+        if self.panels.active.is_canvas_view() {
             self.panels.close();
         }
         self.dir.is_loading = false;
@@ -2224,6 +2300,7 @@ impl AppState {
     }
 
     pub fn navigate_breadcrumb(&mut self, path: String) {
+        self.active_tag_filter = None;
         self.nav.navigate_breadcrumb(path.clone());
         self.tabs.active_mut().path = self.nav.current_path.clone();
         self.tabs.active_mut().update_label();
@@ -2231,12 +2308,39 @@ impl AppState {
         self.selection.clear();
         self.search.clear();
         self.panels.close_context_menu();
-        if self.panels.active == ActivePanel::DevicesView {
+        if self.panels.active.is_canvas_view() {
             self.panels.close();
         }
         self.dir.is_loading = false;
         self.needs_reload = true;
         self.sync_terminal_cwd();
+    }
+
+    pub fn open_tag_filter(&mut self, tag: &str) {
+        if self.active_tag_filter.as_deref() == Some(tag) {
+            self.active_tag_filter = None;
+            self.needs_reload = true;
+            return;
+        }
+        self.active_tag_filter = Some(tag.to_string());
+        self.panels.close();
+        self.selection.clear();
+        self.search.clear();
+        let matched = crate::backend::file_tags::paths_matching_tag(tag);
+        let mut entries = Vec::with_capacity(matched.len());
+        for p in matched {
+            if let Ok(entry) = crate::backend::fs_ops::get_file_info(p) {
+                entries.push(entry);
+            }
+        }
+        self.dir.entries = std::sync::Arc::new(entries);
+        self.dir.load_error = None;
+        self.dir.is_loading = false;
+        self.needs_reload = false;
+        self.last_action = Some(format!(
+            "Etiket filtresi: {}",
+            crate::backend::file_tags::tag_label_tr(tag)
+        ));
     }
 
     pub fn open_terminal(&mut self, path: Option<String>) {
@@ -2327,6 +2431,7 @@ impl AppState {
                     "list" => self.view_mode = ViewMode::List,
                     "grid" => self.view_mode = ViewMode::Grid,
                     "compact" => self.view_mode = ViewMode::Compact,
+                    "columns" => self.view_mode = ViewMode::Columns,
                     _ => {}
                 }
             }
@@ -2493,6 +2598,7 @@ impl AppState {
                     "list" => self.view_mode = ViewMode::List,
                     "grid" => self.view_mode = ViewMode::Grid,
                     "compact" => self.view_mode = ViewMode::Compact,
+                    "columns" => self.view_mode = ViewMode::Columns,
                     _ => {}
                 }
             }
@@ -2527,7 +2633,7 @@ impl AppState {
             self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active == ActivePanel::DevicesView {
+            if self.panels.active.is_canvas_view() {
                 self.panels.close();
             }
             self.needs_reload = true;
@@ -2543,7 +2649,7 @@ impl AppState {
             self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active == ActivePanel::DevicesView {
+            if self.panels.active.is_canvas_view() {
                 self.panels.close();
             }
             self.needs_reload = true;
@@ -2559,7 +2665,7 @@ impl AppState {
             self.apply_dir_view_settings(&path);
             self.selection.clear();
             self.search.clear();
-            if self.panels.active == ActivePanel::DevicesView {
+            if self.panels.active.is_canvas_view() {
                 self.panels.close();
             }
             self.needs_reload = true;
@@ -2568,6 +2674,11 @@ impl AppState {
     }
 
     pub fn refresh(&mut self) {
+        if let Some(tag) = self.active_tag_filter.clone() {
+            self.active_tag_filter = None;
+            self.open_tag_filter(&tag);
+            return;
+        }
         self.needs_reload = true;
     }
 
@@ -2586,6 +2697,7 @@ impl AppState {
                     "list" => self.view_mode = ViewMode::List,
                     "grid" => self.view_mode = ViewMode::Grid,
                     "compact" => self.view_mode = ViewMode::Compact,
+                    "columns" => self.view_mode = ViewMode::Columns,
                     _ => {}
                 }
             } else {
@@ -2680,7 +2792,7 @@ impl AppState {
             ViewMode::List => "list",
             ViewMode::Grid => "grid",
             ViewMode::Compact => "compact",
-            _ => "grid",
+            ViewMode::Columns => "columns",
         };
         let path_clean = self.nav.current_path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
@@ -2795,6 +2907,34 @@ impl AppState {
             }
         }
         p
+    }
+
+    /// Karşılaştırma (Diff) için 2 aday dosya yolu döner:
+    /// önce aktif paneldeki >= 2 seçili dosya, yoksa Dual Pane'deki sol+sağ seçimler.
+    pub fn diff_pair_candidates(&self) -> Option<(String, String)> {
+        let sel = self.selected_paths();
+        let files: Vec<String> = sel
+            .into_iter()
+            .filter(|p| !std::path::Path::new(p).is_dir())
+            .collect();
+        if files.len() >= 2 {
+            return Some((files[0].clone(), files[1].clone()));
+        }
+        if files.len() == 1 && self.dual_pane {
+            if let Some(ref rp) = self.right_pane {
+                let other_sel = rp
+                    .selection
+                    .last_clicked
+                    .clone()
+                    .or_else(|| rp.selection.all_paths(&rp.dir.entries).into_iter().next());
+                if let Some(other) = other_sel {
+                    if !std::path::Path::new(&other).is_dir() && other != files[0] {
+                        return Some((files[0].clone(), other));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn navigate_media_sibling(&mut self, next: bool) -> Option<String> {
@@ -3491,6 +3631,7 @@ pub struct PaneSnapshot {
     pub pending_extract:        Option<(String, String)>,
     pub pending_checksum_request: Option<String>,
     pub is_devices_view:        bool,
+    pub is_storage_view:        bool,
 }
 
 impl PaneSnapshot {
@@ -3520,6 +3661,7 @@ impl PaneSnapshot {
             pending_extract:          state.pending_extract.clone(),
             pending_checksum_request: state.pending_checksum_request.clone(),
             is_devices_view:          state.panels.active == ActivePanel::DevicesView,
+            is_storage_view:          state.panels.active == ActivePanel::StorageView,
         }
     }
 
@@ -3601,7 +3743,9 @@ impl AppState {
 
         if snap.is_devices_view {
             self.panels.active = ActivePanel::DevicesView;
-        } else if self.panels.active == ActivePanel::DevicesView {
+        } else if snap.is_storage_view {
+            self.panels.active = ActivePanel::StorageView;
+        } else if self.panels.active.is_canvas_view() {
             self.panels.close();
         }
 

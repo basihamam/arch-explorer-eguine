@@ -34,6 +34,17 @@ pub fn render(
     );
     crate::ui::theme_assets::render_sidebar_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
 
+    // Tema kancası: harici SCSS/Lua `sidebar-backdrop` / `sidebar_backdrop_opacity` ile metin okunabilirliği katmanı
+    if t.effects.sidebar_backdrop_opacity > 0.005 {
+        let bcol = crate::theme::types::hex_to_color32(&t.effects.sidebar_backdrop_color);
+        let alpha = (t.effects.sidebar_backdrop_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        ui.painter().rect_filled(
+            rect,
+            Rounding::ZERO,
+            Color32::from_rgba_unmultiplied(bcol.r(), bcol.g(), bcol.b(), alpha),
+        );
+    }
+
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -171,6 +182,12 @@ pub fn render(
             quick_item(ui, t, state, icon(t, "drive"), "Devices", None, |s| {
                 s.panels.open_devices_view();
             });
+            quick_item(ui, t, state, icon(t, "disk"), "Depolama & Temizlik", None, |s| {
+                if s.storage_view.scope_path.is_empty() {
+                    s.storage_view.scope_path = s.nav.current_path.clone();
+                }
+                s.panels.open_storage_view();
+            });
             let home_dir = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
             quick_item(ui, t, state, icon(t, "home"), "Home", home_dir.clone(), move |s| {
                 if let Some(h) = home_dir {
@@ -186,6 +203,28 @@ pub fn render(
                 s.toggle_terminal(Some(cur));
             });
 
+            // ── Etiketler & Yıldızlılar (SCSS/Lua `show-tags` veya kayıtlı etiket varsa) ─
+            if t.sidebar.show_tags || crate::backend::file_tags::has_any_tags() {
+                ui.add_space(sp.md);
+                section_header(ui, t, "TAGS");
+                ui.add_space(sp.xs);
+                tag_filter_row(ui, t, state, "starred", "★", c.warning(), "Yıldızlılar");
+                for &tag in &crate::backend::file_tags::TAG_NAMES {
+                    let has_tag = t.sidebar.show_tags || !crate::backend::file_tags::paths_matching_tag(tag).is_empty();
+                    if has_tag {
+                        tag_filter_row(
+                            ui,
+                            t,
+                            state,
+                            tag,
+                            "●",
+                            c.tag_color_by_name(tag),
+                            crate::backend::file_tags::tag_label_tr(tag),
+                        );
+                    }
+                }
+            }
+
             // Sidebar sağ border
             let rect = ui.min_rect();
             ui.painter().vline(
@@ -198,10 +237,77 @@ pub fn render(
 
 // ── Section header ─────────────────────────────────────────────────────────
 
+/// Harici SCSS/Lua teması `text-shadow: true` açarsa resimli arkaplanda okunabilirlik gölgesi çizer.
+fn draw_sidebar_text(
+    ui: &Ui,
+    t: &AexTheme,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    if t.effects.text_shadow_enabled {
+        let shadow_col = crate::theme::types::hex_to_color32(&t.effects.text_shadow_color);
+        ui.painter().text(
+            pos + Vec2::new(1.0, 1.0),
+            align,
+            text,
+            font.clone(),
+            shadow_col,
+        );
+    }
+    ui.painter().text(pos, align, text, font, color);
+}
+
+fn tag_filter_row(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    tag_key: &str,
+    glyph: &str,
+    glyph_col: Color32,
+    label: &str,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let is_active = state.active_tag_filter.as_deref() == Some(tag_key);
+    let resp = sidebar_row(ui, t, is_active);
+    let rect = resp.rect;
+
+    ui.painter().text(
+        rect.min + Vec2::new(sp.md + 2.0, rect.height() / 2.0),
+        Align2::LEFT_CENTER,
+        glyph,
+        FontId::new(t.icons.size_sm, FontFamily::Proportional),
+        glyph_col,
+    );
+    draw_sidebar_text(
+        ui,
+        t,
+        rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+        if is_active { c.text_primary() } else { c.text_secondary() },
+    );
+    if resp.clicked() {
+        state.open_tag_filter(tag_key);
+    }
+}
+
 fn section_header(ui: &mut Ui, t: &AexTheme, label: &str) {
     let c = &t.colors;
     ui.horizontal(|ui| {
         ui.add_space(t.spacing.md);
+        if t.effects.text_shadow_enabled {
+            let galley = ui.painter().layout_no_wrap(
+                label.to_string(),
+                FontId::new(t.typography.size_xs, FontFamily::Proportional),
+                c.text_hint(),
+            );
+            let _ = galley;
+        }
         ui.label(
             RichText::new(label)
                 .color(c.text_hint())
@@ -301,7 +407,9 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark)
 
     // Label
     let text_color = if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() };
-    ui.painter().text(
+    draw_sidebar_text(
+        ui,
+        t,
         item_rect.min + Vec2::new(sp.md + 22.0, item_rect.height() / 2.0),
         Align2::LEFT_CENTER,
         &bm_name,
@@ -810,7 +918,9 @@ fn quick_item(
         FontId::new(t.icons.size_sm, FontFamily::Monospace),
         if is_drag_over { c.accent() } else { c.text_secondary() },
     );
-    ui.painter().text(
+    draw_sidebar_text(
+        ui,
+        t,
         rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
         Align2::LEFT_CENTER,
         label,

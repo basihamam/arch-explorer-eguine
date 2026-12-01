@@ -13,3 +13,7 @@ pub mod checksum;
 pub mod adb;
 pub mod sys_deps;
 pub mod workspace_activity;
+pub mod file_tags;
+pub mod storage_cleaner;
+pub mod plugins;
+pub mod diff;

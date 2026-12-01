@@ -32,7 +32,7 @@ pub fn render(
     let menu_w  = 230.0_f32;
 
     // item sayısına göre yükseklik
-    let item_count = if cm.target.is_some() { 20.0 } else { 6.0 };
+    let item_count = if cm.target.is_some() { 21.0 } else { 6.0 };
     let menu_h  = ih * item_count + sp.sm * 2.0;
     let x = cm.x.min(screen.right() - menu_w - 8.0);
     let y = cm.y.min(screen.bottom() - menu_h - 8.0);
@@ -97,6 +97,21 @@ pub fn render(
                     if ow_resp.ctx_act() {
                         state.panels.open_open_with(entry.path.clone());
                         state.panels.close_context_menu();
+                    }
+
+                    // Hızlı Bakış (Space)
+                    if ctx_item(ui, t, icon(t, "preview"), "Hızlı Bakış (QuickLook)", Some("Space")).ctx_act() {
+                        state.panels.open_quick_look(entry.path.clone());
+                        state.panels.close_context_menu();
+                    }
+
+                    // 2 Dosya Seçiliyse veya Karşı Pane ile Karşılaştırma (Diff)
+                    let diff_pair = state.diff_pair_candidates().filter(|(l, r)| !std::path::Path::new(l).is_dir() && !std::path::Path::new(r).is_dir());
+                    if let Some((left_p, right_p)) = diff_pair {
+                        if ctx_item(ui, t, icon(t, "compare"), "Karşılaştır (Diff)", None).ctx_act() {
+                            state.panels.open_diff(left_p, right_p);
+                            state.panels.close_context_menu();
+                        }
                     }
 
                     ctx_sep(ui, t);
@@ -254,6 +269,55 @@ pub fn render(
 
                     ctx_sep(ui, t);
 
+                    // ── Renk Etiketi & Yıldız (renkler aktif SCSS/Lua temasından) ──
+                    let cur_tag = crate::backend::file_tags::get_tag(&entry.path).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.add_space(sp.xs);
+                        let star_col = if cur_tag.starred { c.warning() } else { c.text_hint() };
+                        let (star_r, star_resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+                        if star_resp.hovered() {
+                            ui.painter().circle_filled(star_r.center(), 9.0, Color32::from_rgba_unmultiplied(star_col.r(), star_col.g(), star_col.b(), 35));
+                        }
+                        ui.painter().text(star_r.center(), Align2::CENTER_CENTER, if cur_tag.starred { "★" } else { "☆" }, FontId::proportional(13.0), star_col);
+                        if star_resp.on_hover_text("Yıldızla / Yıldızı Kaldır").clicked() {
+                            for p in &selected {
+                                crate::backend::file_tags::toggle_star(p);
+                            }
+                            state.panels.close_context_menu();
+                        }
+
+                        for &tag_name in &crate::backend::file_tags::TAG_NAMES {
+                            let dot_col = c.tag_color_by_name(tag_name);
+                            let is_cur = cur_tag.color_tag.as_deref() == Some(tag_name);
+                            let (dr, dresp) = ui.allocate_exact_size(Vec2::new(16.0, 20.0), Sense::click());
+                            let r = if is_cur || dresp.hovered() { 5.8 } else { 4.8 };
+                            ui.painter().circle_filled(dr.center(), r, dot_col);
+                            if is_cur {
+                                ui.painter().circle_stroke(dr.center(), 7.5, Stroke::new(1.2_f32, Color32::WHITE));
+                            }
+                            if dresp.on_hover_text(crate::backend::file_tags::tag_label_tr(tag_name)).clicked() {
+                                let new_tag = if is_cur { None } else { Some(tag_name) };
+                                for p in &selected {
+                                    crate::backend::file_tags::set_color_tag(p, new_tag);
+                                }
+                                state.panels.close_context_menu();
+                            }
+                        }
+
+                        if cur_tag.color_tag.is_some() {
+                            let (cr, cresp) = ui.allocate_exact_size(Vec2::new(16.0, 20.0), Sense::click());
+                            ui.painter().text(cr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(12.0), c.text_hint());
+                            if cresp.on_hover_text("Etiketi Temizle").clicked() {
+                                for p in &selected {
+                                    crate::backend::file_tags::set_color_tag(p, None);
+                                }
+                                state.panels.close_context_menu();
+                            }
+                        }
+                    });
+
+                    ctx_sep(ui, t);
+
                     // ── Other ▶ — hover veya tık ile SOL tarafta açılır ──────
                     let other_resp = ctx_item_arrow(ui, t, icon(t, "plugin"), "Other");
                     let other_id   = egui::Id::new("ctx_other_open");
@@ -388,6 +452,42 @@ pub fn render(
                                                 std::thread::spawn(move || {
                                                     crate::backend::commands::run_user_command(id, sel, dir).ok();
                                                 });
+                                                state.panels.close_context_menu();
+                                                ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
+                                            }
+                                        }
+                                    }
+
+                                    // Harici Eklentiler (Plugins — 2 sn cache)
+                                    let plugs_cache_id = egui::Id::new("ctx_other_plugins_cache");
+                                    let plugins: Vec<crate::backend::plugins::LoadedPlugin> = ui.ctx().data_mut(|d| {
+                                        if let Some((ts, loaded)) = d.get_temp::<(std::time::Instant, Vec<crate::backend::plugins::LoadedPlugin>)>(plugs_cache_id) {
+                                            if ts.elapsed().as_secs() < 2 {
+                                                return loaded;
+                                            }
+                                        }
+                                        let loaded = crate::backend::plugins::discover_plugins();
+                                        d.insert_temp(plugs_cache_id, (std::time::Instant::now(), loaded.clone()));
+                                        loaded
+                                    });
+                                    let ctx_plugins: Vec<_> = plugins
+                                        .into_iter()
+                                        .filter(|p| crate::backend::plugins::plugin_matches_target(p, entry.is_dir, &entry.extension))
+                                        .collect();
+                                    if !ctx_plugins.is_empty() {
+                                        ctx_sep(ui, t);
+                                        for plug in ctx_plugins {
+                                            if ctx_item(ui, t, icon(t, &plug.manifest.icon), &plug.manifest.name, None).ctx_act() {
+                                                let mut sel = state.selected_paths();
+                                                if sel.is_empty() {
+                                                    sel.push(entry.path.clone());
+                                                }
+                                                let dir = state.active_context_path();
+                                                let p_name = plug.manifest.name.clone();
+                                                std::thread::spawn(move || {
+                                                    let _ = crate::backend::plugins::run_plugin(&plug, &sel, &dir);
+                                                });
+                                                state.notify.info(format!("Eklenti başlatıldı: {}", p_name));
                                                 state.panels.close_context_menu();
                                                 ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
                                             }

@@ -17,6 +17,15 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
     // Sidebar/Content sol border & isteğe bağlı önizleme tematik görseli
     let rect = ui.available_rect_before_wrap();
     crate::ui::theme_assets::render_preview_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
+    if t.effects.preview_backdrop_opacity > 0.005 {
+        let bcol = crate::theme::types::hex_to_color32(&t.effects.sidebar_backdrop_color);
+        let alpha = (t.effects.preview_backdrop_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        ui.painter().rect_filled(
+            rect,
+            Rounding::ZERO,
+            Color32::from_rgba_unmultiplied(bcol.r(), bcol.g(), bcol.b(), alpha),
+        );
+    }
     ui.painter().vline(
         rect.left(),
         rect.top()..=rect.bottom(),
@@ -92,138 +101,163 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
                     return;
                 };
 
-                // Farklı dosya seçildiyse texture cache'ini temizle
-                let tex_path_id = Id::new("preview_tex_path");
-                let last_path: Option<String> = ui.ctx().data_mut(|d| d.get_temp(tex_path_id));
-                if last_path.as_deref() != Some(&path) {
-                    ui.ctx().data_mut(|d| {
-                        if let Some(ref lp) = last_path {
-                            d.remove::<GifCache>(Id::new(format!("gif_cache_{}", lp)));
-                            d.remove::<std::time::Instant>(Id::new(format!("gif_start_{}", lp)));
-                            d.remove::<bool>(Id::new(format!("gif_req_loading_{}", lp)));
-                            d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
-                        }
-                        d.insert_temp(tex_path_id, path.clone());
-                        d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
-                        d.remove::<egui::TextureHandle>(Id::new("live_video_tex_cache"));
-                    });
-                }
+                render_path_preview_into_ui(ui, t, state, &path, tx, true);
+            });
+    });
+}
 
-                // 1. Cache kontrolü — yüksek boyutlu image_rgba bellek kopyalamamak için geçici çıkarıp geri koy
-                if let Some(cached_res) = state.preview_cache.remove(&path) {
-                    match cached_res {
-                        Ok(preview) => {
-                            render_preview(ui, t, &path, &preview, state);
-                            ui.add_space(sp.md);
-                            render_current_disk_info_box(ui, t, state);
-                            if !state.preview_cache.contains_key(&path) {
-                                state.preview_cache.insert(path, Ok(preview));
-                            }
-                            return;
-                        }
-                        Err(e) => {
-                            // Eğer önbellekte hata varsa ama dosya diskte MEVCUT ise:
-                            // Bu eski/bayat bir hatadır; önbellekten temizle ve yeniden yükle!
-                            if std::path::Path::new(&path).exists() {
-                                // Silinmiş olarak bırak, altta yeniden yüklenecek
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("PREVIEW")
-                                            .color(c.text_hint())
-                                            .size(t.typography.size_xs)
-                                            .strong()
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button(icon(t, "close")).clicked() {
-                                            state.media_player.stop();
-                                            state.panels.close();
-                                        }
-                                    });
-                                });
-                                ui.add_space(sp.sm);
-                                ui.label(
-                                    RichText::new(format!("{} {}", icon(t, "error"), e))
-                                        .color(c.danger())
-                                        .size(t.typography.size_sm),
-                                );
-                                ui.add_space(sp.sm);
-                                if ui.button("⟳ Tekrar Dene").clicked() {
-                                    ui.ctx().request_repaint();
-                                } else {
-                                    state.preview_cache.insert(path, Err(e));
+/// Verilen dosya/klasör yolu için önbellekli + arka plan yüklemeli önizleme içeriğini çizer.
+/// Sidebar Preview paneli ve QuickLook (`Space`) overlay'i tarafından ortak kullanılır.
+pub(crate) fn render_path_preview_into_ui(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    path: &str,
+    tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
+    show_sidebar_chrome: bool,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+
+    // Farklı dosya seçildiyse texture cache'ini temizle
+    let tex_path_id = Id::new("preview_tex_path");
+    let last_path: Option<String> = ui.ctx().data_mut(|d| d.get_temp(tex_path_id));
+    if last_path.as_deref() != Some(path) {
+        ui.ctx().data_mut(|d| {
+            if let Some(ref lp) = last_path {
+                d.remove::<GifCache>(Id::new(format!("gif_cache_{}", lp)));
+                d.remove::<std::time::Instant>(Id::new(format!("gif_start_{}", lp)));
+                d.remove::<bool>(Id::new(format!("gif_req_loading_{}", lp)));
+                d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
+            }
+            d.insert_temp(tex_path_id, path.to_string());
+            d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
+            d.remove::<egui::TextureHandle>(Id::new("live_video_tex_cache"));
+        });
+    }
+
+    // 1. Cache kontrolü — yüksek boyutlu image_rgba bellek kopyalamamak için geçici çıkarıp geri koy
+    if let Some(cached_res) = state.preview_cache.remove(path) {
+        match cached_res {
+            Ok(preview) => {
+                render_preview(ui, t, path, &preview, state, show_sidebar_chrome);
+                if show_sidebar_chrome {
+                    ui.add_space(sp.md);
+                    render_current_disk_info_box(ui, t, state);
+                }
+                if !state.preview_cache.contains_key(path) {
+                    state.preview_cache.insert(path.to_string(), Ok(preview));
+                }
+                return;
+            }
+            Err(e) => {
+                // Eğer önbellekte hata varsa ama dosya diskte MEVCUT ise:
+                // Bu eski/bayat bir hatadır; önbellekten temizle ve yeniden yükle!
+                if !std::path::Path::new(path).exists() {
+                    if show_sidebar_chrome {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PREVIEW")
+                                    .color(c.text_hint())
+                                    .size(t.typography.size_xs)
+                                    .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button(icon(t, "close")).clicked() {
+                                    state.media_player.stop();
+                                    state.panels.close();
                                 }
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                // 2. Yükleniyor durumu
-                if state.preview_loading.as_deref() == Some(&path) {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("PREVIEW")
-                                .color(c.text_hint())
-                                .size(t.typography.size_xs)
-                                .strong()
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button(icon(t, "close")).clicked() {
-                                state.panels.close();
-                            }
+                            });
                         });
-                    });
-                    ui.add_space(sp.xl);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
                         ui.add_space(sp.sm);
-                        ui.label(
-                            RichText::new("Önizleme yükleniyor…")
-                                .color(c.text_hint())
-                                .size(t.typography.size_sm)
-                        );
-                    });
+                    }
+                    ui.label(
+                        RichText::new(format!("{} {}", icon(t, "error"), e))
+                            .color(c.danger())
+                            .size(t.typography.size_sm),
+                    );
+                    ui.add_space(sp.sm);
+                    if ui.button("⟳ Tekrar Dene").clicked() {
+                        ui.ctx().request_repaint();
+                    } else {
+                        state.preview_cache.insert(path.to_string(), Err(e));
+                    }
                     return;
                 }
+            }
+        }
+    }
 
-                // 3. Arka planda async yükleme başlat (UI thread asla bloklanmaz!)
-                state.preview_loading = Some(path.clone());
-                let tx_clone = tx.clone();
-                let path_clone = path.clone();
-                std::thread::spawn(move || {
-                    let res = crate::backend::preview::get_file_preview(path_clone.clone());
-                    tx_clone.send(crate::app::BackendMsg::PreviewLoaded {
-                        path: path_clone,
-                        result: res,
-                    }).ok();
-                });
-
-                // İlk karede placeholder göster
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("PREVIEW")
-                            .color(c.text_hint())
-                            .size(t.typography.size_xs)
-                            .strong()
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(icon(t, "close")).clicked() {
-                            state.panels.close();
-                        }
-                    });
-                });
-                ui.add_space(sp.xl);
-                ui.vertical_centered(|ui| {
-                    ui.spinner();
-                    ui.add_space(sp.sm);
-                    ui.label(
-                        RichText::new("Önizleme yükleniyor…")
-                            .color(c.text_hint())
-                            .size(t.typography.size_sm)
-                    );
+    // 2. Yükleniyor durumu
+    if state.preview_loading.as_deref() == Some(path) {
+        if show_sidebar_chrome {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PREVIEW")
+                        .color(c.text_hint())
+                        .size(t.typography.size_xs)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button(icon(t, "close")).clicked() {
+                        state.panels.close();
+                    }
                 });
             });
+        }
+        ui.add_space(sp.xl);
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.add_space(sp.sm);
+            ui.label(
+                RichText::new("Önizleme yükleniyor…")
+                    .color(c.text_hint())
+                    .size(t.typography.size_sm),
+            );
+        });
+        return;
+    }
+
+    // 3. Arka planda async yükleme başlat (UI thread asla bloklanmaz!)
+    state.preview_loading = Some(path.to_string());
+    let tx_clone = tx.clone();
+    let path_clone = path.to_string();
+    let ctx_rep = ui.ctx().clone();
+    std::thread::spawn(move || {
+        let res = crate::backend::preview::get_file_preview(path_clone.clone());
+        tx_clone
+            .send(crate::app::BackendMsg::PreviewLoaded {
+                path: path_clone,
+                result: res,
+            })
+            .ok();
+        ctx_rep.request_repaint();
+    });
+
+    if show_sidebar_chrome {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("PREVIEW")
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs)
+                    .strong(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button(icon(t, "close")).clicked() {
+                    state.panels.close();
+                }
+            });
+        });
+    }
+    ui.add_space(sp.xl);
+    ui.vertical_centered(|ui| {
+        ui.spinner();
+        ui.add_space(sp.sm);
+        ui.label(
+            RichText::new("Önizleme yükleniyor…")
+                .color(c.text_hint())
+                .size(t.typography.size_sm),
+        );
     });
 }
 
@@ -342,7 +376,7 @@ fn badge_widget(ui: &mut Ui, t: &AexTheme, text: &str, is_accent: bool) {
 
 // ── Render Preview ────────────────────────────────────────────────────────────
 
-fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, state: &mut AppState) {
+fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, state: &mut AppState, show_header_bar: bool) {
     if ui.available_width() < 10.0 { return; }
 
     let c  = &t.colors;
@@ -392,22 +426,24 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     };
 
     // ── 1. Top Bar (PREVIEW + Close) ──
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("PREVIEW")
-                .color(c.text_hint())
-                .size(t.typography.size_xs)
-                .strong()
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button(icon(t, "close")).clicked() {
-                state.media_player.stop();
-                state.panels.close();
-            }
+    if show_header_bar {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("PREVIEW")
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs)
+                    .strong()
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button(icon(t, "close")).clicked() {
+                    state.media_player.stop();
+                    state.panels.close();
+                }
+            });
         });
-    });
 
-    ui.add_space(sp.xs);
+        ui.add_space(sp.xs);
+    }
 
     // ── 2. Header (Kind Icon on Left + Title & Badges on Right, like arch-explorer-source) ──
     ui.horizontal(|ui| {

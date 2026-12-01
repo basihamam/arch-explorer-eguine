@@ -129,9 +129,10 @@ pub fn render_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState, window_t
                         }
 
                         // Plugins
-                        let plugins_active = false;
+                        let plugins_active = state.panels.active == crate::state::ActivePanel::Plugins;
                         if action_btn(ui, t, action_icon(t, "plugins"), "Plugins", plugins_active).clicked() {
-                            state.notify.info("No external plugins configured".to_string());
+                            if plugins_active { state.panels.close(); }
+                            else { state.panels.open_plugins(); }
                         }
 
                         // Commands

@@ -2203,12 +2203,14 @@ mod tests {
         assert_eq!(state.panels.active, ActivePanel::Network);
         state.panels.close();
 
-        // 2. Toolbar right-side buttons (toolbar top ~42, center y ~62; right-to-left: Preview=1250, DualPane=1214, Hidden=1178, Compact=1138, List=1102, Grid=1066)
-        click_at(&ctx, &mut state, Pos2::new(1102.0, 62.0), 2.3);
+        // 2. Toolbar right-side buttons (toolbar top ~42, center y ~62; right-to-left: Preview=1250, DualPane=1214, Hidden=1178, Columns=1138, Compact=1102, List=1066, Grid=1030)
+        click_at(&ctx, &mut state, Pos2::new(1138.0, 62.0), 2.2);
+        assert_eq!(state.view_mode, ViewMode::Columns, "Toolbar Columns button must switch to Columns view");
+        click_at(&ctx, &mut state, Pos2::new(1066.0, 62.0), 2.3);
         assert_eq!(state.view_mode, ViewMode::List, "Toolbar List button must switch to List view");
-        click_at(&ctx, &mut state, Pos2::new(1138.0, 62.0), 2.5);
+        click_at(&ctx, &mut state, Pos2::new(1102.0, 62.0), 2.5);
         assert_eq!(state.view_mode, ViewMode::Compact, "Toolbar Compact button must switch to Compact view");
-        click_at(&ctx, &mut state, Pos2::new(1066.0, 62.0), 2.7);
+        click_at(&ctx, &mut state, Pos2::new(1030.0, 62.0), 2.7);
         assert_eq!(state.view_mode, ViewMode::Grid, "Toolbar Grid button must switch to Grid view");
 
         // Önceki panel kapatıldığı için başlangıç None: ilk tık Preview açar, ikinci tık kapatır
@@ -3762,5 +3764,269 @@ mod tests {
         assert!(!compute_effective_activity(Some(false), Some(true), false));
         // Odak varken setting false ise her durumda çalışır
         assert!(compute_effective_activity(Some(true), Some(false), false));
+    }
+
+    #[test]
+    fn test_62_scss_lua_readability_tags_and_folder_cover() {
+        let mut theme = crate::theme::ThemeEngine::init().active;
+        theme.sidebar.show_tags = true;
+        crate::theme::external_style::apply_scss_str(
+            &mut theme,
+            r##"
+            $red_val: #ff5566;
+            sidebar {
+              backdrop-opacity: 0.62;
+              backdrop-color: #101218;
+            }
+            preview {
+              backdrop-opacity: 0.58;
+            }
+            window {
+              text-shadow: true;
+              text-shadow-color: #050508;
+            }
+            file-card {
+              folder-cover: true;
+              folder-cover-opacity: 0.9;
+            }
+            colors {
+              tag-red: $red_val;
+              tag-blue: #3399ff;
+            }
+            "##,
+        );
+        assert!((theme.effects.sidebar_backdrop_opacity - 0.62).abs() < 0.01);
+        assert!((theme.effects.preview_backdrop_opacity - 0.58).abs() < 0.01);
+        assert!(theme.effects.text_shadow_enabled);
+        assert!(theme.effects.folder_cover_enabled);
+        assert!((theme.effects.folder_cover_opacity - 0.9).abs() < 0.01);
+        assert_eq!(theme.colors.tag_red.to_lowercase(), "#ff5566");
+        assert_eq!(theme.colors.tag_blue.to_lowercase(), "#3399ff");
+
+        crate::theme::external_style::apply_lua_str(
+            &mut theme,
+            r##"
+            theme = {
+              sidebar = { show_tags = false, backdrop = 0.44 },
+              tags = { purple = "#aa66ff" }
+            }
+            "##,
+        );
+        assert!(!theme.sidebar.show_tags);
+        assert!((theme.effects.sidebar_backdrop_opacity - 0.44).abs() < 0.01);
+        assert_eq!(theme.colors.tag_purple.to_lowercase(), "#aa66ff");
+    }
+
+    #[test]
+    fn test_63_storage_view_treemap_duplicates_cleanup_ui() {
+        use crate::backend::storage_cleaner::*;
+        use crate::state::{AppState, StorageTab};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.panels.open_storage_view();
+        st.storage_view.scope_path = "/tmp".to_string();
+        st.storage_view.tree_last_root = Some("/tmp".to_string());
+        st.storage_view.tree_result = Some(StorageAnalysisResult {
+            root_path: "/tmp".into(),
+            total_bytes: 12000,
+            total_files: 4,
+            children: vec![StorageNode {
+                name: "sub".into(),
+                path: "/tmp/sub".into(),
+                is_dir: true,
+                bytes: 8000,
+                file_count: 2,
+                fraction: 0.66,
+            }],
+            largest_files: vec![LargeFileEntry {
+                name: "big.bin".into(),
+                path: "/tmp/sub/big.bin".into(),
+                bytes: 8000,
+                modified_secs: 100,
+            }],
+            cancelled: false,
+        });
+        st.storage_view.dup_result = Some(DuplicateScanResult {
+            root_path: "/tmp".into(),
+            scanned_files: 4,
+            groups: vec![DuplicateGroup {
+                file_size: 4096,
+                files: vec![
+                    DuplicateFileItem { name: "a.bin".into(), path: "/tmp/a.bin".into(), modified_secs: 10, selected: false },
+                    DuplicateFileItem { name: "b.bin".into(), path: "/tmp/sub/b.bin".into(), modified_secs: 20, selected: true },
+                ],
+            }],
+            cancelled: false,
+        });
+        st.storage_view.clean_result = Some(CleanupScanResult {
+            scope_path: "/tmp".into(),
+            targets: vec![CleanupTarget {
+                id: "trash".into(),
+                label: "Çöp Kutusu".into(),
+                subtitle: "/tmp/trash".into(),
+                path: "/tmp/trash".into(),
+                bytes: 2048,
+                item_count: 1,
+                kind: CleanupKind::Trash,
+                selected: true,
+                needs_root: false,
+            }],
+            cancelled: false,
+        });
+
+        for tab in [StorageTab::Tree, StorageTab::Duplicates, StorageTab::Cleanup] {
+            st.storage_view.tab = tab;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 760.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::storage_view::render(ui, &theme, &mut st, &tx);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn test_64_external_plugins_panel_and_runner() {
+        use crate::state::{ActivePanel, AppState};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.panels.open_plugins();
+        st.plugin_last_output = Some(("Sample".into(), true, "OK output".into()));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            crate::ui::plugins_panel::render(ctx, &theme, &mut st, &tx);
+        });
+        assert_eq!(st.panels.active, ActivePanel::Plugins);
+    }
+
+    #[test]
+    fn test_65_miller_columns_view_mode_and_persistence() {
+        use crate::state::{AppState, ViewMode};
+
+        let _guard = ThemeCfgGuard::acquire();
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aex_miller_test_{}", uniq));
+        std::fs::create_dir_all(dir.join("child_dir")).unwrap();
+        std::fs::write(dir.join("note.md"), b"# Hello Miller\n").unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.navigate(dir_str.clone());
+        st.set_view_mode_for_current_dir(ViewMode::Columns);
+        assert_eq!(st.view_mode, ViewMode::Columns);
+
+        let e_dir = crate::backend::fs_ops::get_file_info(dir.join("child_dir").to_string_lossy().to_string()).unwrap();
+        let e_file = crate::backend::fs_ops::get_file_info(dir.join("note.md").to_string_lossy().to_string()).unwrap();
+        let f_path = e_file.path.clone();
+        st.dir.entries = std::sync::Arc::new(vec![e_dir, e_file]);
+        st.selection.select_only(f_path);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render_tagged(ui, &theme, &mut st, "test_miller");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_66_quick_look_and_two_file_diff_overlay() {
+        use crate::state::AppState;
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aex_overlay_test_{}", uniq));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("v1.txt").to_string_lossy().to_string();
+        let p2 = dir.join("v2.txt").to_string_lossy().to_string();
+        std::fs::write(&p1, "line1\nline2\n").unwrap();
+        std::fs::write(&p2, "line1\nline2_changed\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.navigate(dir.to_string_lossy().to_string());
+        st.selection.selected.insert(p1.clone());
+        st.selection.selected.insert(p2.clone());
+        let e1 = crate::backend::fs_ops::get_file_info(p1.clone()).unwrap();
+        let e2 = crate::backend::fs_ops::get_file_info(p2.clone()).unwrap();
+        st.dir.entries = std::sync::Arc::new(vec![e1, e2]);
+
+        let cand = st.diff_pair_candidates();
+        assert!(cand.is_some(), "2 dosya seçiliyken diff_pair_candidates dolu olmalı");
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            crate::ui::quick_overlays::render_quick_look(ctx, &theme, &mut st, &p1, &tx);
+        });
+        let _ = ctx.run(raw, |ctx| {
+            crate::ui::quick_overlays::render_diff_overlay(ctx, &theme, &mut st, &p1, &p2);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_67_command_palette_ctrl_shift_p() {
+        use crate::state::{ActivePanel, AppState};
+
+        let _guard = ThemeCfgGuard::acquire();
+        let ctx = egui::Context::default();
+        let mut engine = crate::theme::ThemeEngine::init();
+        let theme = engine.active.clone();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+
+        let mut last_paste = None;
+        let mut last_ctrl = None;
+        let raw_shortcut = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 800.0))),
+            modifiers: egui::Modifiers { ctrl: true, shift: true, ..Default::default() },
+            events: vec![egui::Event::Key {
+                key: egui::Key::P,
+                physical_key: Some(egui::Key::P),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers { ctrl: true, shift: true, ..Default::default() },
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_shortcut, |ctx| {
+            crate::app::ArchExplorer::handle_shortcuts_for_window(
+                &mut st,
+                &tx,
+                &mut last_paste,
+                &mut last_ctrl,
+                ctx,
+            );
+            if st.panels.active == ActivePanel::CommandPalette {
+                crate::ui::quick_overlays::render_command_palette(ctx, &theme, &mut st, &mut engine, &tx);
+            }
+        });
+        assert_eq!(st.panels.active, ActivePanel::CommandPalette, "Ctrl+Shift+P CommandPalette açmalı!");
+        assert!(!st.dual_pane, "Ctrl+Shift+P Ctrl+P Dual Pane'i tetiklememeli!");
     }
 }

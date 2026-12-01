@@ -85,7 +85,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
             // Accurate calculation of right cluster width
             let mut right_cluster_w = 32.0; // Folder Options button (28px + 4px spacing)
             if show_view_modes {
-                right_cluster_w += 96.0 + 4.0; // Grid, List, Compact (3 * 32px) + spacer
+                right_cluster_w += 128.0 + 4.0; // Grid, List, Compact, Columns (4 * 32px) + spacer
             }
             if show_hidden_toggle { right_cluster_w += 32.0; }
             if show_dual_pane { right_cluster_w += 32.0; }
@@ -218,13 +218,17 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                     ui.add_space(sp.xs);
                 }
 
-                // ── View Mode Toggles (Compact, List, Grid) ───────────────
-                // Added right-to-left: Compact (right), List (mid), Grid (left)
+                // ── View Mode Toggles (Columns, Compact, List, Grid) ───────
+                // Added right-to-left: Columns (right), Compact, List, Grid (left)
                 if show_view_modes {
+                    let columns_color = if state.view_mode == ViewMode::Columns { c.accent() } else { c.text_hint() };
                     let compact_color = if state.view_mode == ViewMode::Compact { c.accent() } else { c.text_hint() };
                     let list_color = if state.view_mode == ViewMode::List { c.accent() } else { c.text_hint() };
                     let grid_color = if state.view_mode == ViewMode::Grid { c.accent() } else { c.text_hint() };
 
+                    if icon_btn(ui, t, icon(t, "columns"), columns_color).on_hover_text("Miller Columns (Ctrl+4)").clicked() {
+                        state.set_view_mode_for_current_dir(ViewMode::Columns);
+                    }
                     if icon_btn(ui, t, icon(t, "compact"), compact_color).on_hover_text("Compact View (Ctrl+3)").clicked() {
                         state.set_view_mode_for_current_dir(ViewMode::Compact);
                     }
@@ -318,6 +322,9 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                                     }
                                     if menu_action_item(ui, t, icon(t, "compact"), "Compact", state.view_mode == ViewMode::Compact, true).clicked() {
                                         state.set_view_mode_for_current_dir(ViewMode::Compact);
+                                    }
+                                    if menu_action_item(ui, t, icon(t, "columns"), "Columns", state.view_mode == ViewMode::Columns, true).clicked() {
+                                        state.set_view_mode_for_current_dir(ViewMode::Columns);
                                     }
                                 });
                                 ui.add_space(3.0);

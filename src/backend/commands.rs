@@ -211,13 +211,24 @@ pub fn run_user_command(
         .replace("{current_dir}", &current_dir);
 
     let working_dir = cmd.working_dir.clone().unwrap_or(dir.clone());
+    execute_shell_command(&exec, &working_dir, cmd.terminal, &[])
+}
 
-    if cmd.terminal {
-        // Run in terminal (kitty, alacritty, xterm...)
+/// Kabuk veya terminal üzerinden ortam değişkenleriyle komut çalıştırır.
+pub fn execute_shell_command(
+    exec: &str,
+    working_dir: &str,
+    in_terminal: bool,
+    envs: &[(&str, &str)],
+) -> Result<CommandResult, String> {
+    if in_terminal {
         let terminal = detect_terminal();
-        let out = Command::new(&terminal)
-            .args(get_terminal_exec_args(&terminal, &exec))
-            .current_dir(&working_dir)
+        let mut command = Command::new(&terminal);
+        command.args(get_terminal_exec_args(&terminal, exec)).current_dir(working_dir);
+        for (k, v) in envs {
+            command.env(k, v);
+        }
+        let out = command
             .output()
             .map_err(|e| format!("Terminal launch failed: {}", e))?;
 
@@ -229,10 +240,12 @@ pub fn run_user_command(
         });
     }
 
-    // Run directly via shell
-    let out = Command::new("sh")
-        .args(["-c", &exec])
-        .current_dir(&working_dir)
+    let mut command = Command::new("sh");
+    command.args(["-c", exec]).current_dir(working_dir);
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let out = command
         .output()
         .map_err(|e| format!("Command execution failed: {}", e))?;
 
