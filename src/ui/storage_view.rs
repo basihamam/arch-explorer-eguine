@@ -169,80 +169,75 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
 
     ui.add_space(sp.md);
     let scroll_w = (ui.available_width() - sp.md).max(160.0);
+    let content_w = (scroll_w - sp.md * 2.0).max(160.0);
     ScrollArea::vertical().id_salt("storage_view_scroll").show(ui, |ui| {
         ui.set_width(scroll_w);
 
-        // ── Başlık ve Hızlı Geçiş ─────────────────────────────────────────────
-        ui.horizontal_wrapped(|ui| {
+        // ── Birleşik Üst Başlık ve Hızlı Geçiş Kapsülü ───────────────────────
+        ui.horizontal(|ui| {
             ui.add_space(sp.md);
-            ui.label(
-                RichText::new(format!("{}  Disk Yönetimi, Depolama & Temizlik", icon(t, "disk")))
-                    .color(c.text_primary())
-                    .size(t.typography.size_lg)
-                    .strong(),
-            );
-            ui.add_space(sp.sm);
-            if ui
-                .add(
-                    Button::new(
-                        RichText::new(format!("{} Devices", icon(t, "drive")))
-                            .color(c.accent())
-                            .size(t.typography.size_xs),
-                    )
-                    .fill(card_bg(t, false))
-                    .stroke(Stroke::new(1.0, c.border()))
-                    .rounding(Rounding::same(s.radius_sm)),
-                )
-                .clicked()
-            {
-                state.open_devices_page();
-            }
-            if ui
-                .add(
-                    Button::new(
-                        RichText::new(format!("{} Klasöre Dön", icon(t, "back")))
-                            .color(c.text_secondary())
-                            .size(t.typography.size_xs),
-                    )
-                    .fill(card_bg(t, false))
-                    .stroke(Stroke::new(1.0, c.border()))
-                    .rounding(Rounding::same(s.radius_sm)),
-                )
-                .clicked()
-            {
-                if state.nav.can_go_back() {
-                    state.go_back();
+            ui.vertical(|ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+
+                if content_w >= 540.0 {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}  Disk ve Depolama Merkezi", icon(t, "disk")))
+                                .color(c.text_primary())
+                                .size(t.typography.size_lg)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_top_nav_group(ui, t, state);
+                        });
+                    });
                 } else {
-                    state.panels.close_modal_or_canvas();
+                    ui.label(
+                        RichText::new(format!("{}  Disk & Depolama", icon(t, "disk")))
+                            .color(c.text_primary())
+                            .size(t.typography.size_lg)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    render_top_nav_group(ui, t, state);
                 }
-            }
-        });
 
-        ui.add_space(sp.sm);
+                ui.add_space(sp.sm);
 
-        // ── Üst Sekmeler ──────────────────────────────────────────────────────
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(sp.md);
-            let tabs = [
-                (StorageTab::Disks, format!("{} Disk Yönetimi (Bölümler)", icon(t, "drive"))),
-                (StorageTab::Tree, format!("{} Alan Analizi (Treemap)", icon(t, "chart"))),
-                (StorageTab::Duplicates, format!("{} Yinelenen Dosyalar", icon(t, "copy"))),
-                (StorageTab::Cleanup, format!("{} Temizlik / Boyut Aç", icon(t, "trash"))),
-            ];
-            for (tab_id, label) in tabs {
-                let active = state.storage_view.tab == tab_id;
-                if pill_button(ui, t, active, &label).clicked() {
-                    state.storage_view.tab = tab_id;
+                // ── Bitişik Segmente Sekme Şeridi ─────────────────────────────
+                Frame::none()
+                    .fill(c.bg_crust())
+                    .stroke(Stroke::new(1.0, c.border()))
+                    .rounding(Rounding::same(s.radius_md))
+                    .inner_margin(Margin::same(3.0))
+                    .show(ui, |ui| {
+                        ui.set_width((content_w - 8.0).max(140.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            let tabs = [
+                                (StorageTab::Disks, format!("{} Disk Yönetimi", icon(t, "drive"))),
+                                (StorageTab::Tree, format!("{} Alan Analizi", icon(t, "chart"))),
+                                (StorageTab::Duplicates, format!("{} Yinelenenler", icon(t, "copy"))),
+                                (StorageTab::Cleanup, format!("{} Temizlik", icon(t, "trash"))),
+                            ];
+                            for (tab_id, label) in tabs {
+                                let active = state.storage_view.tab == tab_id;
+                                if segmented_tab_btn(ui, t, active, &label).clicked() {
+                                    state.storage_view.tab = tab_id;
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(sp.sm);
+
+                if state.storage_view.tab != StorageTab::Disks {
+                    render_unified_scope_panel(ui, t, state, tx, content_w);
+                    ui.add_space(sp.sm);
                 }
-            }
+            });
         });
-
-        ui.add_space(sp.sm);
-
-        if state.storage_view.tab != StorageTab::Disks {
-            render_scope_bar(ui, t, state, tx);
-            ui.add_space(sp.sm);
-        }
 
         match state.storage_view.tab {
             StorageTab::Disks => render_disks_tab(ui, t, state, tx),
@@ -259,159 +254,238 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
     }
 }
 
+fn render_top_nav_group(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
+    let c = &t.colors;
+    let s = &t.shape;
+    Frame::none()
+        .fill(card_bg(t, false))
+        .stroke(Stroke::new(1.0, c.border()))
+        .rounding(Rounding::same(s.radius_sm))
+        .inner_margin(Margin::symmetric(4.0, 2.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if quiet_chip_btn(ui, t, &format!("{} Aygıtlar", icon(t, "drive")), false).clicked() {
+                    state.open_devices_page();
+                }
+                ui.label(RichText::new("|").color(c.border()).size(11.0));
+                if quiet_chip_btn(ui, t, &format!("{} Klasöre Dön", icon(t, "back")), false).clicked() {
+                    if state.nav.can_go_back() {
+                        state.go_back();
+                    } else {
+                        state.panels.close_modal_or_canvas();
+                    }
+                }
+            });
+        });
+}
+
 fn render_health_legend(ui: &mut Ui, t: &AexTheme, is_disk: bool) {
     let c = &t.colors;
     let items = if is_disk {
         [
-            (c.success(), "Sağlıklı (<50%)"),
-            (c.info(), "Orta (50–74%)"),
-            (c.warning(), "Yoğun (75–89%)"),
-            (c.danger(), "Kritik / Hata (>=90%)"),
+            (c.success(), "<50%"),
+            (c.info(), "50–74%"),
+            (c.warning(), "75–89%"),
+            (c.danger(), "≥90% / Kritik"),
         ]
     } else {
         [
-            (c.success(), "Düşük Alan (<12%)"),
-            (c.info(), "Orta (12–29%)"),
-            (c.warning(), "Büyük (30–54%)"),
-            (c.danger(), "Baskın (>=55%)"),
+            (c.success(), "<12%"),
+            (c.info(), "12–29%"),
+            (c.warning(), "30–54%"),
+            (c.danger(), "≥55% Baskın"),
         ]
     };
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for (col, lbl) in items {
-            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(dot_r.center(), 4.0, col);
+            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(dot_r.center(), 3.8, col);
             ui.label(RichText::new(lbl).color(c.text_secondary()).size(11.0));
-            ui.add_space(6.0);
         }
     });
 }
 
-fn render_scope_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+fn render_unified_scope_panel(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    tx: &Sender<BackendMsg>,
+    panel_w: f32,
+) {
     let c = &t.colors;
     let sp = &t.spacing;
     let s = &t.shape;
+    let inner_w = (panel_w - 22.0).max(140.0);
+    let cur_scope = state.storage_view.scope_path.clone();
 
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(sp.md);
-        ui.label(
-            RichText::new("Kapsam:")
-                .color(c.text_hint())
-                .size(t.typography.size_xs)
-                .strong(),
-        );
+    Frame::none()
+        .fill(card_bg(t, false))
+        .stroke(Stroke::new(1.0, c.border()))
+        .rounding(Rounding::same(s.radius_md))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_max_width(inner_w);
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
 
-        let cur_scope = state.storage_view.scope_path.clone();
-        if cur_scope != "/" {
-            if let Some(parent) = std::path::Path::new(&cur_scope).parent() {
-                let parent_str = parent.to_string_lossy().to_string();
-                let parent_clean = if parent_str.is_empty() { "/".to_string() } else { parent_str };
-                if small_action_btn(ui, t, &format!("{} Üst", icon(t, "up")), false).clicked() {
-                    state.storage_view.scope_path = parent_clean.clone();
-                    state.storage_view.scope_edit_buf = parent_clean;
-                    state.storage_view.tree_last_root = None;
-                }
-            }
-        }
+                // Satır 1: Yol girişi + Gözat + Uygula + Tek Birincil Tarama Düğmesi
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.label(RichText::new("Hedef:").color(c.text_hint()).size(t.typography.size_xs).strong());
+                    let edit_w = (inner_w - 310.0).clamp(130.0, 440.0);
+                    let te = ui.add_sized(
+                        Vec2::new(edit_w, 24.0),
+                        TextEdit::singleline(&mut state.storage_view.scope_edit_buf)
+                            .font(FontId::new(t.typography.size_xs, FontFamily::Monospace))
+                            .text_color(c.text_primary()),
+                    );
+                    let enter_applied = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_applied || small_action_btn(ui, t, "Uygula", false).clicked() {
+                        let trimmed = state.storage_view.scope_edit_buf.trim().to_string();
+                        if !trimmed.is_empty() && std::path::Path::new(&trimmed).exists() {
+                            state.storage_view.scope_path = trimmed;
+                            state.storage_view.tree_last_root = None;
+                        } else {
+                            state.notify.warning(format!("Geçerli klasör bulunamadı: {}", trimmed));
+                        }
+                    }
 
-        let active_dir = state.active_pane_dir();
-        if small_action_btn(ui, t, "Aktif Klasör", cur_scope == active_dir)
-            .on_hover_text(&active_dir)
-            .clicked()
-        {
-            state.storage_view.scope_path = active_dir.clone();
-            state.storage_view.scope_edit_buf = active_dir;
-            state.storage_view.tree_last_root = None;
-        }
+                    if small_action_btn(ui, t, &format!("{} Gözat", icon(t, "folder")), false)
+                        .on_hover_text("Özel bir klasör veya disk dizini seç")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let tx2 = tx.clone();
+                        let initial = state.storage_view.scope_path.clone();
+                        std::thread::spawn(move || {
+                            let picked = std::process::Command::new("zenity")
+                                .args(["--file-selection", "--directory", "--filename", &format!("{}/", initial.trim_end_matches('/'))])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                .or_else(|| {
+                                    std::process::Command::new("kdialog")
+                                        .args(["--getexistingdirectory", &initial])
+                                        .output()
+                                        .ok()
+                                        .filter(|o| o.status.success())
+                                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                });
+                            if let Some(p) = picked.filter(|s| !s.is_empty()) {
+                                let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::PickedScopePath(p)));
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home".to_string());
-        if small_action_btn(ui, t, "Home", cur_scope == home)
-            .on_hover_text(&home)
-            .clicked()
-        {
-            state.storage_view.scope_path = home.clone();
-            state.storage_view.scope_edit_buf = home;
-            state.storage_view.tree_last_root = None;
-        }
+                    // Aktif sekmeye göre tek Birincil Tarama CTA'sı
+                    match state.storage_view.tab {
+                        StorageTab::Tree => {
+                            if state.storage_view.tree_scanning {
+                                if small_action_btn(ui, t, "■ İptal Et", true).clicked() {
+                                    if let Some(ref p) = state.storage_view.tree_progress {
+                                        p.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            } else if primary_action_btn(ui, t, &format!("{} Taramayı Başlat", icon(t, "search"))).clicked() {
+                                start_tree_scan(state, ui.ctx().clone(), tx, state.storage_view.scope_path.clone());
+                            }
+                        }
+                        StorageTab::Duplicates => {
+                            if state.storage_view.dup_scanning {
+                                if small_action_btn(ui, t, "■ İptal Et", true).clicked() {
+                                    if let Some(ref p) = state.storage_view.dup_progress {
+                                        p.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                let min_b = DUP_MIN_SIZE_OPTIONS
+                                    .get(state.storage_view.dup_min_size_idx)
+                                    .map(|x| x.0)
+                                    .unwrap_or(100 * 1024);
+                                if primary_action_btn(ui, t, &format!("{} Yinelenenleri Tara", icon(t, "search"))).clicked() {
+                                    start_dup_scan(state, ui.ctx().clone(), tx, state.storage_view.scope_path.clone(), min_b);
+                                }
+                            }
+                        }
+                        StorageTab::Cleanup => {
+                            if state.storage_view.clean_scanning {
+                                if small_action_btn(ui, t, "■ İptal Et", true).clicked() {
+                                    if let Some(ref p) = state.storage_view.clean_progress {
+                                        p.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            } else if primary_action_btn(ui, t, &format!("{} Temizliği Tara", icon(t, "search"))).clicked() {
+                                start_clean_scan(state, ui.ctx().clone(), tx, state.storage_view.scope_path.clone());
+                            }
+                        }
+                        StorageTab::Disks => {}
+                    }
+                });
 
-        if small_action_btn(ui, t, "/", cur_scope == "/").clicked() {
-            state.storage_view.scope_path = "/".to_string();
-            state.storage_view.scope_edit_buf = "/".to_string();
-            state.storage_view.tree_last_root = None;
-        }
+                ui.add_space(4.0);
 
-        if small_action_btn(ui, t, &format!("{} Klasör Seç…", icon(t, "folder")), false)
-            .on_hover_text("Özel bir klasör veya disk dizini seç")
-            .clicked()
-        {
-            let ctx = ui.ctx().clone();
-            let tx2 = tx.clone();
-            let initial = state.storage_view.scope_path.clone();
-            std::thread::spawn(move || {
-                let picked = std::process::Command::new("zenity")
-                    .args(["--file-selection", "--directory", "--filename", &format!("{}/", initial.trim_end_matches('/'))])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .or_else(|| {
-                        std::process::Command::new("kdialog")
-                            .args(["--getexistingdirectory", &initial])
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    });
-                if let Some(p) = picked.filter(|s| !s.is_empty()) {
-                    let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::PickedScopePath(p)));
-                    ctx.request_repaint();
-                }
+                // Satır 2: Sakin Hızlı Konum Şeridi + İkincil Durum / Filtre
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.label(RichText::new("Hızlı:").color(c.text_hint()).size(11.0));
+
+                    if cur_scope != "/" {
+                        if let Some(parent) = std::path::Path::new(&cur_scope).parent() {
+                            let parent_str = parent.to_string_lossy().to_string();
+                            let parent_clean = if parent_str.is_empty() { "/".to_string() } else { parent_str };
+                            if quiet_chip_btn(ui, t, &format!("{} Üst", icon(t, "up")), false).clicked() {
+                                state.storage_view.scope_path = parent_clean.clone();
+                                state.storage_view.scope_edit_buf = parent_clean;
+                                state.storage_view.tree_last_root = None;
+                            }
+                        }
+                    }
+
+                    let active_dir = state.active_pane_dir();
+                    if quiet_chip_btn(ui, t, "Aktif", cur_scope == active_dir).on_hover_text(&active_dir).clicked() {
+                        state.storage_view.scope_path = active_dir.clone();
+                        state.storage_view.scope_edit_buf = active_dir;
+                        state.storage_view.tree_last_root = None;
+                    }
+
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/home".to_string());
+                    if quiet_chip_btn(ui, t, "Ev", cur_scope == home).on_hover_text(&home).clicked() {
+                        state.storage_view.scope_path = home.clone();
+                        state.storage_view.scope_edit_buf = home;
+                        state.storage_view.tree_last_root = None;
+                    }
+
+                    if quiet_chip_btn(ui, t, "/", cur_scope == "/").clicked() {
+                        state.storage_view.scope_path = "/".to_string();
+                        state.storage_view.scope_edit_buf = "/".to_string();
+                        state.storage_view.tree_last_root = None;
+                    }
+
+                    let drives = state.sidebar.drives.clone();
+                    for d in drives.into_iter().take(4) {
+                        if d.mount_point.is_empty() || d.mount_point == "/" {
+                            continue;
+                        }
+                        let lbl = if d.name.trim().is_empty() {
+                            d.mount_point.clone()
+                        } else {
+                            truncate(&d.name, 14)
+                        };
+                        if quiet_chip_btn(ui, t, &lbl, cur_scope == d.mount_point).on_hover_text(&d.mount_point).clicked() {
+                            state.storage_view.scope_path = d.mount_point.clone();
+                            state.storage_view.scope_edit_buf = d.mount_point;
+                            state.storage_view.tree_last_root = None;
+                        }
+                    }
+                });
+                let _ = sp;
             });
-        }
-
-        let drives = state.sidebar.drives.clone();
-        for d in drives.into_iter().take(5) {
-            if d.mount_point.is_empty() || d.mount_point == "/" {
-                continue;
-            }
-            let lbl = if d.name.trim().is_empty() {
-                d.mount_point.clone()
-            } else {
-                truncate(&d.name, 16)
-            };
-            if small_action_btn(ui, t, &lbl, cur_scope == d.mount_point)
-                .on_hover_text(&d.mount_point)
-                .clicked()
-            {
-                state.storage_view.scope_path = d.mount_point.clone();
-                state.storage_view.scope_edit_buf = d.mount_point;
-                state.storage_view.tree_last_root = None;
-            }
-        }
-    });
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(sp.md);
-        ui.label(RichText::new("Yol:").color(c.text_hint()).size(t.typography.size_xs));
-        let te = ui.add_sized(
-            Vec2::new((ui.available_width() - 160.0).clamp(180.0, 480.0), 24.0),
-            TextEdit::singleline(&mut state.storage_view.scope_edit_buf)
-                .font(FontId::new(t.typography.size_xs, FontFamily::Monospace))
-                .text_color(c.text_primary()),
-        );
-        let apply_path = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-            || small_action_btn(ui, t, "Kapsamı Uygula", false).clicked();
-        if apply_path {
-            let trimmed = state.storage_view.scope_edit_buf.trim().to_string();
-            if !trimmed.is_empty() && std::path::Path::new(&trimmed).exists() {
-                state.storage_view.scope_path = trimmed;
-                state.storage_view.tree_last_root = None;
-            } else {
-                state.notify.warning(format!("Geçerli klasör bulunamadı: {}", trimmed));
-            }
-        }
-        let _ = s;
-    });
+        });
 }
 
 // ── Sekme 0: Windows Disk Yönetimi Tarzı Fiziksel Diskler & Araçlar ─────────────
@@ -458,28 +532,47 @@ fn render_disks_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender
         spawn_refresh_disks(state, ui.ctx().clone(), tx);
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(sp.md);
-        if small_action_btn(ui, t, &format!("{} Diskleri Yenile", icon(t, "refresh")), false).clicked() {
-            spawn_refresh_disks(state, ui.ctx().clone(), tx);
-        }
-        if state.storage_view.disks_loading || state.storage_view.disk_busy {
-            ui.spinner();
-            ui.label(RichText::new("Disk işlemi yürütülüyor…").color(c.accent()).size(t.typography.size_xs));
-        }
-        ui.add_space(sp.md);
-        render_health_legend(ui, t, true);
-    });
+    let full_w = (ui.available_width() - sp.md * 2.0).max(160.0);
+    let card_inner_w = (full_w - 26.0).max(140.0);
 
-    ui.add_space(sp.xs);
+    // ── Tek Birleşik Disk Araç Çubuğu ────────────────────────────────────────
     ui.horizontal(|ui| {
         ui.add_space(sp.md);
-        ui.label(
-            RichText::new("İpucu: Bir bölüme sağ tıklayarak (veya seçip üst düğmelerden) Bağla, Analiz Et, Denetle, Onar (ntfsfix/fsck), SMART, Kurtarma veya Biçimlendir araçlarına erişebilirsiniz.")
-                .color(c.text_hint())
-                .size(11.0),
-        );
+        Frame::none()
+            .fill(card_bg(t, false))
+            .stroke(Stroke::new(1.0, c.border()))
+            .rounding(Rounding::same(s.radius_md))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.set_max_width(card_inner_w);
+                ui.vertical(|ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        if small_action_btn(ui, t, &format!("{} Yenile", icon(t, "refresh")), false).clicked() {
+                            spawn_refresh_disks(state, ui.ctx().clone(), tx);
+                        }
+                        if state.storage_view.disks_loading || state.storage_view.disk_busy {
+                            ui.spinner();
+                            ui.label(RichText::new("İşlem yürütülüyor…").color(c.accent()).size(11.0));
+                        }
+                        ui.label(RichText::new("|").color(c.border()).size(12.0));
+                        render_health_legend(ui, t, true);
+                        ui.label(RichText::new("|").color(c.border()).size(12.0));
+                        ui.label(
+                            RichText::new("ⓘ Sağ tık → Disk Araçları")
+                                .color(c.text_hint())
+                                .size(11.0),
+                        )
+                        .on_hover_text(
+                            "Herhangi bir bölüm kutusuna veya satırına sağ tıklayarak (ya da seçip) Bağla, Analiz Et, Denetle (fsck/ntfsfix), Onar, SMART Testi, Veri Kurtarma ve Biçimlendir araçlarını açabilirsiniz.",
+                        );
+                    });
+                });
+            });
     });
+
     ui.add_space(sp.sm);
 
     let disks = state.storage_view.physical_disks.clone();
@@ -498,15 +591,13 @@ fn render_disks_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender
                             ui.label(RichText::new("Fiziksel disk ve bölümler okunuyor (tarama başlatılmaz)…").color(c.text_secondary()));
                         });
                     } else {
-                        ui.label(RichText::new("Gösterilecek fiziksel disk bulunamadı. 'Diskleri Yenile' deneyin.").color(c.text_hint()));
+                        ui.label(RichText::new("Gösterilecek fiziksel disk bulunamadı. 'Yenile' deneyin.").color(c.text_hint()));
                     }
                 });
         });
         return;
     }
 
-    let full_w = (ui.available_width() - sp.md * 2.0).max(160.0);
-    let card_inner_w = (full_w - 26.0).max(140.0);
     let mut selected_part: Option<PartitionInfo> = None;
 
     for (disk_idx, disk) in disks.iter().enumerate() {
@@ -529,7 +620,7 @@ fn render_disks_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender
         ui.add_space(sp.sm);
     }
 
-    // Seçili bölüm hızlı araç çubuğu (sol tık / dokunmatik kolaylığı)
+    // Seçili bölüm düzenli gruplu araç çubuğu
     if let Some(ref part) = selected_part {
         ui.horizontal(|ui| {
             ui.add_space(sp.md);
@@ -541,58 +632,61 @@ fn render_disks_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(card_inner_w);
+                        ui.set_max_width(card_inner_w);
                         ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("Seçili Bölüm: {} ({})", part.display_name(), part.device))
-                                .color(c.accent())
-                                .strong()
-                                .size(t.typography.size_xs),
-                        );
-                        ui.separator();
-                        if part.is_mounted() {
-                            if small_action_btn(ui, t, "📂 Klasörde Aç", false).clicked() {
-                                state.panels.close_modal_or_canvas();
-                                state.navigate(part.mount_point.clone());
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            ui.label(
+                                RichText::new(format!("Seçili: {} ({})", part.display_name(), part.name))
+                                    .color(c.accent())
+                                    .strong()
+                                    .size(t.typography.size_xs),
+                            );
+                            ui.label(RichText::new("|").color(c.border()).size(12.0));
+                            if part.is_mounted() {
+                                if small_action_btn(ui, t, "Aç", false).clicked() {
+                                    state.panels.close_modal_or_canvas();
+                                    state.navigate(part.mount_point.clone());
+                                }
+                                if small_action_btn(ui, t, "Alan Analizi", true).clicked() {
+                                    state.storage_view.scope_path = part.mount_point.clone();
+                                    state.storage_view.scope_edit_buf = part.mount_point.clone();
+                                    state.storage_view.tab = StorageTab::Tree;
+                                    start_tree_scan(state, ui.ctx().clone(), tx, part.mount_point.clone());
+                                }
+                            } else if !part.is_swap {
+                                if small_action_btn(ui, t, "Bağla ve Aç", true).clicked() {
+                                    let dev = part.to_block_device();
+                                    crate::ui::sidebar::trigger_direct_mount_and_open(state, &dev, tx);
+                                }
                             }
-                            if small_action_btn(ui, t, "📊 Treemap Tara", true).clicked() {
-                                state.storage_view.scope_path = part.mount_point.clone();
-                                state.storage_view.scope_edit_buf = part.mount_point.clone();
-                                state.storage_view.tab = StorageTab::Tree;
-                                start_tree_scan(state, ui.ctx().clone(), tx, part.mount_point.clone());
+                            ui.label(RichText::new("|").color(c.border()).size(12.0));
+                            if small_action_btn(ui, t, "Denetle", false).clicked() {
+                                let d = part.device.clone();
+                                let fs = part.fs_type.clone();
+                                let mp = part.mount_point.clone();
+                                spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Denetim: {}", d), move || {
+                                    check_or_repair_fs(&d, &fs, &mp, false, None)
+                                });
                             }
-                        } else if !part.is_swap {
-                            if small_action_btn(ui, t, "⏏ Bağla ve Aç", true).clicked() {
-                                let dev = part.to_block_device();
-                                crate::ui::sidebar::trigger_direct_mount_and_open(state, &dev, tx);
+                            if !part.is_system && small_action_btn(ui, t, "Onar", false).clicked() {
+                                let d = part.device.clone();
+                                let fs = part.fs_type.clone();
+                                let mp = part.mount_point.clone();
+                                spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Onarım: {}", d), move || {
+                                    check_or_repair_fs(&d, &fs, &mp, true, None)
+                                });
                             }
-                        }
-                        if small_action_btn(ui, t, "🩺 Denetle (RO)", false).clicked() {
-                            let d = part.device.clone();
-                            let fs = part.fs_type.clone();
-                            let mp = part.mount_point.clone();
-                            spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Denetim: {}", d), move || {
-                                check_or_repair_fs(&d, &fs, &mp, false, None)
-                            });
-                        }
-                        if !part.is_system && small_action_btn(ui, t, "🛠 Onar", false).clicked() {
-                            let d = part.device.clone();
-                            let fs = part.fs_type.clone();
-                            let mp = part.mount_point.clone();
-                            spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Onarım: {}", d), move || {
-                                check_or_repair_fs(&d, &fs, &mp, true, None)
-                            });
-                        }
-                        if small_action_btn(ui, t, "🛡 Kurtarma", false).clicked() {
-                            let d = part.device.clone();
-                            let fs = part.fs_type.clone();
-                            let mp = part.mount_point.clone();
-                            spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Veri Kurtarma: {}", d), move || {
-                                probe_recovery_tools(&d, &mp, &fs)
-                            });
-                        }
-                        if !part.is_system && !part.is_swap && small_action_btn(ui, t, "⚠ Biçimlendir…", false).clicked() {
-                            open_format_modal(state, part);
-                        }
+                            if small_action_btn(ui, t, "Kurtarma", false).clicked() {
+                                let d = part.device.clone();
+                                let fs = part.fs_type.clone();
+                                let mp = part.mount_point.clone();
+                                spawn_disk_tool(state, ui.ctx().clone(), tx, format!("Veri Kurtarma: {}", d), move || {
+                                    probe_recovery_tools(&d, &mp, &fs)
+                                });
+                            }
+                            if !part.is_system && !part.is_swap && small_action_btn(ui, t, "Biçimlendir…", false).clicked() {
+                                open_format_modal(state, part);
+                            }
                         });
                     });
                 });
@@ -684,25 +778,33 @@ fn render_single_physical_disk_card(
     let c = &t.colors;
     let s = &t.shape;
 
-    // Disk başlığı: Disk 0 — nvme0n1 — Model | GPT | NVME | Boyut
+    // Disk başlığı: Disk 0 · Model  (/dev/nvme0n1 · NVMe · GPT · 1.82 TB)  [SMART]
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
         let dev_ico = if disk.removable { icon(t, "usb") } else { icon(t, "drive") };
         let title_model = if disk.model.is_empty() { "Fiziksel Disk" } else { disk.model.as_str() };
         ui.label(
-            RichText::new(format!("{} Disk {}: {} ({})", dev_ico, disk_idx, disk.name, title_model))
+            RichText::new(format!("{} Disk {}: {}", dev_ico, disk_idx, title_model))
                 .color(c.text_primary())
                 .strong()
                 .size(t.typography.size_sm),
         );
-        if !disk.transport.is_empty() {
-            badge_pill(ui, t, &disk.transport, c.info());
-        }
-        if !disk.part_table.is_empty() {
-            badge_pill(ui, t, &disk.part_table, c.text_secondary());
-        }
-        badge_pill(ui, t, &human_size(disk.size_bytes), c.accent());
+        let meta_parts: String = if disk.part_table.is_empty() {
+            format!("{} · {} · {}", disk.device, disk.transport, human_size(disk.size_bytes))
+        } else {
+            format!("{} · {} · {} · {}", disk.device, disk.transport, disk.part_table, human_size(disk.size_bytes))
+        };
+        ui.label(
+            RichText::new(meta_parts)
+                .color(c.text_hint())
+                .size(11.0)
+                .family(FontFamily::Monospace),
+        );
 
-        if small_action_btn(ui, t, "❤ SMART Sağlık", false).clicked() {
+        if quiet_chip_btn(ui, t, "❤ SMART", false)
+            .on_hover_text(format!("{} üzerinde SMART sağlık testi çalıştır", disk.device))
+            .clicked()
+        {
             let ddev = disk.device.clone();
             spawn_disk_tool(state, ui.ctx().clone(), tx, format!("SMART: {}", ddev), move || {
                 probe_smart_health(&ddev, None)
@@ -849,6 +951,26 @@ fn render_single_physical_disk_card(
     });
 
     ui.add_space(6.0);
+
+    // Tablo başlığı
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    if ui.is_rect_visible(hdr_rect) {
+        ui.painter().text(
+            Pos2::new(hdr_rect.left() + 20.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            "Bölüm",
+            FontId::new(10.5, FontFamily::Proportional),
+            c.text_hint(),
+        );
+        ui.painter().text(
+            Pos2::new(hdr_rect.right() - 8.0, hdr_rect.center().y),
+            Align2::RIGHT_CENTER,
+            "Tür · Kullanım · Bağlama",
+            FontId::new(10.5, FontFamily::Proportional),
+            c.text_hint(),
+        );
+        ui.painter().hline(hdr_rect.left()..=hdr_rect.right(), hdr_rect.bottom(), Stroke::new(0.8, c.border()));
+    }
 
     // Bölümler alt tablo satırları (net okuma & kolay sağ tık)
     for part in &disk.partitions {
@@ -1033,18 +1155,6 @@ fn render_partition_context_menu(
     }
 }
 
-fn badge_pill(ui: &mut Ui, _t: &AexTheme, txt: &str, col: Color32) {
-    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26);
-    Frame::none()
-        .fill(fill)
-        .stroke(Stroke::new(0.8, col))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(6.0, 1.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(txt).color(col).size(10.5).strong());
-        });
-}
-
 fn render_format_dialog(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
     let Some(mut dlg) = state.storage_view.format_dialog.clone() else { return; };
     let c = &t.colors;
@@ -1148,35 +1258,24 @@ fn render_tree_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<
     let s = &t.shape;
     let scope = state.storage_view.scope_path.clone();
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(sp.md);
-        if state.storage_view.tree_scanning {
-            if small_action_btn(ui, t, "Taramayı İptal Et", true).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            render_health_legend(ui, t, false);
+            if state.storage_view.tree_scanning {
+                ui.add_space(sp.sm);
                 if let Some(ref p) = state.storage_view.tree_progress {
-                    p.cancel.store(true, Ordering::Relaxed);
+                    let f = p.files_seen.load(Ordering::Relaxed);
+                    let b = p.bytes_seen.load(Ordering::Relaxed);
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Taranıyor: {} dosya · {}", f, human_size(b)))
+                            .color(c.accent())
+                            .size(t.typography.size_xs),
+                    );
                 }
             }
-            if let Some(ref p) = state.storage_view.tree_progress {
-                let f = p.files_seen.load(Ordering::Relaxed);
-                let b = p.bytes_seen.load(Ordering::Relaxed);
-                ui.label(
-                    RichText::new(format!("Taranıyor... {} dosya · {}", f, human_size(b)))
-                        .color(c.accent())
-                        .size(t.typography.size_xs),
-                );
-            }
-        } else if small_action_btn(
-            ui,
-            t,
-            &format!("{} Taramayı Başlat", icon(t, "search")),
-            true,
-        )
-        .clicked()
-        {
-            start_tree_scan(state, ui.ctx().clone(), tx, scope.clone());
-        }
-        ui.add_space(sp.md);
-        render_health_legend(ui, t, false);
+        });
     });
 
     ui.add_space(sp.sm);
@@ -1198,14 +1297,14 @@ fn render_tree_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<
                     } else {
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new("Otomatik tarama devre dışı — yalnızca seçtiğiniz kapsam taranır.")
+                                RichText::new("Alan Analizi (Treemap) Hazır")
                                     .color(c.text_primary())
                                     .strong()
                                     .size(t.typography.size_sm),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(format!("Hedef kapsam: {} — Başlatmak için 'Taramayı Başlat' düğmesine tıklayın.", scope))
+                                RichText::new(format!("Seçili hedef: {} — Başlamak için yukarıdaki 'Taramayı Başlat' düğmesine tıklayın.", scope))
                                     .color(c.text_secondary())
                                     .size(t.typography.size_xs),
                             );
@@ -1245,7 +1344,7 @@ fn render_tree_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<
     ui.add_space(sp.sm);
 
     // Görsel Orantılı Treemap
-    let treemap_w = (ui.available_width() - sp.md * 2.0).max(260.0);
+    let treemap_w = (ui.available_width() - sp.md * 2.0).max(160.0);
     ui.horizontal(|ui| {
         ui.add_space(sp.md);
         if let Some(clicked_node) = render_treemap_canvas(ui, t, &res, treemap_w, 210.0) {
@@ -1263,7 +1362,7 @@ fn render_tree_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<
     ui.add_space(sp.md);
 
     // Alt tablo: Sol = Alt Öğe Dağılımı | Sağ = En Büyük 25 Dosya
-    let half_w = ((treemap_w - sp.md) / 2.0).max(220.0);
+    let half_w = ((treemap_w - sp.md) / 2.0).max(140.0);
     ui.horizontal(|ui| {
         ui.add_space(sp.md);
         // Sol: Alt klasörler/dosyalar
@@ -1523,48 +1622,29 @@ fn render_duplicates_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &S
     let c = &t.colors;
     let sp = &t.spacing;
     let s = &t.shape;
-    let scope = state.storage_view.scope_path.clone();
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(sp.md);
-        ui.label(RichText::new("Min Boyut:").color(c.text_hint()).size(t.typography.size_xs));
-        for (idx, &(_, lbl)) in DUP_MIN_SIZE_OPTIONS.iter().enumerate() {
-            if small_action_btn(ui, t, lbl, state.storage_view.dup_min_size_idx == idx).clicked() {
-                state.storage_view.dup_min_size_idx = idx;
-            }
-        }
-
-        ui.add_space(sp.sm);
-        if state.storage_view.dup_scanning {
-            if small_action_btn(ui, t, "İptal Et", true).clicked() {
-                if let Some(ref p) = state.storage_view.dup_progress {
-                    p.cancel.store(true, Ordering::Relaxed);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(RichText::new("Min Boyut:").color(c.text_hint()).size(t.typography.size_xs));
+            for (idx, &(_, lbl)) in DUP_MIN_SIZE_OPTIONS.iter().enumerate() {
+                if quiet_chip_btn(ui, t, lbl, state.storage_view.dup_min_size_idx == idx).clicked() {
+                    state.storage_view.dup_min_size_idx = idx;
                 }
             }
-            if let Some(ref p) = state.storage_view.dup_progress {
-                let f = p.files_seen.load(Ordering::Relaxed);
-                ui.label(
-                    RichText::new(format!("{} dosya incelendi...", f))
-                        .color(c.accent())
-                        .size(t.typography.size_xs),
-                );
+            if state.storage_view.dup_scanning {
+                if let Some(ref p) = state.storage_view.dup_progress {
+                    let f = p.files_seen.load(Ordering::Relaxed);
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("{} dosya incelendi...", f))
+                            .color(c.accent())
+                            .size(t.typography.size_xs),
+                    );
+                }
             }
-        } else {
-            let min_b = DUP_MIN_SIZE_OPTIONS
-                .get(state.storage_view.dup_min_size_idx)
-                .map(|x| x.0)
-                .unwrap_or(100 * 1024);
-            if small_action_btn(
-                ui,
-                t,
-                &format!("{} Yinelenenleri Tara (Sıfır Yanlış-Pozitif)", icon(t, "search")),
-                true,
-            )
-            .clicked()
-            {
-                start_dup_scan(state, ui.ctx().clone(), tx, scope, min_b);
-            }
-        }
+        });
     });
 
     ui.add_space(sp.sm);
@@ -1573,13 +1653,18 @@ fn render_duplicates_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &S
         let Some(ref dup_res) = state.storage_view.dup_result else {
             ui.horizontal(|ui| {
                 ui.add_space(sp.md);
-                ui.label(
-                    RichText::new(
-                        "Boyut + Örnek Parmak İzi + Bayt-Bayt Karşılaştırma ile birebir aynı dosyaları güvenle bulun.",
-                    )
-                    .color(c.text_hint())
-                    .size(t.typography.size_sm),
-                );
+                Frame::none()
+                    .fill(card_bg(t, false))
+                    .stroke(Stroke::new(1.0, c.border()))
+                    .rounding(Rounding::same(s.radius_md))
+                    .inner_margin(Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Boyut + Parmak İzi + Bayt-Bayt Karşılaştırma ile birebir kopya dosyaları bulmak için yukarıdan 'Yinelenenleri Tara'ya tıklayın.")
+                                .color(c.text_secondary())
+                                .size(t.typography.size_xs),
+                        );
+                    });
             });
             return;
         };
@@ -1796,47 +1881,37 @@ fn render_cleanup_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Send
     let s = &t.shape;
     let scope = state.storage_view.scope_path.clone();
 
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(sp.md);
-        if state.storage_view.clean_scanning {
-            if small_action_btn(ui, t, "Taramayı İptal Et", true).clicked() {
-                if let Some(ref p) = state.storage_view.clean_progress {
-                    p.cancel.store(true, Ordering::Relaxed);
+    if state.storage_view.clean_scanning || state.storage_view.clean_result.is_some() {
+        ui.horizontal(|ui| {
+            ui.add_space(sp.md);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if state.storage_view.clean_scanning {
+                    ui.spinner();
+                    ui.label(RichText::new("Temizlenebilir hedefler taranıyor...").color(c.accent()));
                 }
-            }
-            ui.spinner();
-            ui.label(RichText::new("Temizlenebilir hedefler taranıyor...").color(c.accent()));
-        } else if small_action_btn(
-            ui,
-            t,
-            &format!("{} Temizlik Taramasını Başlat", icon(t, "search")),
-            true,
-        )
-        .clicked()
-        {
-            start_clean_scan(state, ui.ctx().clone(), tx, scope.clone());
-        }
-
-        if let Some(ref mut clean_res) = state.storage_view.clean_result {
-            if small_action_btn(ui, t, "Güvenli Önerilenler (Çöp + Thumbnail)", false).clicked() {
-                for tgt in &mut clean_res.targets {
-                    tgt.selected = matches!(tgt.kind, CleanupKind::Trash | CleanupKind::Thumbnails);
+                if let Some(ref mut clean_res) = state.storage_view.clean_result {
+                    ui.label(RichText::new("Seçim:").color(c.text_hint()).size(t.typography.size_xs));
+                    if quiet_chip_btn(ui, t, "Güvenli Önerilenler", false).clicked() {
+                        for tgt in &mut clean_res.targets {
+                            tgt.selected = matches!(tgt.kind, CleanupKind::Trash | CleanupKind::Thumbnails);
+                        }
+                    }
+                    if quiet_chip_btn(ui, t, "Tümü", false).clicked() {
+                        for tgt in &mut clean_res.targets {
+                            tgt.selected = true;
+                        }
+                    }
+                    if quiet_chip_btn(ui, t, "Hiçbiri", false).clicked() {
+                        for tgt in &mut clean_res.targets {
+                            tgt.selected = false;
+                        }
+                    }
                 }
-            }
-            if small_action_btn(ui, t, "Tümünü Seç", false).clicked() {
-                for tgt in &mut clean_res.targets {
-                    tgt.selected = true;
-                }
-            }
-            if small_action_btn(ui, t, "Hiçbiri", false).clicked() {
-                for tgt in &mut clean_res.targets {
-                    tgt.selected = false;
-                }
-            }
-        }
-    });
-
-    ui.add_space(sp.sm);
+            });
+        });
+        ui.add_space(sp.sm);
+    }
 
     let Some(ref mut clean_res) = state.storage_view.clean_result else {
         if !state.storage_view.clean_scanning {
@@ -1850,7 +1925,7 @@ fn render_cleanup_tab(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Send
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Otomatik tarama kapalı — Çöp kutusu, küçük resim önbelleği, kullanıcı önbellekleri ve {} içindeki build artıklarını kontrol etmek için 'Temizlik Taramasını Başlat'a tıklayın.",
+                                "Temizlik Tarayıcısı Hazır — Çöp kutusu, küçük resim önbellekleri ve {} içindeki build artıklarını incelemek için yukarıdaki 'Temizliği Tara' düğmesine tıklayın.",
                                 scope
                             ))
                             .color(c.text_secondary())
@@ -2098,20 +2173,60 @@ fn card_bg(t: &AexTheme, hovered: bool) -> Color32 {
     }
 }
 
-fn pill_button(ui: &mut Ui, t: &AexTheme, active: bool, label: &str) -> Response {
+fn segmented_tab_btn(ui: &mut Ui, t: &AexTheme, active: bool, label: &str) -> Response {
     let c = &t.colors;
     let s = &t.shape;
     ui.add(
         Button::new(
             RichText::new(label)
                 .color(if active { readable_on(c.accent()) } else { c.text_secondary() })
-                .size(t.typography.size_sm)
+                .size(t.typography.size_xs)
                 .strong(),
         )
-        .fill(if active { c.accent() } else { card_bg(t, false) })
-        .stroke(Stroke::new(1.0, if active { c.accent() } else { c.border() }))
-        .rounding(Rounding::same(s.radius_md))
-        .min_size(Vec2::new(0.0, 30.0)),
+        .fill(if active { c.accent() } else { Color32::TRANSPARENT })
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(s.radius_sm))
+        .min_size(Vec2::new(0.0, 26.0)),
+    )
+}
+
+fn primary_action_btn(ui: &mut Ui, t: &AexTheme, label: &str) -> Response {
+    let c = &t.colors;
+    let s = &t.shape;
+    ui.add(
+        Button::new(
+            RichText::new(label)
+                .color(readable_on(c.accent()))
+                .size(t.typography.size_xs)
+                .strong(),
+        )
+        .fill(c.accent())
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(s.radius_sm))
+        .min_size(Vec2::new(0.0, 24.0)),
+    )
+}
+
+fn quiet_chip_btn(ui: &mut Ui, t: &AexTheme, label: &str, active: bool) -> Response {
+    let c = &t.colors;
+    let s = &t.shape;
+    ui.add(
+        Button::new(
+            RichText::new(label)
+                .color(if active { c.accent() } else { c.text_secondary() })
+                .size(11.5),
+        )
+        .fill(if active {
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 28)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if active {
+            Stroke::new(1.0, c.accent_dim())
+        } else {
+            Stroke::NONE
+        })
+        .rounding(Rounding::same(s.radius_sm)),
     )
 }
 
