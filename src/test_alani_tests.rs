@@ -4326,4 +4326,278 @@ mod tests {
             theme.colors.danger()
         );
     }
+
+    #[test]
+    fn test_74_live_folder_type_filter_and_code_category() {
+        use crate::backend::fs_ops::{FileEntry, SearchTypeFilter};
+        use crate::state::AppState;
+        use std::sync::Arc;
+
+        let mut st = AppState::new();
+        let make = |name: &str, is_dir: bool| FileEntry {
+            name: name.to_string(),
+            path: format!("/tmp/mock/{}", name),
+            is_dir,
+            is_symlink: false,
+            size: if is_dir { 0 } else { 512 },
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: if is_dir { "rwxr-xr-x".into() } else { "rw-r--r--".into() },
+            mime_type: String::new(),
+            extension: name.rsplit('.').next().filter(|_| name.contains('.')).unwrap_or("").to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        st.dir.entries = Arc::new(vec![
+            make("src", true),
+            make("main.rs", false),
+            make("app.py", false),
+            make("cover.png", false),
+            make("backup.tar.gz", false),
+            make("readme.md", false),
+        ]);
+
+        assert_eq!(st.dir.visible_entries("").len(), 6);
+
+        st.search.quick_filter_bar = true;
+        st.set_dir_type_filter(SearchTypeFilter::Code);
+        let code_names: Vec<_> = st.dir.visible_entries("").iter().map(|e| e.name.clone()).collect();
+        assert_eq!(code_names, vec!["main.rs".to_string(), "app.py".to_string()]);
+
+        st.set_dir_type_filter(SearchTypeFilter::Folders);
+        let dir_names: Vec<_> = st.dir.visible_entries("").iter().map(|e| e.name.clone()).collect();
+        assert_eq!(dir_names, vec!["src".to_string()]);
+
+        st.set_dir_type_filter(SearchTypeFilter::Images);
+        let img_names: Vec<_> = st.dir.visible_entries("").iter().map(|e| e.name.clone()).collect();
+        assert_eq!(img_names, vec!["cover.png".to_string()]);
+
+        st.search.clear();
+        st.set_dir_type_filter(SearchTypeFilter::All);
+        assert!(!st.search.quick_filter_bar);
+        assert_eq!(st.dir.visible_entries("").len(), 6);
+    }
+
+    #[test]
+    fn test_75_workspace_presets_and_custom_save() {
+        use crate::state::{AppState, ViewMode, WorkspacePresetKind};
+
+        let settings_p = crate::theme::settings_path();
+        let prev_toml = std::fs::read_to_string(&settings_p).ok();
+
+        let mut st = AppState::new();
+        st.apply_workspace_preset(WorkspacePresetKind::Coding);
+        assert!(st.dual_pane);
+        assert!(st.terminal.open);
+        assert!(!st.panels.is_preview_open());
+        assert_eq!(st.view_mode, ViewMode::List);
+
+        st.apply_workspace_preset(WorkspacePresetKind::Media);
+        assert!(!st.dual_pane);
+        assert!(!st.terminal.open);
+        assert!(st.panels.is_preview_open());
+        assert_eq!(st.view_mode, ViewMode::Grid);
+        assert!(st.view_scale > 1.2);
+
+        st.view_mode = ViewMode::Compact;
+        st.view_scale = 1.15;
+        st.open_dual_pane();
+        let saved = st.save_custom_workspace_preset();
+        assert!(saved.dual_pane);
+        assert_eq!(saved.view_mode, "compact");
+
+        st.apply_workspace_preset(WorkspacePresetKind::Simple);
+        assert!(!st.dual_pane);
+        assert!(!st.panels.is_preview_open());
+
+        st.apply_workspace_preset(WorkspacePresetKind::Custom);
+        assert!(st.dual_pane);
+        assert_eq!(st.view_mode, ViewMode::Compact);
+        assert!((st.view_scale - 1.15).abs() < 0.01);
+
+        if let Some(orig) = prev_toml {
+            let _ = std::fs::write(&settings_p, orig);
+        } else {
+            let _ = std::fs::remove_file(&settings_p);
+        }
+    }
+
+    #[test]
+    fn test_76_storage_lazy_smart_btrfs_and_fstab_state() {
+        use crate::backend::disk_tools::{BtrfsSubvolEntry, PartitionInfo, PhysicalDiskInfo, SmartTelemetry};
+        use crate::backend::storage_cleaner::StorageAsyncResult;
+        use crate::state::{AppState, StorageTab};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+
+        // Normal file browsing başlatıldığında SMART / Btrfs asla arka planda taranmamalı
+        assert!(st.storage_view.smart_cache.is_empty());
+        assert!(st.storage_view.btrfs_dialog.is_none());
+
+        st.storage_view.tab = StorageTab::Disks;
+        st.storage_view.disks_loaded_once = true;
+        st.storage_view.physical_disks = vec![PhysicalDiskInfo {
+            name: "sda".into(),
+            device: "/dev/sda".into(),
+            model: "Crucial MX500".into(),
+            transport: "SATA".into(),
+            part_table: "GPT".into(),
+            size_bytes: 500_000_000_000,
+            removable: false,
+            partitions: vec![PartitionInfo {
+                name: "sda1".into(),
+                device: "/dev/sda1".into(),
+                parent_disk: "sda".into(),
+                size_bytes: 400_000_000_000,
+                used_bytes: 120_000_000_000,
+                avail_bytes: 280_000_000_000,
+                used_pct: 0.30,
+                fs_type: "btrfs".into(),
+                label: "Depo".into(),
+                mount_point: "/mnt/depo".into(),
+                uuid: "TEST-UUID-1234".into(),
+                ..Default::default()
+            }],
+            unallocated_bytes: 100_000_000_000,
+        }];
+
+        crate::ui::storage_view::apply_async_result(
+            &mut st,
+            StorageAsyncResult::SmartTelemetryLoaded(SmartTelemetry {
+                disk_device: "/dev/sda".into(),
+                model: "Crucial MX500".into(),
+                health_passed: true,
+                temp_c: Some(39),
+                wear_used_pct: Some(4),
+                power_on_hours: Some(500),
+                raw_report: "PASSED".into(),
+            }),
+        );
+        crate::ui::storage_view::apply_async_result(
+            &mut st,
+            StorageAsyncResult::FstabToggled {
+                uuid: "TEST-UUID-1234".into(),
+                enabled: true,
+                success: true,
+                message: "enabled".into(),
+            },
+        );
+        crate::ui::storage_view::apply_async_result(
+            &mut st,
+            StorageAsyncResult::BtrfsSubvolsLoaded {
+                device: "/dev/sda1".into(),
+                mount_point: "/mnt/depo".into(),
+                subvols: vec![BtrfsSubvolEntry {
+                    id: 260,
+                    gen_num: 12,
+                    top_level: 5,
+                    path: ".arch_explorer_snapshots/snap_1".into(),
+                    is_snapshot: true,
+                }],
+                error: None,
+            },
+        );
+
+        assert!(st.storage_view.fstab_auto_uuids.contains("TEST-UUID-1234"));
+        assert_eq!(st.storage_view.smart_cache["/dev/sda"].badge_text(), "39°C · %96 Ömür");
+        assert!(st.storage_view.btrfs_dialog.is_some());
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1150.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::storage_view::render(ui, &theme, &mut st, &tx);
+            });
+        });
+    }
+
+    #[test]
+    fn test_77_partition_op_and_iso_writer_modals_render_cleanly() {
+        use crate::backend::disk_tools::{PartitionInfo, PhysicalDiskInfo};
+        use crate::state::{AppState, IsoWriterDialogState, PartitionOpDialogState, PartitionOpKind, StorageTab};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new();
+        st.storage_view.tab = StorageTab::Disks;
+        st.storage_view.disks_loaded_once = true;
+        st.storage_view.physical_disks = vec![PhysicalDiskInfo {
+            name: "sdc".into(),
+            device: "/dev/sdc".into(),
+            model: "SanDisk Ultra".into(),
+            transport: "USB".into(),
+            part_table: "GPT".into(),
+            size_bytes: 32_000_000_000,
+            removable: true,
+            partitions: vec![PartitionInfo {
+                name: "sdc1".into(),
+                device: "/dev/sdc1".into(),
+                parent_disk: "sdc".into(),
+                size_bytes: 16_000_000_000,
+                fs_type: "ext4".into(),
+                removable: true,
+                ..Default::default()
+            }],
+            unallocated_bytes: 16_000_000_000,
+        }];
+
+        st.storage_view.partition_op_dialog = Some(PartitionOpDialogState {
+            kind: PartitionOpKind::CreateUnallocated,
+            disk_device: "/dev/sdc".into(),
+            disk_size_bytes: 32_000_000_000,
+            part_device: String::new(),
+            part_number: 0,
+            part_start_mb: 0,
+            current_size_mb: 15_000,
+            max_available_mb: 15_000,
+            target_size_mb: 8_000,
+            fs_type: "ext4".into(),
+            label: "USB_EXT".into(),
+            mount_point: String::new(),
+            confirm_buf: "UYGULA".into(),
+            password_buf: String::new(),
+            needs_password: false,
+            error: None,
+            busy: false,
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1150.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::storage_view::render(ui, &theme, &mut st, &tx);
+            });
+        });
+        assert!(st.storage_view.partition_op_dialog.is_some());
+
+        st.storage_view.partition_op_dialog = None;
+        st.storage_view.iso_writer_dialog = Some(IsoWriterDialogState {
+            iso_path: "/tmp/archlinux.iso".into(),
+            iso_size_bytes: 900_000_000,
+            selected_disk_device: "/dev/sdc".into(),
+            confirm_buf: String::new(),
+            password_buf: String::new(),
+            needs_password: false,
+            error: None,
+            busy: false,
+        });
+        let raw2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1150.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw2, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::storage_view::render(ui, &theme, &mut st, &tx);
+            });
+        });
+        assert_eq!(st.storage_view.iso_writer_dialog.as_ref().unwrap().selected_disk_device, "/dev/sdc");
+    }
 }

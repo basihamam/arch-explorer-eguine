@@ -121,12 +121,41 @@ pub fn render_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState, window_t
                             else { state.panels.open_network(); }
                         }
 
-                        // Panes (Dual Pane toggle)
+                        // Panes (Dual Pane toggle — Sağ tık: Çalışma Alanı Düzenleri)
                         let panes_active = state.dual_pane;
-                        if action_btn(ui, t, action_icon(t, "panes"), "Panes", panes_active).clicked() {
+                        let panes_resp = action_btn(ui, t, action_icon(t, "panes"), "Panes", panes_active)
+                            .on_hover_text("Çift Panel Aç/Kapat (Sol tık) · Çalışma Alanı Düzenleri (Sağ tık)");
+                        if panes_resp.clicked() {
                             if state.dual_pane { state.close_dual_pane(); }
                             else { state.open_dual_pane(); }
                         }
+                        panes_resp.context_menu(|ui| {
+                            use crate::state::WorkspacePresetKind;
+                            ui.set_min_width(240.0);
+                            ui.label(
+                                RichText::new("ÇALIŞMA ALANI DÜZENİ")
+                                    .size(9.5)
+                                    .color(c.text_hint())
+                                    .strong(),
+                            );
+                            ui.separator();
+                            for kind in [
+                                WorkspacePresetKind::Simple,
+                                WorkspacePresetKind::Coding,
+                                WorkspacePresetKind::Media,
+                                WorkspacePresetKind::Custom,
+                            ] {
+                                if ui.button(kind.label()).clicked() {
+                                    state.apply_workspace_preset(kind);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Geçerli Düzeni 'Özel' Kaydet").clicked() {
+                                state.save_custom_workspace_preset();
+                                ui.close_menu();
+                            }
+                        });
 
                         // Plugins
                         let plugins_active = state.panels.active == crate::state::ActivePanel::Plugins;

@@ -93,13 +93,15 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
             right_cluster_w += 12.0; // Safety & padding margin
 
             // Address bar & search width allocation — prevents overlap with right cluster
+            let show_filter_btn = show_search_btn && !crate::state::is_virtual_location(&state.nav.current_path);
+            let filter_reserve = if show_filter_btn { 30.0 } else { 0.0 };
             let (addr_width, search_bar_w) = if state.search.active {
-                let avail_for_nav = (total_avail_w - right_cluster_w - sp.sm).max(180.0);
+                let avail_for_nav = (total_avail_w - right_cluster_w - sp.sm - filter_reserve).max(180.0);
                 let search_w = (avail_for_nav * 0.45).clamp(130.0, 240.0);
                 let addr_w = (avail_for_nav - search_w - sp.sm).max(60.0);
                 (addr_w, Some(search_w))
             } else if show_search_btn {
-                let addr_w = (total_avail_w - right_cluster_w - 36.0).max(80.0);
+                let addr_w = (total_avail_w - right_cluster_w - 36.0 - filter_reserve).max(80.0);
                 (addr_w, None)
             } else {
                 let addr_w = (total_avail_w - right_cluster_w).max(80.0);
@@ -172,6 +174,18 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 if nav_btn(ui, t, icon(t, "search"), true, || {}).on_hover_text("Search (Ctrl+F)").clicked() {
                     state.search.active = true;
                     state.search.request_focus = true;
+                }
+            }
+            if show_filter_btn {
+                let f_active = state.search.quick_filter_bar
+                    || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All;
+                let f_color = if f_active { c.accent() } else { c.text_hint() };
+                let f_resp = icon_btn(ui, t, "\u{f0b0}", f_color)
+                    .on_hover_text("Tür Süzgeci Şeridi (Sol tık: Aç/Kapat · Sağ tık: Temizle)");
+                if f_resp.clicked() {
+                    state.search.quick_filter_bar = !state.search.quick_filter_bar;
+                } else if f_resp.secondary_clicked() {
+                    state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
                 }
             }
 
@@ -456,6 +470,10 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         });
     });
 
+    if state.search.quick_filter_bar && !crate::state::is_virtual_location(&state.nav.current_path) {
+        render_quick_filter_strip(ui, t, state);
+    }
+
     // Toolbar altına ince çizgi
     let rect = ui.min_rect();
     ui.painter().hline(
@@ -463,6 +481,83 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         rect.bottom(),
         Stroke::new(1.0_f32, c.border()),
     );
+}
+
+fn render_quick_filter_strip(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
+    use crate::backend::fs_ops::SearchTypeFilter;
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    let strip_fill = if t.effects.glass_panels {
+        Color32::from_rgba_unmultiplied(
+            c.bg_base().r(), c.bg_base().g(), c.bg_base().b(),
+            (t.effects.toolbar_opacity * 235.0) as u8,
+        )
+    } else {
+        c.bg_base()
+    };
+
+    egui::Frame {
+        fill: strip_fill,
+        inner_margin: Margin::symmetric(sp.md, 3.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        ui.set_height(22.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+            ui.label(
+                RichText::new("\u{f0b0}")
+                    .size(t.typography.size_xs)
+                    .color(if state.dir.type_filter == SearchTypeFilter::All { c.text_hint() } else { c.accent() }),
+            );
+            for &f in SearchTypeFilter::all_filters() {
+                let active = state.dir.type_filter == f;
+                let bg = if active {
+                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke_col = if active { c.accent() } else { Color32::TRANSPARENT };
+                let text_col = if active { c.accent() } else { c.text_secondary() };
+                let chip = ui.add(
+                    egui::Button::new(RichText::new(f.label()).size(11.0).color(text_col))
+                        .fill(bg)
+                        .stroke(Stroke::new(if active { 1.0_f32 } else { 0.0_f32 }, stroke_col))
+                        .rounding(Rounding::same(s.radius_sm))
+                        .min_size(Vec2::new(0.0, 19.0)),
+                );
+                if chip.clicked() {
+                    let next = if active && f != SearchTypeFilter::All { SearchTypeFilter::All } else { f };
+                    state.set_dir_type_filter(next);
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(
+                    egui::Button::new(RichText::new("\u{f00d}").size(11.0).color(c.text_hint()))
+                        .frame(false)
+                        .min_size(Vec2::new(18.0, 18.0)),
+                )
+                .on_hover_text("Süzgeç Şeridini Kapat ve Temizle (Esc)")
+                .clicked()
+                {
+                    state.search.quick_filter_bar = false;
+                    state.set_dir_type_filter(SearchTypeFilter::All);
+                }
+
+                let total = state.dir.entries.len();
+                let vis = state.dir.visible_entries(&state.search.query).len();
+                let count_txt = if state.dir.type_filter != SearchTypeFilter::All || !state.search.query.is_empty() {
+                    format!("{} / {} öğe", vis, total)
+                } else {
+                    format!("{} öğe", total)
+                };
+                ui.label(RichText::new(count_txt).size(10.5).color(c.text_hint()));
+            });
+        });
+    });
 }
 
 /// Breadcrumb — path'i / ile ayır, her segmente tıklanabilir buton koy
@@ -1148,7 +1243,7 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                                     state.search.recursive = true;
                                     state.search.case_sensitive = false;
                                     state.search.search_in_path = false;
-                                    state.search.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
+                                    state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
                                     trigger_now = true;
                                 }
                             }
@@ -1158,10 +1253,9 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                     ui.add_space(sp.sm);
                     ui.label(RichText::new("DOSYA TÜRÜ").color(c.text_hint()).size(10.0).strong());
                     ui.add_space(4.0);
-                    use crate::backend::fs_ops::SearchTypeFilter::*;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for f in [All, Folders, Files, Images, Videos, Audio, Documents, Archives] {
+                        for &f in crate::backend::fs_ops::SearchTypeFilter::all_filters() {
                             let active = state.search.type_filter == f;
                             let chip = ui.add(
                                 egui::Button::new(
@@ -1174,7 +1268,7 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                                 .rounding(Rounding::same(s.radius_md)),
                             );
                             if chip.clicked() {
-                                state.search.type_filter = f;
+                                state.set_dir_type_filter(f);
                                 trigger_now = true;
                             }
                         }
@@ -1233,6 +1327,7 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
 
     if clear_requested {
         state.search.clear();
+        state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
         state.needs_reload = true;
         ui.ctx().data_mut(|d| {
             d.remove::<String>(buf_id);
@@ -1242,6 +1337,7 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
             state.search.filters_open = false;
         } else {
             state.search.clear();
+            state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
             state.needs_reload = true;
             ui.ctx().data_mut(|d| {
                 d.remove::<String>(buf_id);

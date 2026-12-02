@@ -32,15 +32,17 @@ pub fn render(
     let menu_w  = 230.0_f32;
 
     // item sayısına göre yükseklik
-    let item_count = if cm.target.is_some() { 21.0 } else { 6.0 };
+    let item_count = if cm.target.is_some() { 22.0 } else { 7.5 };
     let menu_h  = ih * item_count + sp.sm * 2.0;
     let x = cm.x.min(screen.right() - menu_w - 8.0);
     let y = cm.y.min(screen.bottom() - menu_h - 8.0);
     let menu_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(menu_w, menu_h));
 
-    // Open With hover state — submenu kontrolü
+    // Open With & Tür Süzgeci hover state — submenu kontrolü
     let ow_hover_id = Id::new("ctx_ow_hover");
     let mut ow_hovered: bool = ctx.data_mut(|d| d.get_temp(ow_hover_id).unwrap_or(false));
+    let flt_hover_id = Id::new("ctx_flt_hover");
+    let mut flt_hovered: bool = ctx.data_mut(|d| d.get_temp(flt_hover_id).unwrap_or(false));
 
     let menu_fill = if t.effects.glass_panels {
         Color32::from_rgba_unmultiplied(
@@ -103,6 +105,39 @@ pub fn render(
                     if ctx_item(ui, t, icon(t, "preview"), "Hızlı Bakış (QuickLook)", Some("Space")).ctx_act() {
                         state.panels.open_quick_look(entry.path.clone());
                         state.panels.close_context_menu();
+                    }
+
+                    // ISO / IMG Kalıbını USB Sürücüye Yazdır
+                    if !entry.is_dir {
+                        let ext_l = std::path::Path::new(&entry.path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_lowercase())
+                            .unwrap_or_default();
+                        if ext_l == "iso" || ext_l == "img" {
+                            if ctx_item(ui, t, icon(t, "usb"), "USB Sürücüye Yaz (ISO/IMG)…", None).ctx_act() {
+                                state.storage_view.iso_writer_dialog = Some(crate::state::IsoWriterDialogState {
+                                    iso_path: entry.path.clone(),
+                                    iso_size_bytes: entry.size,
+                                    selected_disk_device: state
+                                        .storage_view
+                                        .physical_disks
+                                        .iter()
+                                        .find(|d| d.removable)
+                                        .map(|d| d.device.clone())
+                                        .unwrap_or_default(),
+                                    confirm_buf: String::new(),
+                                    password_buf: String::new(),
+                                    needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+                                    error: None,
+                                    busy: false,
+                                });
+                                state.storage_view.tab = crate::state::StorageTab::Disks;
+                                state.storage_view.disks_loaded_once = false;
+                                state.open_storage_page(None);
+                                state.panels.close_context_menu();
+                            }
+                        }
                     }
 
                     // 2 Dosya Seçiliyse veya Karşı Pane ile Karşılaştırma (Diff)
@@ -589,8 +624,23 @@ pub fn render(
                         ctx_sep(ui, t);
                     }
 
-                    // Open Terminal in current dir
+                    // Klasör İçi Hızlı Tür Süzgeci alt menüsü
                     let cur_path = state.active_context_path();
+                    if !crate::state::is_virtual_location(&cur_path) {
+                        let flt_resp = ctx_item(ui, t, "\u{f0b0}", "Tür Süzgeci…", Some("▶"));
+                        ui.ctx().data_mut(|d| d.insert_temp(Id::new("ctx_flt_item_rect"), flt_resp.rect));
+                        if flt_resp.hovered() {
+                            flt_hovered = true;
+                        }
+                        if flt_resp.ctx_act() {
+                            state.search.quick_filter_bar = !state.search.quick_filter_bar;
+                            state.panels.close_context_menu();
+                            flt_hovered = false;
+                        }
+                        ctx_sep(ui, t);
+                    }
+
+                    // Open Terminal in current dir
                     if ctx_item(ui, t, icon(t, "terminal"), "Open Terminal Here", None).ctx_act() {
                         state.open_terminal(Some(cur_path));
                         state.panels.close_context_menu();
@@ -703,6 +753,72 @@ pub fn render(
         }
     }
 
+    // ── Tür Süzgeci submenu (Blank area) ────────────────────────────────────
+    if flt_hovered {
+        let filters = crate::backend::fs_ops::SearchTypeFilter::all_filters();
+        let sub_w = 185.0_f32;
+        let sub_x = if x + menu_w + sub_w + 8.0 > screen.right() {
+            (x - sub_w - 4.0).max(8.0)
+        } else {
+            x + menu_w + 4.0
+        };
+        let sub_item_h = (t.context_menu.item_height + 2.0).max(24.0);
+        let sub_h = sub_item_h * (filters.len() as f32 + 1.0) + sp.xs * 2.0 + 12.0;
+        let sub_y = y.min((screen.bottom() - sub_h - 8.0).max(8.0));
+        let sub_rect = Rect::from_min_size(Pos2::new(sub_x, sub_y), Vec2::new(sub_w, sub_h));
+
+        let sub_resp = egui::Area::new(Id::new("ctx_flt_submenu"))
+            .fixed_pos(Pos2::new(sub_x, sub_y))
+            .order(Order::Tooltip)
+            .show(ctx, |ui| {
+                egui::Frame {
+                    fill: menu_fill,
+                    rounding: Rounding::same(s.radius_md),
+                    stroke: Stroke::new(1.0_f32, c.border()),
+                    shadow: epaint::Shadow {
+                        offset: Vec2::new(2.0, 4.0), blur: 8.0, spread: 0.0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                    },
+                    inner_margin: Margin::same(sp.xs),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.set_width(sub_w - sp.xs * 2.0);
+                    for &f in filters {
+                        let active = state.dir.type_filter == f;
+                        let ic = if active { "\u{f00c}" } else { "\u{f0b0}" };
+                        let r = ctx_item_colored(
+                            ui, t, ic, f.label(), None,
+                            if active { c.accent() } else { c.text_primary() },
+                        );
+                        if r.clicked() {
+                            state.set_dir_type_filter(f);
+                            state.search.quick_filter_bar = f != crate::backend::fs_ops::SearchTypeFilter::All;
+                            state.panels.close_context_menu();
+                            flt_hovered = false;
+                        }
+                    }
+                    ctx_sep(ui, t);
+                    let bar_lbl = if state.search.quick_filter_bar { "Süzgeç Şeridini Gizle" } else { "Süzgeç Şeridini Göster" };
+                    if ctx_item(ui, t, "\u{f0dc}", bar_lbl, None).clicked() {
+                        state.search.quick_filter_bar = !state.search.quick_filter_bar;
+                        state.panels.close_context_menu();
+                        flt_hovered = false;
+                    }
+                });
+            });
+
+        let actual_sub_rect = sub_resp.response.rect.union(sub_rect);
+        ctx.data_mut(|d| d.insert_temp(Id::new("ctx_flt_sub_rect"), actual_sub_rect));
+        let item_rect = ctx.data_mut(|d| d.get_temp::<Rect>(Id::new("ctx_flt_item_rect"))).unwrap_or(menu_rect);
+        let sub_hovered = ctx.input(|i| {
+            i.pointer.hover_pos()
+                .map(|p| actual_sub_rect.expand(16.0).contains(p) || item_rect.expand(6.0).contains(p))
+                .unwrap_or(false)
+        });
+        if !sub_hovered { flt_hovered = false; }
+    }
+
     // Close on click outside (ana menü veya açılan alt pencereler dışı)
     if ctx.input(|i| i.pointer.any_click()) {
         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
@@ -712,6 +828,13 @@ pub fn render(
             if ow_hovered {
                 if let Some(ow_box) = ctx.data_mut(|d| d.get_temp::<Rect>(Id::new("ctx_ow_sub_rect"))) {
                     if ow_box.expand(4.0).contains(pos) {
+                        in_any_menu = true;
+                    }
+                }
+            }
+            if flt_hovered {
+                if let Some(flt_box) = ctx.data_mut(|d| d.get_temp::<Rect>(Id::new("ctx_flt_sub_rect"))) {
+                    if flt_box.expand(4.0).contains(pos) {
                         in_any_menu = true;
                     }
                 }
@@ -737,11 +860,15 @@ pub fn render(
                 state.panels.close_context_menu();
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("ctx_other_open"), false));
                 ow_hovered = false;
+                flt_hovered = false;
             }
         }
     }
 
-    ctx.data_mut(|d| d.insert_temp(ow_hover_id, ow_hovered));
+    ctx.data_mut(|d| {
+        d.insert_temp(ow_hover_id, ow_hovered);
+        d.insert_temp(flt_hover_id, flt_hovered);
+    });
 }
 
 // ── Widget helpers ────────────────────────────────────────────────────────────

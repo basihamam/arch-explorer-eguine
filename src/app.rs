@@ -503,10 +503,10 @@ impl ArchExplorer {
                 state.pending_search_changed = None;
                 let q = state.pending_search_query.take().unwrap_or_default();
                 let opts = state.search.options();
+                state.set_dir_type_filter(opts.type_filter);
                 let is_local_only = !opts.recursive
                     && !opts.search_in_path
                     && !opts.include_trash
-                    && opts.type_filter == crate::backend::fs_ops::SearchTypeFilter::All
                     && !state.nav.current_path.starts_with("adb://");
                 if is_local_only {
                     state.search.query = q;
@@ -2349,7 +2349,10 @@ impl ArchExplorer {
                 || state.delete_error_dialog.is_some()
                 || state.disk_rename_dialog.is_some()
                 || state.ntfs_fix_dialog.is_some()
-                || state.storage_view.format_dialog.is_some();
+                || state.storage_view.format_dialog.is_some()
+                || state.storage_view.btrfs_dialog.is_some()
+                || state.storage_view.partition_op_dialog.is_some()
+                || state.storage_view.iso_writer_dialog.is_some();
             let text_input_active = term_typing
                 || search_focused
                 || state.rename_target.is_some()
@@ -2806,6 +2809,12 @@ impl ArchExplorer {
                     state.ntfs_fix_dialog = None;
                 } else if state.storage_view.format_dialog.as_ref().map_or(false, |d| !d.busy) {
                     state.storage_view.format_dialog = None;
+                } else if state.storage_view.btrfs_dialog.as_ref().map_or(false, |d| !d.busy) {
+                    state.storage_view.btrfs_dialog = None;
+                } else if state.storage_view.partition_op_dialog.as_ref().map_or(false, |d| !d.busy) {
+                    state.storage_view.partition_op_dialog = None;
+                } else if state.storage_view.iso_writer_dialog.as_ref().map_or(false, |d| !d.busy) {
+                    state.storage_view.iso_writer_dialog = None;
                 } else if state.rename_target.is_some() {
                     state.cancel_rename();
                 } else if state.panels.active != crate::state::ActivePanel::None {
@@ -2813,6 +2822,12 @@ impl ArchExplorer {
                         if state.preview_mode == crate::state::PreviewBehaviorMode::AlwaysOpen {
                             if state.search.active {
                                 state.search.clear();
+                                state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                            } else if state.search.quick_filter_bar
+                                || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All
+                            {
+                                state.search.quick_filter_bar = false;
+                                state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
                             } else {
                                 state.selection.clear();
                             }
@@ -2833,6 +2848,12 @@ impl ArchExplorer {
                     }
                 } else if state.search.active {
                     state.search.clear();
+                    state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                } else if state.search.quick_filter_bar
+                    || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All
+                {
+                    state.search.quick_filter_bar = false;
+                    state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
                 } else {
                     state.selection.clear();
                 }

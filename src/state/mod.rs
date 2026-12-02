@@ -748,8 +748,11 @@ pub struct DirectoryState {
     pub show_hidden: bool,
     pub sort_by: SortBy,
     pub sort_asc: bool,
+    pub type_filter: crate::backend::fs_ops::SearchTypeFilter,
     pub search_cache: std::sync::Arc<Vec<FileEntry>>,
     pub last_query: String,
+    pub last_type_filter: crate::backend::fs_ops::SearchTypeFilter,
+    pub last_entries_ptr: usize,
 }
 
 impl DirectoryState {
@@ -761,22 +764,35 @@ impl DirectoryState {
             show_hidden: false,
             sort_by: SortBy::Name,
             sort_asc: true,
+            type_filter: crate::backend::fs_ops::SearchTypeFilter::All,
             search_cache: std::sync::Arc::new(Vec::new()),
             last_query: String::new(),
+            last_type_filter: crate::backend::fs_ops::SearchTypeFilter::All,
+            last_entries_ptr: 0,
         }
     }
 
-    /// Zero-allocation cached visible entries
+    /// Zero-allocation cached visible entries (filtre + arama birleşik)
     pub fn visible_entries(&mut self, query: &str) -> std::sync::Arc<Vec<FileEntry>> {
-        if query.is_empty() {
-            self.entries.clone()
-        } else {
-            if self.last_query != query {
-                let q_lower = query.to_lowercase();
-                let mut filtered: Vec<FileEntry> = self.entries.iter()
-                    .filter(|e| (self.show_hidden || !e.hidden) && e.name.to_lowercase().contains(&q_lower))
-                    .cloned()
-                    .collect();
+        let filter = self.type_filter;
+        let ptr = std::sync::Arc::as_ptr(&self.entries) as usize;
+        if query.is_empty() && filter == crate::backend::fs_ops::SearchTypeFilter::All {
+            self.last_entries_ptr = ptr;
+            return self.entries.clone();
+        }
+        if self.last_query != query || self.last_type_filter != filter || self.last_entries_ptr != ptr {
+            let q_lower = query.to_lowercase();
+            let mut filtered: Vec<FileEntry> = self.entries.iter()
+                .filter(|e| {
+                    let vis = self.show_hidden || !e.hidden;
+                    let ext_l = e.extension.to_lowercase();
+                    let type_ok = filter.matches(e.is_dir, &ext_l);
+                    let query_ok = q_lower.is_empty() || e.name.to_lowercase().contains(&q_lower);
+                    vis && type_ok && query_ok
+                })
+                .cloned()
+                .collect();
+            if !q_lower.is_empty() {
                 filtered.sort_by(|a, b| {
                     let a_l = a.name.to_lowercase();
                     let b_l = b.name.to_lowercase();
@@ -787,11 +803,13 @@ impl DirectoryState {
                         .then_with(|| b.is_dir.cmp(&a.is_dir))
                         .then_with(|| a_l.cmp(&b_l))
                 });
-                self.search_cache = std::sync::Arc::new(filtered);
-                self.last_query = query.to_string();
             }
-            self.search_cache.clone()
+            self.search_cache = std::sync::Arc::new(filtered);
+            self.last_query = query.to_string();
+            self.last_type_filter = filter;
+            self.last_entries_ptr = ptr;
         }
+        self.search_cache.clone()
     }
 
     /// Show_hidden filtreleyip query'ye göre ara
@@ -1181,6 +1199,7 @@ pub struct SearchState {
     pub request_focus: bool,
     pub buf_sync_needed: bool,
     pub filters_open: bool,
+    pub quick_filter_bar: bool,
     pub include_hidden: bool,
     pub include_trash: bool,
     pub recursive: bool,
@@ -1198,6 +1217,7 @@ impl SearchState {
             request_focus: false,
             buf_sync_needed: false,
             filters_open: false,
+            quick_filter_bar: false,
             include_hidden: false,
             include_trash: false,
             recursive: true,
@@ -1236,6 +1256,8 @@ impl SearchState {
         self.buf_sync_needed = true;
         self.recursive = true;
         self.filters_open = false;
+        self.quick_filter_bar = false;
+        self.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
     }
 }
 
@@ -1907,6 +1929,12 @@ pub struct StorageViewState {
     pub disk_busy: bool,
     pub disk_action_output: Option<(String, bool, String)>,
     pub format_dialog: Option<StorageFormatDialogState>,
+    pub smart_cache: std::collections::HashMap<String, crate::backend::disk_tools::SmartTelemetry>,
+    pub smart_loading_disk: Option<String>,
+    pub fstab_auto_uuids: std::collections::HashSet<String>,
+    pub btrfs_dialog: Option<BtrfsManagerState>,
+    pub partition_op_dialog: Option<PartitionOpDialogState>,
+    pub iso_writer_dialog: Option<IsoWriterDialogState>,
     pub tree_scanning: bool,
     pub tree_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
     pub tree_result: Option<crate::backend::storage_cleaner::StorageAnalysisResult>,
@@ -1921,6 +1949,58 @@ pub struct StorageViewState {
     pub clean_running: bool,
     pub clean_progress: Option<crate::backend::storage_cleaner::ScanProgress>,
     pub clean_result: Option<crate::backend::storage_cleaner::CleanupScanResult>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtrfsManagerState {
+    pub device: String,
+    pub mount_point: String,
+    pub subvols: Vec<crate::backend::disk_tools::BtrfsSubvolEntry>,
+    pub snapshot_name_buf: String,
+    pub password_buf: String,
+    pub needs_password: bool,
+    pub error: Option<String>,
+    pub info: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartitionOpKind {
+    CreateUnallocated,
+    ResizePartition,
+}
+
+#[derive(Clone, Debug)]
+pub struct PartitionOpDialogState {
+    pub kind: PartitionOpKind,
+    pub disk_device: String,
+    pub disk_size_bytes: u64,
+    pub part_device: String,
+    pub part_number: u32,
+    pub part_start_mb: u64,
+    pub current_size_mb: u64,
+    pub max_available_mb: u64,
+    pub target_size_mb: u64,
+    pub fs_type: String,
+    pub label: String,
+    pub mount_point: String,
+    pub confirm_buf: String,
+    pub password_buf: String,
+    pub needs_password: bool,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IsoWriterDialogState {
+    pub iso_path: String,
+    pub iso_size_bytes: u64,
+    pub selected_disk_device: String,
+    pub confirm_buf: String,
+    pub password_buf: String,
+    pub needs_password: bool,
+    pub error: Option<String>,
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2434,6 +2514,7 @@ impl AppState {
             return;
         }
         self.apply_dir_view_settings(&path);
+        self.dir.type_filter = self.search.type_filter;
         if self.panels.active.is_canvas_view() {
             self.panels.close_modal_or_canvas();
         }
@@ -2487,6 +2568,12 @@ impl AppState {
         self.pending_search_query = Some(self.search.query.clone());
         self.pending_search_changed = Some(std::time::Instant::now());
         true
+    }
+
+    pub fn set_dir_type_filter(&mut self, filter: crate::backend::fs_ops::SearchTypeFilter) {
+        self.search.type_filter = filter;
+        self.dir.type_filter = filter;
+        self.dir.last_entries_ptr = 0;
     }
 
     pub fn navigate(&mut self, path: String) {
@@ -3782,6 +3869,25 @@ impl TabState {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PaneId { Left, Right }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorkspacePresetKind {
+    Simple,
+    Coding,
+    Media,
+    Custom,
+}
+
+impl WorkspacePresetKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simple => "Sade Düzen (Tek Panel)",
+            Self::Coding => "Kodlama Düzeni (Çift Panel + Terminal)",
+            Self::Media => "Medya Düzeni (Büyük Izgara + Önizleme)",
+            Self::Custom => "Özel Düzen",
+        }
+    }
+}
+
 /// Inactive pane'in snapshot'ı — swap edilince aktif olur
 #[derive(Clone)]
 pub struct PaneSnapshot {
@@ -3886,6 +3992,92 @@ impl AppState {
         self.right_pane  = None;
         self.dual_pane   = false;
         self.active_pane = PaneId::Left;
+    }
+
+    pub fn apply_workspace_preset(&mut self, kind: WorkspacePresetKind) {
+        let preset = match kind {
+            WorkspacePresetKind::Simple => crate::theme::SavedWorkspacePreset {
+                dual_pane: false,
+                terminal_open: false,
+                preview_open: false,
+                view_mode: "grid".into(),
+                view_scale: 1.0,
+            },
+            WorkspacePresetKind::Coding => crate::theme::SavedWorkspacePreset {
+                dual_pane: true,
+                terminal_open: true,
+                preview_open: false,
+                view_mode: "list".into(),
+                view_scale: 1.0,
+            },
+            WorkspacePresetKind::Media => crate::theme::SavedWorkspacePreset {
+                dual_pane: false,
+                terminal_open: false,
+                preview_open: true,
+                view_mode: "grid".into(),
+                view_scale: 1.35,
+            },
+            WorkspacePresetKind::Custom => match crate::theme::load_custom_workspace_preset() {
+                Some(p) => p,
+                None => {
+                    self.notify.warning(
+                        "Henüz kayıtlı özel düzen yok — Panes düğmesine sağ tıklayıp kaydedebilirsiniz.".into(),
+                    );
+                    return;
+                }
+            },
+        };
+
+        if preset.dual_pane {
+            self.open_dual_pane();
+        } else {
+            self.close_dual_pane();
+        }
+
+        if preset.terminal_open {
+            if !self.terminal.open {
+                let cwd = self.active_pane_dir();
+                self.terminal.open_with_path(cwd);
+            }
+        } else {
+            self.terminal.close();
+        }
+
+        if preset.preview_open {
+            self.panels.open_preview();
+        } else {
+            self.media_player.stop();
+            self.panels.close_preview();
+        }
+
+        self.view_mode = match preset.view_mode.as_str() {
+            "list" => ViewMode::List,
+            "compact" => ViewMode::Compact,
+            "columns" => ViewMode::Columns,
+            _ => ViewMode::Grid,
+        };
+        self.view_scale = preset.view_scale.clamp(0.6, 2.2);
+        crate::theme::save_view_scale(self.view_scale);
+        self.notify.info(format!("Düzen uygulandı: {}", kind.label()));
+    }
+
+    pub fn save_custom_workspace_preset(&mut self) -> crate::theme::SavedWorkspacePreset {
+        let vm = match self.view_mode {
+            ViewMode::Grid => "grid",
+            ViewMode::List => "list",
+            ViewMode::Compact => "compact",
+            ViewMode::Columns => "columns",
+        };
+        let preset = crate::theme::SavedWorkspacePreset {
+            dual_pane: self.dual_pane,
+            terminal_open: self.terminal.open,
+            preview_open: self.panels.is_preview_open(),
+            view_mode: vm.to_string(),
+            view_scale: self.view_scale,
+        };
+        crate::theme::save_custom_workspace_preset(&preset);
+        self.notify.success("Geçerli çalışma alanı 'Özel Düzen' olarak kaydedildi".into());
+        preset
     }
 
     pub fn switch_active_pane(&mut self) {

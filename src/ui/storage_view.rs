@@ -7,15 +7,21 @@ use std::sync::mpsc::Sender;
 
 use crate::app::BackendMsg;
 use crate::backend::disk_tools::{
-    check_or_repair_fs, format_partition, list_physical_disks_with_partitions, probe_recovery_tools,
-    probe_smart_health, PartitionInfo, PhysicalDiskInfo,
+    create_btrfs_readonly_snapshot, create_partition_and_format, check_or_repair_fs,
+    delete_btrfs_snapshot, format_partition, list_btrfs_subvolumes,
+    list_physical_disks_with_partitions, probe_recovery_tools, probe_smart_telemetry,
+    read_fstab_automount_uuids, resize_partition_and_fs, toggle_fstab_automount,
+    write_iso_to_usb, PartitionInfo, PhysicalDiskInfo,
 };
 use crate::backend::storage_cleaner::{
     analyze_storage_tree, apply_duplicate_keep_policy, execute_cleanup_targets, find_duplicates,
     scan_cleanup_targets, trash_duplicate_paths, CleanupKind, DuplicateGroup, ScanProgress,
     StorageAnalysisResult, StorageAsyncResult, StorageNode,
 };
-use crate::state::{AppState, StorageFormatDialogState, StorageTab};
+use crate::state::{
+    AppState, BtrfsManagerState, IsoWriterDialogState, PartitionOpDialogState, PartitionOpKind,
+    StorageFormatDialogState, StorageTab,
+};
 use crate::theme::types::AexTheme;
 use super::{anim_modal_progress, human_size, icon};
 
@@ -123,6 +129,14 @@ pub fn apply_async_result(state: &mut AppState, msg: StorageAsyncResult) {
         StorageAsyncResult::DisksLoaded(disks) => {
             state.storage_view.disks_loading = false;
             state.storage_view.disks_loaded_once = true;
+            state.storage_view.fstab_auto_uuids = read_fstab_automount_uuids();
+            if let Some(ref mut iso) = state.storage_view.iso_writer_dialog {
+                if iso.selected_disk_device.is_empty() {
+                    if let Some(usb) = disks.iter().find(|d| d.removable) {
+                        iso.selected_disk_device = usb.device.clone();
+                    }
+                }
+            }
             state.storage_view.physical_disks = disks;
         }
         StorageAsyncResult::DiskActionDone { title, success, output } => {
@@ -135,6 +149,22 @@ pub fn apply_async_result(state: &mut AppState, msg: StorageAsyncResult) {
                     fmt.error = Some(output.clone());
                 }
             }
+            if let Some(ref mut pop) = state.storage_view.partition_op_dialog {
+                pop.busy = false;
+                if success {
+                    state.storage_view.partition_op_dialog = None;
+                } else {
+                    pop.error = Some(output.clone());
+                }
+            }
+            if let Some(ref mut iso) = state.storage_view.iso_writer_dialog {
+                iso.busy = false;
+                if success {
+                    state.storage_view.iso_writer_dialog = None;
+                } else {
+                    iso.error = Some(output.clone());
+                }
+            }
             if success {
                 state.notify.success(format!("✓ {}", title));
                 state.storage_view.disks_loaded_once = false;
@@ -143,11 +173,97 @@ pub fn apply_async_result(state: &mut AppState, msg: StorageAsyncResult) {
             }
             state.storage_view.disk_action_output = Some((title, success, output));
         }
+        StorageAsyncResult::SmartTelemetryLoaded(tel) => {
+            state.storage_view.disk_busy = false;
+            if state.storage_view.smart_loading_disk.as_deref() == Some(tel.disk_device.as_str()) {
+                state.storage_view.smart_loading_disk = None;
+            }
+            let title = format!("SMART: {}", tel.disk_device);
+            let ok = tel.health_passed;
+            let raw = if tel.raw_report.is_empty() { tel.badge_text() } else { tel.raw_report.clone() };
+            let badge = tel.badge_text();
+            let dev = tel.disk_device.clone();
+            state.storage_view.smart_cache.insert(dev, tel);
+            state.storage_view.disk_action_output = Some((title, ok, raw));
+            if ok {
+                state.notify.info(format!("SMART güncellendi ({})", badge));
+            } else {
+                state.notify.warning(format!("SMART uyarısı ({})", badge));
+            }
+        }
+        StorageAsyncResult::FstabToggled { uuid, enabled, success, message } => {
+            state.storage_view.disk_busy = false;
+            if success {
+                if !uuid.is_empty() {
+                    if enabled {
+                        state.storage_view.fstab_auto_uuids.insert(uuid);
+                    } else {
+                        state.storage_view.fstab_auto_uuids.remove(&uuid);
+                    }
+                }
+                state.notify.success(message);
+            } else {
+                state.notify.warning(truncate(&message, 100));
+            }
+        }
+        StorageAsyncResult::BtrfsSubvolsLoaded { device, mount_point, subvols, error } => {
+            state.storage_view.disk_busy = false;
+            if let Some(ref mut dlg) = state.storage_view.btrfs_dialog {
+                if dlg.mount_point == mount_point {
+                    dlg.busy = false;
+                    dlg.subvols = subvols;
+                    dlg.error = error;
+                    return;
+                }
+            }
+            state.storage_view.btrfs_dialog = Some(BtrfsManagerState {
+                device,
+                mount_point,
+                subvols,
+                snapshot_name_buf: format!("snap_{}", chrono_like_stamp()),
+                password_buf: String::new(),
+                needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+                error,
+                info: None,
+                busy: false,
+            });
+        }
+        StorageAsyncResult::BtrfsActionDone { mount_point, success, message, refreshed } => {
+            state.storage_view.disk_busy = false;
+            if let Some(ref mut dlg) = state.storage_view.btrfs_dialog {
+                if dlg.mount_point == mount_point {
+                    dlg.busy = false;
+                    if let Some(list) = refreshed {
+                        dlg.subvols = list;
+                    }
+                    if success {
+                        dlg.info = Some(message.clone());
+                        dlg.error = None;
+                    } else {
+                        dlg.error = Some(message.clone());
+                    }
+                }
+            }
+            if success {
+                state.notify.success(message);
+            } else {
+                state.notify.warning(truncate(&message, 100));
+            }
+        }
         StorageAsyncResult::PickedScopePath(picked) => {
             if !picked.trim().is_empty() {
                 state.storage_view.scope_path = picked.clone();
                 state.storage_view.scope_edit_buf = picked;
                 state.storage_view.tree_last_root = None;
+            }
+        }
+        StorageAsyncResult::PickedIsoPath(picked) => {
+            if !picked.trim().is_empty() {
+                if let Some(ref mut iso) = state.storage_view.iso_writer_dialog {
+                    iso.iso_size_bytes = std::fs::metadata(&picked).map(|m| m.len()).unwrap_or(0);
+                    iso.iso_path = picked;
+                    iso.error = None;
+                }
             }
         }
     }
@@ -252,6 +368,122 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
     if state.storage_view.format_dialog.is_some() {
         render_format_dialog(ui.ctx(), t, state, tx);
     }
+    if state.storage_view.btrfs_dialog.is_some() {
+        render_btrfs_dialog(ui.ctx(), t, state, tx);
+    }
+    if state.storage_view.partition_op_dialog.is_some() {
+        render_partition_op_dialog(ui.ctx(), t, state, tx);
+    }
+    if state.storage_view.iso_writer_dialog.is_some() {
+        render_iso_writer_dialog(ui.ctx(), t, state, tx);
+    }
+}
+
+fn chrono_like_stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn render_storage_modal_backdrop(ctx: &Context, id_salt: &str, anim: f32) -> Response {
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new(id_salt))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, (145.0 * anim) as u8));
+            resp
+        })
+        .inner
+}
+
+fn spawn_smart_probe(state: &mut AppState, ctx: Context, tx: &Sender<BackendMsg>, disk_device: String) {
+    state.storage_view.disk_busy = true;
+    state.storage_view.smart_loading_disk = Some(disk_device.clone());
+    state.notify.info(format!("SMART telemetrisi okunuyor: {}…", disk_device));
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        match probe_smart_telemetry(&disk_device, None) {
+            Ok(tel) => {
+                let _ = tx.send(BackendMsg::StorageMsg(StorageAsyncResult::SmartTelemetryLoaded(tel)));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::StorageMsg(StorageAsyncResult::DiskActionDone {
+                    title: format!("SMART: {}", disk_device),
+                    success: false,
+                    output: err,
+                }));
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_fstab_toggle(
+    state: &mut AppState,
+    ctx: Context,
+    tx: &Sender<BackendMsg>,
+    part: &PartitionInfo,
+    enable: bool,
+) {
+    let dev = part.device.clone();
+    let uuid = part.uuid.clone();
+    let fs_type = part.fs_type.clone();
+    let label = part.display_name();
+    let mp = part.mount_point.clone();
+    state.storage_view.disk_busy = true;
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let (success, message, final_state) =
+            toggle_fstab_automount(&dev, &uuid, &fs_type, &label, &mp, enable, None);
+        let _ = tx.send(BackendMsg::StorageMsg(StorageAsyncResult::FstabToggled {
+            uuid,
+            enabled: final_state,
+            success,
+            message,
+        }));
+        ctx.request_repaint();
+    });
+}
+
+fn open_btrfs_manager(state: &mut AppState, ctx: Context, tx: &Sender<BackendMsg>, part: &PartitionInfo) {
+    let dev = part.device.clone();
+    let mp = part.mount_point.clone();
+    state.storage_view.btrfs_dialog = Some(BtrfsManagerState {
+        device: dev.clone(),
+        mount_point: mp.clone(),
+        subvols: Vec::new(),
+        snapshot_name_buf: format!("snap_{}", chrono_like_stamp()),
+        password_buf: String::new(),
+        needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+        error: None,
+        info: Some("Btrfs alt birimleri okunuyor…".into()),
+        busy: true,
+    });
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        match list_btrfs_subvolumes(&mp, None) {
+            Ok(subvols) => {
+                let _ = tx.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsSubvolsLoaded {
+                    device: dev,
+                    mount_point: mp,
+                    subvols,
+                    error: None,
+                }));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsSubvolsLoaded {
+                    device: dev,
+                    mount_point: mp,
+                    subvols: Vec::new(),
+                    error: Some(err),
+                }));
+            }
+        }
+        ctx.request_repaint();
+    });
 }
 
 fn render_top_nav_group(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
@@ -801,14 +1033,48 @@ fn render_single_physical_disk_card(
                 .family(FontFamily::Monospace),
         );
 
-        if quiet_chip_btn(ui, t, "❤ SMART", false)
-            .on_hover_text(format!("{} üzerinde SMART sağlık testi çalıştır", disk.device))
+        if let Some(tel) = state.storage_view.smart_cache.get(&disk.device) {
+            let tel_col = if !tel.health_passed {
+                c.danger()
+            } else if tel.temp_c.unwrap_or(0) >= 65 {
+                c.warning()
+            } else {
+                c.success()
+            };
+            let tip = format!(
+                "Model: {}\nSağlık: {}{}{}",
+                if tel.model.is_empty() { title_model } else { tel.model.as_str() },
+                if tel.health_passed { "İyi" } else { "Uyarı!" },
+                tel.power_on_hours.map(|h| format!("\nÇalışma Saati: {} saat", h)).unwrap_or_default(),
+                tel.remaining_life_pct().map(|l| format!("\nTahmini SSD Ömrü: %{}", l)).unwrap_or_default(),
+            );
+            Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(tel_col.r(), tel_col.g(), tel_col.b(), 26))
+                .stroke(Stroke::new(0.9_f32, tel_col))
+                .rounding(Rounding::same(s.radius_sm))
+                .inner_margin(Margin::symmetric(6.0, 2.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(tel.badge_text()).color(tel_col).size(10.5).strong());
+                })
+                .response
+                .on_hover_text(tip);
+        }
+
+        let smart_busy = state.storage_view.smart_loading_disk.as_deref() == Some(disk.device.as_str());
+        if quiet_chip_btn(ui, t, if smart_busy { "⏳ SMART…" } else { "❤ SMART" }, smart_busy)
+            .on_hover_text(format!("{} üzerinde SMART sağlık, sıcaklık ve ömür bilgisini çek (isteğe bağlı)", disk.device))
             .clicked()
         {
-            let ddev = disk.device.clone();
-            spawn_disk_tool(state, ui.ctx().clone(), tx, format!("SMART: {}", ddev), move || {
-                probe_smart_health(&ddev, None)
-            });
+            spawn_smart_probe(state, ui.ctx().clone(), tx, disk.device.clone());
+        }
+
+        if disk.removable {
+            if quiet_chip_btn(ui, t, "💿 ISO Yaz", false)
+                .on_hover_text(format!("{} çıkarılabilir USB sürücüsüne .iso / .img yaz", disk.device))
+                .clicked()
+            {
+                open_iso_writer_modal(state, String::new(), disk.device.clone());
+            }
         }
     });
 
@@ -925,17 +1191,25 @@ fn render_single_physical_disk_card(
 
         if has_unalloc {
             let unalloc_w = min_seg_w + (seg_weights[disk.partitions.len()] / w_sum) * flex_w;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(unalloc_w, 56.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(unalloc_w, 56.0), Sense::click());
             if ui.is_rect_visible(rect) {
-                ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), c.bg_crust());
-                ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.0, c.border()));
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::same(s.radius_sm),
+                    if resp.hovered() { c.bg_surface0() } else { c.bg_crust() },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    Rounding::same(s.radius_sm),
+                    Stroke::new(1.0_f32, if resp.hovered() { c.accent() } else { c.border() }),
+                );
                 if unalloc_w >= 62.0 {
                     ui.painter().text(
                         rect.center() - Vec2::new(0.0, 6.0),
                         Align2::CENTER_CENTER,
                         "Ayrılmamış",
                         FontId::new(10.5, FontFamily::Proportional),
-                        c.text_hint(),
+                        if resp.hovered() { c.accent() } else { c.text_hint() },
                     );
                     ui.painter().text(
                         rect.center() + Vec2::new(0.0, 8.0),
@@ -946,7 +1220,24 @@ fn render_single_physical_disk_card(
                     );
                 }
             }
-            resp.on_hover_text(format!("Ayrılmamış alan: {}", human_size(disk.unallocated_bytes)));
+            if resp.double_clicked() {
+                open_create_partition_modal(state, disk);
+            }
+            let tip = format!(
+                "Ayrılmamış alan: {}\nSağ tık veya çift tık → Yeni Bölüm Oluştur",
+                human_size(disk.unallocated_bytes)
+            );
+            resp.clone().on_hover_text(tip);
+            resp.context_menu(|ui| {
+                if ui.button("➕ Yeni Bölüm Oluştur…").clicked() {
+                    open_create_partition_modal(state, disk);
+                    ui.close_menu();
+                }
+                if disk.removable && ui.button("💿 Bu USB Sürücüye ISO Yaz…").clicked() {
+                    open_iso_writer_modal(state, String::new(), disk.device.clone());
+                    ui.close_menu();
+                }
+            });
         }
     });
 
@@ -1000,18 +1291,23 @@ fn render_single_physical_disk_card(
                 c.text_primary(),
             );
             let fs_badge = if part.fs_type.is_empty() { "RAW".into() } else { part.fs_type.to_uppercase() };
+            let auto_note = if !part.uuid.is_empty() && state.storage_view.fstab_auto_uuids.contains(&part.uuid) {
+                " · Oto-Bağla"
+            } else {
+                ""
+            };
             let status_txt = if part.is_mounted() {
                 if row_rect.width() < 420.0 {
-                    format!("{} · {}", human_size(part.size_bytes), truncate(&part.mount_point, mp_max))
+                    format!("{} · {}{}", human_size(part.size_bytes), truncate(&part.mount_point, mp_max), auto_note)
                 } else {
-                    format!("{} · {} / {} · {}", fs_badge, human_size(part.used_bytes), human_size(part.size_bytes), truncate(&part.mount_point, mp_max))
+                    format!("{} · {} / {} · {}{}", fs_badge, human_size(part.used_bytes), human_size(part.size_bytes), truncate(&part.mount_point, mp_max), auto_note)
                 }
             } else if part.is_swap {
                 format!("SWAP · {}", human_size(part.size_bytes))
             } else if row_rect.width() < 420.0 {
-                format!("{} · {}", fs_badge, human_size(part.size_bytes))
+                format!("{} · {}{}", fs_badge, human_size(part.size_bytes), auto_note)
             } else {
-                format!("{} · {} · Bağlı Değil", fs_badge, human_size(part.size_bytes))
+                format!("{} · {} · Bağlı Değil{}", fs_badge, human_size(part.size_bytes), auto_note)
             };
             ui.painter().text(
                 Pos2::new(row_rect.right() - 8.0, row_rect.center().y),
@@ -1087,6 +1383,26 @@ fn render_partition_context_menu(
         }
     }
 
+    if !part.is_system && !part.is_swap && !part.uuid.is_empty() {
+        let is_auto = state.storage_view.fstab_auto_uuids.contains(&part.uuid);
+        let lbl = if is_auto {
+            "✓ Oto-Bağla Aktif (fstab'dan Kaldır)"
+        } else {
+            "⚡ Açılışta Otomatik Bağla (fstab · nofail)"
+        };
+        if ui.button(lbl).clicked() {
+            spawn_fstab_toggle(state, ctx.clone(), tx, part, !is_auto);
+            ui.close_menu();
+        }
+    }
+
+    if part.fs_type.eq_ignore_ascii_case("btrfs") && part.is_mounted() {
+        if ui.button("🌿 Btrfs Alt Birimler & Snapshotlar…").clicked() {
+            open_btrfs_manager(state, ctx.clone(), tx, part);
+            ui.close_menu();
+        }
+    }
+
     ui.separator();
     if ui.button("🩺 Dosya Sistemi Denetle (Salt-Okunur)").clicked() {
         let d = part.device.clone();
@@ -1106,11 +1422,8 @@ fn render_partition_context_menu(
         });
         ui.close_menu();
     }
-    if ui.button("❤ SMART Sağlık Testi").clicked() {
-        let ddev = disk.device.clone();
-        spawn_disk_tool(state, ctx.clone(), tx, format!("SMART: {}", ddev), move || {
-            probe_smart_health(&ddev, None)
-        });
+    if ui.button("❤ SMART Sağlık & Sıcaklık Testi").clicked() {
+        spawn_smart_probe(state, ctx.clone(), tx, disk.device.clone());
         ui.close_menu();
     }
     if ui.button("🛡 Veri Kurtarma Araçları (TestDisk / PhotoRec)").clicked() {
@@ -1120,6 +1433,11 @@ fn render_partition_context_menu(
         spawn_disk_tool(state, ctx.clone(), tx, format!("Veri Kurtarma: {}", d), move || {
             probe_recovery_tools(&d, &mp, &fs)
         });
+        ui.close_menu();
+    }
+
+    if disk.removable && ui.button("💿 Bu USB Sürücüye ISO Yaz…").clicked() {
+        open_iso_writer_modal(state, String::new(), disk.device.clone());
         ui.close_menu();
     }
 
@@ -1144,6 +1462,20 @@ fn render_partition_context_menu(
     }
 
     ui.separator();
+    let resize_fs_ok = matches!(part.fs_type.to_lowercase().as_str(), "ext4" | "ext3" | "ext2" | "ntfs" | "btrfs");
+    let resize_enabled = !part.is_system && !part.is_swap && resize_fs_ok;
+    if ui
+        .add_enabled(
+            resize_enabled,
+            Button::new(RichText::new("↔ Bölümü Yeniden Boyutlandır…").color(if resize_enabled { t.colors.text_primary() } else { t.colors.text_disabled() })),
+        )
+        .on_disabled_hover_text("Sistem dışı ext4/ntfs/btrfs bölümlerde kullanılabilir.")
+        .clicked()
+    {
+        open_resize_partition_modal(state, disk, part);
+        ui.close_menu();
+    }
+
     let fmt_enabled = !part.is_system && !part.is_swap;
     let fmt_btn = ui.add_enabled(
         fmt_enabled,
@@ -1247,6 +1579,602 @@ fn render_format_dialog(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &
         state.storage_view.format_dialog = None;
     } else {
         state.storage_view.format_dialog = Some(dlg);
+    }
+}
+
+fn render_btrfs_dialog(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+    let Some(mut dlg) = state.storage_view.btrfs_dialog.clone() else { return; };
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let anim = anim_modal_progress(ctx);
+    let backdrop = render_storage_modal_backdrop(ctx, "storage_btrfs_backdrop", anim);
+    if backdrop.clicked() && !dlg.busy {
+        state.storage_view.btrfs_dialog = None;
+        return;
+    }
+
+    let mut close_now = false;
+    let mut open_snap_dir: Option<String> = None;
+    let screen = ctx.screen_rect();
+    let win_w = 560.0_f32.min(screen.width() - 32.0);
+    egui::Window::new("storage_btrfs_modal")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(win_w, 0.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - anim) * 14.0))
+        .order(egui::Order::Foreground)
+        .frame(
+            Frame::window(&ctx.style())
+                .fill(c.bg_mantle())
+                .stroke(Stroke::new(1.2_f32, c.accent()))
+                .rounding(Rounding::same(s.radius_lg))
+                .inner_margin(Margin::same(sp.lg)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("🌿 Btrfs Alt Birimler & Snapshot Yönetimi")
+                        .color(c.accent())
+                        .strong()
+                        .size(t.typography.size_base),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(!dlg.busy, Button::new("✕")).clicked() {
+                        close_now = true;
+                    }
+                    if ui.add_enabled(!dlg.busy, Button::new("↻ Yenile")).clicked() {
+                        dlg.busy = true;
+                        dlg.error = None;
+                        let dev = dlg.device.clone();
+                        let mp = dlg.mount_point.clone();
+                        let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                        let tx2 = tx.clone();
+                        let ctx2 = ctx.clone();
+                        std::thread::spawn(move || {
+                            match list_btrfs_subvolumes(&mp, pw.as_deref()) {
+                                Ok(subvols) => {
+                                    let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsSubvolsLoaded {
+                                        device: dev,
+                                        mount_point: mp,
+                                        subvols,
+                                        error: None,
+                                    }));
+                                }
+                                Err(err) => {
+                                    let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsSubvolsLoaded {
+                                        device: dev,
+                                        mount_point: mp,
+                                        subvols: Vec::new(),
+                                        error: Some(err),
+                                    }));
+                                }
+                            }
+                            ctx2.request_repaint();
+                        });
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(format!("{} → Bağlama: {}", dlg.device, dlg.mount_point))
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs)
+                    .family(FontFamily::Monospace),
+            );
+            ui.add_space(sp.sm);
+
+            ui.horizontal(|ui| {
+                let sw = (ui.available_width() - 165.0).max(120.0);
+                ui.add_sized(
+                    Vec2::new(sw, 24.0),
+                    TextEdit::singleline(&mut dlg.snapshot_name_buf).hint_text("snapshot_adi…"),
+                );
+                let can_snap = !dlg.busy && !dlg.snapshot_name_buf.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        can_snap,
+                        Button::new(RichText::new("📸 Salt-Okunur Snapshot Al").color(Color32::WHITE).size(t.typography.size_xs))
+                            .fill(if can_snap { c.accent() } else { c.bg_surface1() }),
+                    )
+                    .clicked()
+                {
+                    dlg.busy = true;
+                    dlg.error = None;
+                    let mp = dlg.mount_point.clone();
+                    let name = dlg.snapshot_name_buf.clone();
+                    let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                    let tx2 = tx.clone();
+                    let ctx2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        let (success, message) = match create_btrfs_readonly_snapshot(&mp, &name, pw.as_deref()) {
+                            Ok(dest) => (true, format!("✓ Salt-okunur snapshot oluşturuldu: {}", dest)),
+                            Err(e) => (false, e),
+                        };
+                        let refreshed = list_btrfs_subvolumes(&mp, pw.as_deref()).ok();
+                        let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsActionDone {
+                            mount_point: mp,
+                            success,
+                            message,
+                            refreshed,
+                        }));
+                        ctx2.request_repaint();
+                    });
+                }
+            });
+
+            if dlg.needs_password && crate::backend::fs_ops::get_root_password().is_none() {
+                ui.add_space(sp.xs);
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut dlg.password_buf).password(true).hint_text("Yönetici (sudo) şifresi (gerekirse)…"),
+                );
+            }
+            if let Some(ref info) = dlg.info {
+                ui.add_space(4.0);
+                ui.label(RichText::new(info).color(c.info()).size(t.typography.size_xs));
+            }
+            if let Some(ref err) = dlg.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(c.danger()).size(t.typography.size_xs));
+            }
+
+            ui.add_space(sp.sm);
+            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                if dlg.subvols.is_empty() {
+                    ui.label(RichText::new(if dlg.busy { "Alt birimler yükleniyor…" } else { "Listelenen alt birim yok." }).color(c.text_hint()).size(t.typography.size_xs));
+                } else {
+                    for sv in &dlg.subvols {
+                        Frame::none()
+                            .fill(c.bg_surface0())
+                            .stroke(Stroke::new(0.8_f32, c.border()))
+                            .rounding(Rounding::same(s.radius_sm))
+                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let badge = if sv.is_snapshot { "📸 SNAP" } else { "📁 SUBVOL" };
+                                    ui.label(RichText::new(badge).size(10.0).color(if sv.is_snapshot { c.accent() } else { c.text_hint() }).strong());
+                                    ui.label(
+                                        RichText::new(format!("{} (ID {})", sv.path, sv.id))
+                                            .size(t.typography.size_xs)
+                                            .color(c.text_primary())
+                                            .family(FontFamily::Monospace),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if sv.is_snapshot && ui.add_enabled(!dlg.busy, Button::new(RichText::new("Sil").color(c.danger()).size(10.5))).clicked() {
+                                            dlg.busy = true;
+                                            dlg.error = None;
+                                            let mp = dlg.mount_point.clone();
+                                            let spath = sv.path.clone();
+                                            let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                                            let tx2 = tx.clone();
+                                            let ctx2 = ctx.clone();
+                                            std::thread::spawn(move || {
+                                                let (success, message) = match delete_btrfs_snapshot(&mp, &spath, pw.as_deref()) {
+                                                    Ok(full) => (true, format!("✓ Snapshot silindi: {}", full)),
+                                                    Err(e) => (false, e),
+                                                };
+                                                let refreshed = list_btrfs_subvolumes(&mp, pw.as_deref()).ok();
+                                                let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::BtrfsActionDone {
+                                                    mount_point: mp,
+                                                    success,
+                                                    message,
+                                                    refreshed,
+                                                }));
+                                                ctx2.request_repaint();
+                                            });
+                                        }
+                                        let candidate_dir = format!("{}/{}", dlg.mount_point.trim_end_matches('/'), sv.path.trim_start_matches('/'));
+                                        if std::path::Path::new(&candidate_dir).exists() && ui.button(RichText::new("📂 Aç").size(10.5)).clicked() {
+                                            open_snap_dir = Some(candidate_dir);
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                }
+            });
+        });
+
+    if let Some(dir_path) = open_snap_dir {
+        state.storage_view.btrfs_dialog = None;
+        state.panels.close_modal_or_canvas();
+        state.navigate(dir_path);
+        return;
+    }
+
+    if close_now {
+        state.storage_view.btrfs_dialog = None;
+    } else {
+        state.storage_view.btrfs_dialog = Some(dlg);
+    }
+}
+
+fn open_create_partition_modal(state: &mut AppState, disk: &PhysicalDiskInfo) {
+    let unalloc_mb = (disk.unallocated_bytes / (1024 * 1024)).max(64);
+    state.storage_view.partition_op_dialog = Some(PartitionOpDialogState {
+        kind: PartitionOpKind::CreateUnallocated,
+        disk_device: disk.device.clone(),
+        disk_size_bytes: disk.size_bytes,
+        part_device: String::new(),
+        part_number: 0,
+        part_start_mb: 0,
+        current_size_mb: unalloc_mb,
+        max_available_mb: unalloc_mb,
+        target_size_mb: unalloc_mb,
+        fs_type: "ext4".into(),
+        label: String::new(),
+        mount_point: String::new(),
+        confirm_buf: String::new(),
+        password_buf: String::new(),
+        needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+        error: None,
+        busy: false,
+    });
+}
+
+fn open_resize_partition_modal(state: &mut AppState, disk: &PhysicalDiskInfo, part: &PartitionInfo) {
+    let cur_mb = (part.size_bytes / (1024 * 1024)).max(64);
+    let extra_mb = disk.unallocated_bytes / (1024 * 1024);
+    let max_mb = cur_mb.saturating_add(extra_mb).max(cur_mb);
+    state.storage_view.partition_op_dialog = Some(PartitionOpDialogState {
+        kind: PartitionOpKind::ResizePartition,
+        disk_device: disk.device.clone(),
+        disk_size_bytes: disk.size_bytes,
+        part_device: part.device.clone(),
+        part_number: crate::backend::disk_tools::parse_partition_number(&part.device).unwrap_or(0),
+        part_start_mb: 0,
+        current_size_mb: cur_mb,
+        max_available_mb: max_mb,
+        target_size_mb: cur_mb,
+        fs_type: part.fs_type.clone(),
+        label: part.label.clone(),
+        mount_point: part.mount_point.clone(),
+        confirm_buf: String::new(),
+        password_buf: String::new(),
+        needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+        error: None,
+        busy: false,
+    });
+}
+
+fn render_partition_op_dialog(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+    let Some(mut dlg) = state.storage_view.partition_op_dialog.clone() else { return; };
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let anim = anim_modal_progress(ctx);
+    let backdrop = render_storage_modal_backdrop(ctx, "storage_part_op_backdrop", anim);
+    if backdrop.clicked() && !dlg.busy {
+        state.storage_view.partition_op_dialog = None;
+        return;
+    }
+
+    let is_create = dlg.kind == PartitionOpKind::CreateUnallocated;
+    let mut close_now = false;
+    let screen = ctx.screen_rect();
+    let win_w = 470.0_f32.min(screen.width() - 32.0);
+    egui::Window::new("storage_part_op_modal")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(win_w, 0.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - anim) * 14.0))
+        .order(egui::Order::Foreground)
+        .frame(
+            Frame::window(&ctx.style())
+                .fill(c.bg_mantle())
+                .stroke(Stroke::new(1.3_f32, c.warning()))
+                .rounding(Rounding::same(s.radius_lg))
+                .inner_margin(Margin::same(sp.lg)),
+        )
+        .show(ctx, |ui| {
+            let heading = if is_create {
+                "➕ Ayrılmamış Alanda Yeni Bölüm Oluştur"
+            } else {
+                "↔ Bölümü Yeniden Boyutlandır (parted / fs resize)"
+            };
+            ui.label(RichText::new(heading).color(c.warning()).strong().size(t.typography.size_base));
+            ui.add_space(4.0);
+            let sub = if is_create {
+                format!("Hedef Disk: {} · Kullanılabilir Alan: {} MiB", dlg.disk_device, dlg.max_available_mb)
+            } else {
+                format!(
+                    "Bölüm: {} ({}) · Mevcut: {} MiB · Azami: {} MiB",
+                    dlg.part_device, dlg.fs_type, dlg.current_size_mb, dlg.max_available_mb
+                )
+            };
+            ui.label(RichText::new(sub).color(c.text_primary()).size(t.typography.size_xs).family(FontFamily::Monospace));
+            ui.add_space(sp.sm);
+
+            let min_mb = if is_create { 32 } else { 64 };
+            let max_mb = dlg.max_available_mb.max(min_mb);
+            ui.label(
+                RichText::new(format!("Hedef Boyut: {} MiB ({:.2} GiB)", dlg.target_size_mb, dlg.target_size_mb as f64 / 1024.0))
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs),
+            );
+            ui.add(Slider::new(&mut dlg.target_size_mb, min_mb..=max_mb).suffix(" MiB"));
+
+            if is_create {
+                ui.add_space(sp.xs);
+                ui.label(RichText::new("Dosya Sistemi:").color(c.text_secondary()).size(t.typography.size_xs));
+                ui.horizontal_wrapped(|ui| {
+                    for fs in ["ext4", "btrfs", "exfat", "fat32", "ntfs"] {
+                        if small_action_btn(ui, t, &fs.to_uppercase(), dlg.fs_type == fs).clicked() {
+                            dlg.fs_type = fs.to_string();
+                        }
+                    }
+                });
+                ui.add_space(sp.xs);
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut dlg.label).hint_text("Bölüm etiketi (opsiyonel)…"),
+                );
+            }
+
+            ui.add_space(sp.xs);
+            ui.label(RichText::new("Onay için kutuya UYGULA yazın:").color(c.warning()).strong().size(t.typography.size_xs));
+            ui.add_sized(Vec2::new(ui.available_width(), 24.0), TextEdit::singleline(&mut dlg.confirm_buf).hint_text("UYGULA"));
+            if crate::backend::fs_ops::get_root_password().is_none() {
+                ui.add_space(sp.xs);
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut dlg.password_buf).password(true).hint_text("Yönetici (sudo) şifresi (pkexec yoksa)…"),
+                );
+            }
+            if let Some(ref err) = dlg.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(c.danger()).size(t.typography.size_xs));
+            }
+            ui.add_space(sp.md);
+            ui.horizontal(|ui| {
+                let confirmed = dlg.confirm_buf.trim() == "UYGULA" && !dlg.busy;
+                let action_lbl = if dlg.busy {
+                    "İşleniyor…"
+                } else if is_create {
+                    "✓ Bölümü Oluştur ve Biçimlendir"
+                } else {
+                    "✓ Boyutu Uygula"
+                };
+                if ui
+                    .add_enabled(
+                        confirmed,
+                        Button::new(RichText::new(action_lbl).color(Color32::WHITE))
+                            .fill(if confirmed { c.warning() } else { c.bg_surface1() }),
+                    )
+                    .clicked()
+                {
+                    dlg.busy = true;
+                    dlg.error = None;
+                    let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                    let conf = dlg.confirm_buf.clone();
+                    let ctx2 = ctx.clone();
+                    if is_create {
+                        let ddev = dlg.disk_device.clone();
+                        let unalloc_b = dlg.max_available_mb * 1024 * 1024;
+                        let sz_mb = dlg.target_size_mb;
+                        let fs = dlg.fs_type.clone();
+                        let lbl = dlg.label.clone();
+                        spawn_disk_tool(state, ctx2, tx, format!("Yeni Bölüm: {} ({})", ddev, fs), move || {
+                            create_partition_and_format(&ddev, unalloc_b, sz_mb, &fs, &lbl, &conf, pw.as_deref())
+                        });
+                    } else {
+                        let ddev = dlg.disk_device.clone();
+                        let pdev = dlg.part_device.clone();
+                        let fs = dlg.fs_type.clone();
+                        let mp = dlg.mount_point.clone();
+                        let cur_mb = dlg.current_size_mb;
+                        let tgt_mb = dlg.target_size_mb;
+                        let mx_mb = dlg.max_available_mb;
+                        spawn_disk_tool(state, ctx2, tx, format!("Boyutlandır: {}", pdev), move || {
+                            resize_partition_and_fs(&ddev, &pdev, &fs, &mp, cur_mb, tgt_mb, mx_mb, &conf, pw.as_deref())
+                        });
+                    }
+                }
+                if ui.add_enabled(!dlg.busy, Button::new("İptal")).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if close_now {
+        state.storage_view.partition_op_dialog = None;
+    } else {
+        state.storage_view.partition_op_dialog = Some(dlg);
+    }
+}
+
+fn open_iso_writer_modal(state: &mut AppState, iso_path: String, preselected_usb: String) {
+    let iso_size = if !iso_path.is_empty() {
+        std::fs::metadata(&iso_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    state.storage_view.iso_writer_dialog = Some(IsoWriterDialogState {
+        iso_path,
+        iso_size_bytes: iso_size,
+        selected_disk_device: preselected_usb,
+        confirm_buf: String::new(),
+        password_buf: String::new(),
+        needs_password: crate::backend::fs_ops::get_root_password().is_none(),
+        error: None,
+        busy: false,
+    });
+}
+
+fn render_iso_writer_dialog(ctx: &Context, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+    let Some(mut dlg) = state.storage_view.iso_writer_dialog.clone() else { return; };
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let anim = anim_modal_progress(ctx);
+    let backdrop = render_storage_modal_backdrop(ctx, "storage_iso_backdrop", anim);
+    if backdrop.clicked() && !dlg.busy {
+        state.storage_view.iso_writer_dialog = None;
+        return;
+    }
+
+    let usb_disks: Vec<PhysicalDiskInfo> = state
+        .storage_view
+        .physical_disks
+        .iter()
+        .filter(|d| d.removable)
+        .cloned()
+        .collect();
+    if dlg.selected_disk_device.is_empty() {
+        if let Some(first_usb) = usb_disks.first() {
+            dlg.selected_disk_device = first_usb.device.clone();
+        }
+    }
+
+    let mut close_now = false;
+    let screen = ctx.screen_rect();
+    let win_w = 500.0_f32.min(screen.width() - 32.0);
+    egui::Window::new("storage_iso_writer_modal")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(win_w, 0.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - anim) * 14.0))
+        .order(egui::Order::Foreground)
+        .frame(
+            Frame::window(&ctx.style())
+                .fill(c.bg_mantle())
+                .stroke(Stroke::new(1.3_f32, c.danger()))
+                .rounding(Rounding::same(s.radius_lg))
+                .inner_margin(Margin::same(sp.lg)),
+        )
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("💿 USB Sürücüye ISO / Disk Kalıbı Yaz (dd)")
+                    .color(c.danger())
+                    .strong()
+                    .size(t.typography.size_base),
+            );
+            ui.label(
+                RichText::new("Hedef USB bellekteki TÜM veriler silinecektir. Dahili sabit diskler güvenlik için gizlenir.")
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs),
+            );
+            ui.add_space(sp.sm);
+
+            ui.label(RichText::new("Kalıp Dosyası (.iso / .img):").color(c.text_secondary()).size(t.typography.size_xs));
+            ui.horizontal(|ui| {
+                let pw = (ui.available_width() - 95.0).max(120.0);
+                if ui.add_sized(Vec2::new(pw, 24.0), TextEdit::singleline(&mut dlg.iso_path).hint_text("/home/.../archlinux.iso")).changed() {
+                    dlg.iso_size_bytes = std::fs::metadata(dlg.iso_path.trim()).map(|m| m.len()).unwrap_or(0);
+                }
+                if ui.add_enabled(!dlg.busy, Button::new("Dosya Seç…")).clicked() {
+                    let tx2 = tx.clone();
+                    let ctx2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        let picked = std::process::Command::new("zenity")
+                            .args(["--file-selection", "--title=ISO veya IMG Seç", "--file-filter=*.iso *.img *.ISO *.IMG"])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .or_else(|| {
+                                std::process::Command::new("kdialog")
+                                    .args(["--getopenfilename", ".", "*.iso *.img|Disk Kalıpları"])
+                                    .output()
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            });
+                        if let Some(p) = picked.filter(|s| !s.is_empty()) {
+                            let _ = tx2.send(BackendMsg::StorageMsg(StorageAsyncResult::PickedIsoPath(p)));
+                            ctx2.request_repaint();
+                        }
+                    });
+                }
+            });
+            if dlg.iso_size_bytes > 0 {
+                ui.label(RichText::new(format!("Dosya Boyutu: {}", human_size(dlg.iso_size_bytes))).color(c.text_hint()).size(10.5));
+            }
+
+            ui.add_space(sp.sm);
+            ui.label(RichText::new("Hedef Çıkarılabilir USB Sürücü:").color(c.text_secondary()).size(t.typography.size_xs));
+            if usb_disks.is_empty() {
+                Frame::none()
+                    .fill(c.bg_surface0())
+                    .rounding(Rounding::same(s.radius_sm))
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Bağlı çıkarılabilir USB bellek bulunamadı.").color(c.warning()).size(t.typography.size_xs));
+                            if ui.button("↻ Tara").clicked() {
+                                spawn_refresh_disks(state, ctx.clone(), tx);
+                            }
+                        });
+                    });
+            } else {
+                for usb in &usb_disks {
+                    let selected = dlg.selected_disk_device == usb.device;
+                    let label = format!(
+                        "{}  ({}) — {} {}",
+                        usb.device,
+                        if usb.model.is_empty() { "USB Bellek" } else { usb.model.as_str() },
+                        human_size(usb.size_bytes),
+                        if selected { "✓" } else { "" }
+                    );
+                    if small_action_btn(ui, t, &label, selected).clicked() {
+                        dlg.selected_disk_device = usb.device.clone();
+                    }
+                    ui.add_space(2.0);
+                }
+            }
+
+            ui.add_space(sp.xs);
+            ui.label(RichText::new("Onay için kutuya büyük harfle YAZ yazın:").color(c.warning()).strong().size(t.typography.size_xs));
+            ui.add_sized(Vec2::new(ui.available_width(), 24.0), TextEdit::singleline(&mut dlg.confirm_buf).hint_text("YAZ"));
+            if crate::backend::fs_ops::get_root_password().is_none() {
+                ui.add_space(sp.xs);
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut dlg.password_buf).password(true).hint_text("Yönetici (sudo) şifresi (pkexec yoksa)…"),
+                );
+            }
+            if let Some(ref err) = dlg.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(c.danger()).size(t.typography.size_xs));
+            }
+            ui.add_space(sp.md);
+            ui.horizontal(|ui| {
+                let target_usb = usb_disks.iter().find(|u| u.device == dlg.selected_disk_device).cloned();
+                let confirmed = dlg.confirm_buf.trim() == "YAZ" && !dlg.busy && target_usb.is_some() && !dlg.iso_path.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        confirmed,
+                        Button::new(RichText::new(if dlg.busy { "USB'ye Yazılıyor…" } else { "💿 USB Sürücüye Yaz" }).color(Color32::WHITE))
+                            .fill(if confirmed { c.danger() } else { c.bg_surface1() }),
+                    )
+                    .clicked()
+                {
+                    if let Some(usb) = target_usb {
+                        dlg.busy = true;
+                        dlg.error = None;
+                        let iso = dlg.iso_path.trim().to_string();
+                        let conf = dlg.confirm_buf.clone();
+                        let pw = if dlg.password_buf.is_empty() { None } else { Some(dlg.password_buf.clone()) };
+                        let ctx2 = ctx.clone();
+                        spawn_disk_tool(state, ctx2, tx, format!("ISO Yaz: → {}", usb.device), move || {
+                            write_iso_to_usb(&iso, &usb, &conf, pw.as_deref())
+                        });
+                    }
+                }
+                if ui.add_enabled(!dlg.busy, Button::new("İptal")).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if close_now {
+        state.storage_view.iso_writer_dialog = None;
+    } else {
+        state.storage_view.iso_writer_dialog = Some(dlg);
     }
 }
 

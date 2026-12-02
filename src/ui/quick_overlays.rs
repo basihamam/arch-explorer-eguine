@@ -451,6 +451,8 @@ enum PaletteAction {
     TogglePreview,
     ToggleTerminal,
     ToggleHidden,
+    ApplyPreset(crate::state::WorkspacePresetKind),
+    SaveCustomPreset,
     QuickLookSelected,
     DiffSelected,
     Refresh,
@@ -677,6 +679,11 @@ fn build_palette_entries(state: &AppState) -> Vec<PaletteEntry> {
         PaletteEntry { category: "Panel", title: "Dual Pane Aç / Kapat (Ctrl+P)".into(), subtitle: "Çift panel".into(), icon_name: "folder_open", action: PaletteAction::ToggleDualPane },
         PaletteEntry { category: "Panel", title: "Önizleme Panelini Aç / Kapat".into(), subtitle: "Sağ önizleme".into(), icon_name: "preview", action: PaletteAction::TogglePreview },
         PaletteEntry { category: "Panel", title: "Terminal Aç / Kapat".into(), subtitle: "Alt terminal".into(), icon_name: "terminal", action: PaletteAction::ToggleTerminal },
+        PaletteEntry { category: "Düzen", title: "Sade Düzen (Tek Panel)".into(), subtitle: "Temiz çalışma alanı".into(), icon_name: "grid", action: PaletteAction::ApplyPreset(crate::state::WorkspacePresetKind::Simple) },
+        PaletteEntry { category: "Düzen", title: "Kodlama Düzeni (Çift Panel + Terminal)".into(), subtitle: "Geliştirici profili".into(), icon_name: "columns", action: PaletteAction::ApplyPreset(crate::state::WorkspacePresetKind::Coding) },
+        PaletteEntry { category: "Düzen", title: "Medya Düzeni (Büyük Izgara + Önizleme)".into(), subtitle: "Görsel / video profili".into(), icon_name: "preview", action: PaletteAction::ApplyPreset(crate::state::WorkspacePresetKind::Media) },
+        PaletteEntry { category: "Düzen", title: "Özel Düzeni Uygula".into(), subtitle: "Kayıtlı profil".into(), icon_name: "star", action: PaletteAction::ApplyPreset(crate::state::WorkspacePresetKind::Custom) },
+        PaletteEntry { category: "Düzen", title: "Geçerli Düzeni 'Özel' Olarak Kaydet".into(), subtitle: "Ayarlara kaydet".into(), icon_name: "star", action: PaletteAction::SaveCustomPreset },
         PaletteEntry { category: "Eylem", title: "Seçili Öğede Hızlı Bakış (Space)".into(), subtitle: "QuickLook modal".into(), icon_name: "preview", action: PaletteAction::QuickLookSelected },
         PaletteEntry { category: "Eylem", title: "Seçili 2 Dosyayı Karşılaştır (Diff)".into(), subtitle: "Satır bazlı fark".into(), icon_name: "compare", action: PaletteAction::DiffSelected },
         PaletteEntry { category: "Eylem", title: "Gizli Dosyaları Göster / Gizle (Ctrl+H)".into(), subtitle: "Dotfiles".into(), icon_name: "visible", action: PaletteAction::ToggleHidden },
@@ -786,6 +793,10 @@ fn execute_palette_action(
         PaletteAction::ToggleHidden => {
             state.dir.show_hidden = !state.dir.show_hidden;
             state.refresh();
+        }
+        PaletteAction::ApplyPreset(kind) => state.apply_workspace_preset(kind),
+        PaletteAction::SaveCustomPreset => {
+            state.save_custom_workspace_preset();
         }
         PaletteAction::QuickLookSelected => {
             let target = state.selection.last_clicked.clone().or_else(|| state.selected_paths().into_iter().next());

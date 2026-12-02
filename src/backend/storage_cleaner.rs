@@ -122,7 +122,27 @@ pub enum StorageAsyncResult {
         success: bool,
         output: String,
     },
+    SmartTelemetryLoaded(crate::backend::disk_tools::SmartTelemetry),
+    FstabToggled {
+        uuid: String,
+        enabled: bool,
+        success: bool,
+        message: String,
+    },
+    BtrfsSubvolsLoaded {
+        device: String,
+        mount_point: String,
+        subvols: Vec<crate::backend::disk_tools::BtrfsSubvolEntry>,
+        error: Option<String>,
+    },
+    BtrfsActionDone {
+        mount_point: String,
+        success: bool,
+        message: String,
+        refreshed: Option<Vec<crate::backend::disk_tools::BtrfsSubvolEntry>>,
+    },
     PickedScopePath(String),
+    PickedIsoPath(String),
 }
 
 /// Seçilen duplicate dosya yollarını güvenle çöp kutusuna taşır ve boyut önbelleğini temizler.

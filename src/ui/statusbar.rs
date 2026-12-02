@@ -104,11 +104,21 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         let sel_count = state.selection.count();
         let sel_size: u64 = state.selected_files_size();
 
-        // Search mode indicator
+        // Search / type filter indicator
         if state.search.active && !state.search.query.is_empty() {
             let match_count = state.dir.visible_entries(&state.search.query).len();
-            ui.label(RichText::new(format!("Arama: \"{}\"  —  {} sonuç",
-                state.search.query, match_count))
+            let f_note = if state.dir.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
+                format!(" [{}]", state.dir.type_filter.label())
+            } else {
+                String::new()
+            };
+            ui.label(RichText::new(format!("Arama: \"{}\"{}  —  {} sonuç",
+                state.search.query, f_note, match_count))
+                .color(c.accent()).size(t.typography.size_xs));
+        } else if state.dir.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
+            let match_count = state.dir.visible_entries("").len();
+            ui.label(RichText::new(format!("Süzgeç: {}  —  {} / {} öğe",
+                state.dir.type_filter.label(), match_count, total))
                 .color(c.accent()).size(t.typography.size_xs));
         } else if state.dir.is_loading {
             ui.spinner();

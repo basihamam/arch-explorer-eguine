@@ -679,6 +679,56 @@ pub fn save_show_hidden(show_hidden: bool) {
     write_settings_table(&table);
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedWorkspacePreset {
+    pub dual_pane: bool,
+    pub terminal_open: bool,
+    pub preview_open: bool,
+    pub view_mode: String,
+    pub view_scale: f32,
+}
+
+pub fn load_custom_workspace_preset() -> Option<SavedWorkspacePreset> {
+    let table = read_settings_table();
+    let wp = table.get("workspace_preset")?.as_table()?.get("custom")?.as_table()?;
+    let dual_pane = wp.get("dual_pane").and_then(|v| v.as_bool()).unwrap_or(false);
+    let terminal_open = wp.get("terminal_open").and_then(|v| v.as_bool()).unwrap_or(false);
+    let preview_open = wp.get("preview_open").and_then(|v| v.as_bool()).unwrap_or(false);
+    let view_mode = wp.get("view_mode").and_then(|v| v.as_str()).unwrap_or("grid").to_string();
+    let view_scale = wp
+        .get("view_scale")
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .map(|f| (f as f32).clamp(0.6, 2.2))
+        .unwrap_or(1.0);
+    Some(SavedWorkspacePreset {
+        dual_pane,
+        terminal_open,
+        preview_open,
+        view_mode,
+        view_scale,
+    })
+}
+
+pub fn save_custom_workspace_preset(preset: &SavedWorkspacePreset) {
+    let mut table = read_settings_table();
+    let wp = table
+        .entry("workspace_preset")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    if !wp.is_table() {
+        *wp = toml::Value::Table(Default::default());
+    }
+    if let Some(wp_tbl) = wp.as_table_mut() {
+        let mut inner = toml::Table::new();
+        inner.insert("dual_pane".into(), toml::Value::Boolean(preset.dual_pane));
+        inner.insert("terminal_open".into(), toml::Value::Boolean(preset.terminal_open));
+        inner.insert("preview_open".into(), toml::Value::Boolean(preset.preview_open));
+        inner.insert("view_mode".into(), toml::Value::String(preset.view_mode.clone()));
+        inner.insert("view_scale".into(), toml::Value::Float(preset.view_scale.clamp(0.6, 2.2) as f64));
+        wp_tbl.insert("custom".into(), toml::Value::Table(inner));
+    }
+    write_settings_table(&table);
+}
+
 pub fn load_dir_view_modes() -> std::collections::HashMap<String, String> {
     let content = fs::read_to_string(settings_path()).ok().unwrap_or_default();
     let table: toml::Table = toml::from_str(&content).ok().unwrap_or_default();

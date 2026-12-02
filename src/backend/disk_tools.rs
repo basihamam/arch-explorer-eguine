@@ -3,7 +3,7 @@
 // dosya sistemi denetim/onarım (fsck/ntfsfix), güvenli biçimlendirme (format)
 // ve veri kurtarma araçları denetimi.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -500,24 +500,6 @@ fn run_privileged_cmd(args: &[&str], password: Option<&str>) -> Result<String, S
     }
 }
 
-pub fn probe_smart_health(disk_device: &str, password: Option<&str>) -> (bool, String) {
-    if !tool_exists("smartctl") {
-        return (
-            false,
-            "smartctl (smartmontools) sistemde kurulu değil.\nKurulum: sudo pacman -S smartmontools  (Debian: sudo apt install smartmontools)".into(),
-        );
-    }
-    match run_privileged_cmd(&["smartctl", "-H", "-i", disk_device], password) {
-        Ok(out) => (true, if out.is_empty() { format!("{} SMART testi tamamlandı.", disk_device) } else { out }),
-        Err(e) => {
-            // smartctl returns bitmask non-zero even when health info is printed cleanly!
-            let clean = e.trim().to_string();
-            let has_info = clean.contains("SMART") || clean.contains("Model") || clean.contains("Health");
-            (has_info && !clean.contains("FAILED"), clean)
-        }
-    }
-}
-
 pub fn check_or_repair_fs(
     part_device: &str,
     fs_type: &str,
@@ -616,6 +598,66 @@ pub fn validate_format_safety(part_device: &str, mount_point: &str, confirm_text
     Ok(())
 }
 
+fn run_mkfs_on_device(
+    part_device: &str,
+    fs_type: &str,
+    label: &str,
+    password: Option<&str>,
+) -> Result<String, String> {
+    let clean_label = label.trim();
+    match fs_type.trim().to_lowercase().as_str() {
+        "ext4" => {
+            if clean_label.is_empty() {
+                run_privileged_cmd(&["mkfs.ext4", "-F", part_device], password)
+            } else {
+                run_privileged_cmd(&["mkfs.ext4", "-F", "-L", clean_label, part_device], password)
+            }
+        }
+        "btrfs" => {
+            if !tool_exists("mkfs.btrfs") {
+                return Err("btrfs-progs kurulu değil (sudo pacman -S btrfs-progs).".into());
+            }
+            if clean_label.is_empty() {
+                run_privileged_cmd(&["mkfs.btrfs", "-f", part_device], password)
+            } else {
+                run_privileged_cmd(&["mkfs.btrfs", "-f", "-L", clean_label, part_device], password)
+            }
+        }
+        "exfat" => {
+            if !tool_exists("mkfs.exfat") {
+                return Err("exfatprogs kurulu değil (sudo pacman -S exfatprogs).".into());
+            }
+            if clean_label.is_empty() {
+                run_privileged_cmd(&["mkfs.exfat", part_device], password)
+            } else {
+                run_privileged_cmd(&["mkfs.exfat", "-L", clean_label, part_device], password)
+            }
+        }
+        "fat32" | "vfat" => {
+            if !tool_exists("mkfs.vfat") {
+                return Err("dosfstools kurulu değil (sudo pacman -S dosfstools).".into());
+            }
+            if clean_label.is_empty() {
+                run_privileged_cmd(&["mkfs.vfat", "-F", "32", part_device], password)
+            } else {
+                let short_lbl: String = clean_label.chars().take(11).collect();
+                run_privileged_cmd(&["mkfs.vfat", "-F", "32", "-n", &short_lbl, part_device], password)
+            }
+        }
+        "ntfs" => {
+            if !tool_exists("mkfs.ntfs") {
+                return Err("ntfs-3g kurulu değil (sudo pacman -S ntfs-3g).".into());
+            }
+            if clean_label.is_empty() {
+                run_privileged_cmd(&["mkfs.ntfs", "-f", "-F", part_device], password)
+            } else {
+                run_privileged_cmd(&["mkfs.ntfs", "-f", "-F", "-L", clean_label, part_device], password)
+            }
+        }
+        other => Err(format!("Desteklenmeyen dosya sistemi: {}", other)),
+    }
+}
+
 pub fn format_partition(
     part_device: &str,
     fs_type: &str,
@@ -634,60 +676,7 @@ pub fn format_partition(
         }
     }
 
-    let clean_label = label.trim();
-    let res = match fs_type.trim().to_lowercase().as_str() {
-        "ext4" => {
-            if clean_label.is_empty() {
-                run_privileged_cmd(&["mkfs.ext4", "-F", part_device], password)
-            } else {
-                run_privileged_cmd(&["mkfs.ext4", "-F", "-L", clean_label, part_device], password)
-            }
-        }
-        "btrfs" => {
-            if !tool_exists("mkfs.btrfs") {
-                return (false, "btrfs-progs kurulu değil (sudo pacman -S btrfs-progs).".into());
-            }
-            if clean_label.is_empty() {
-                run_privileged_cmd(&["mkfs.btrfs", "-f", part_device], password)
-            } else {
-                run_privileged_cmd(&["mkfs.btrfs", "-f", "-L", clean_label, part_device], password)
-            }
-        }
-        "exfat" => {
-            if !tool_exists("mkfs.exfat") {
-                return (false, "exfatprogs kurulu değil (sudo pacman -S exfatprogs).".into());
-            }
-            if clean_label.is_empty() {
-                run_privileged_cmd(&["mkfs.exfat", part_device], password)
-            } else {
-                run_privileged_cmd(&["mkfs.exfat", "-L", clean_label, part_device], password)
-            }
-        }
-        "fat32" | "vfat" => {
-            if !tool_exists("mkfs.vfat") {
-                return (false, "dosfstools kurulu değil (sudo pacman -S dosfstools).".into());
-            }
-            if clean_label.is_empty() {
-                run_privileged_cmd(&["mkfs.vfat", "-F", "32", part_device], password)
-            } else {
-                let short_lbl: String = clean_label.chars().take(11).collect();
-                run_privileged_cmd(&["mkfs.vfat", "-F", "32", "-n", &short_lbl, part_device], password)
-            }
-        }
-        "ntfs" => {
-            if !tool_exists("mkfs.ntfs") {
-                return (false, "ntfs-3g kurulu değil (sudo pacman -S ntfs-3g).".into());
-            }
-            if clean_label.is_empty() {
-                run_privileged_cmd(&["mkfs.ntfs", "-f", "-F", part_device], password)
-            } else {
-                run_privileged_cmd(&["mkfs.ntfs", "-f", "-F", "-L", clean_label, part_device], password)
-            }
-        }
-        other => Err(format!("Desteklenmeyen dosya sistemi: {}", other)),
-    };
-
-    match res {
+    match run_mkfs_on_device(part_device, fs_type, label, password) {
         Ok(out) => (
             true,
             format!("✓ {} bölümü {} olarak biçimlendirildi.\n{}", part_device, fs_type, out.trim()),
@@ -749,6 +738,751 @@ pub fn probe_recovery_tools(part_device: &str, mount_point: &str, fs_type: &str)
         ));
     }
     (true, report)
+}
+
+// ── Tembel / İsteğe Bağlı SMART Sıcaklık & Aşınma Telemetrisi ────────────────
+
+#[derive(Debug, Clone, Default)]
+pub struct SmartTelemetry {
+    pub disk_device: String,
+    pub model: String,
+    pub health_passed: bool,
+    pub temp_c: Option<i32>,
+    pub wear_used_pct: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub raw_report: String,
+}
+
+impl SmartTelemetry {
+    pub fn remaining_life_pct(&self) -> Option<u8> {
+        self.wear_used_pct.map(|u| 100u8.saturating_sub(u.min(100)))
+    }
+
+    pub fn badge_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = self.temp_c {
+            parts.push(format!("{}°C", t));
+        }
+        if let Some(rem) = self.remaining_life_pct() {
+            parts.push(format!("%{} Ömür", rem));
+        }
+        if !self.health_passed {
+            parts.push("SMART Uyarı!".to_string());
+        } else if parts.is_empty() {
+            parts.push("Sağlık: İyi".to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+pub fn parse_smartctl_telemetry(disk_device: &str, output: &str) -> SmartTelemetry {
+    let mut tel = SmartTelemetry {
+        disk_device: disk_device.to_string(),
+        health_passed: true,
+        raw_report: output.trim().to_string(),
+        ..Default::default()
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+
+        if let Some(rest) = line.strip_prefix("Model Number:")
+            .or_else(|| line.strip_prefix("Device Model:"))
+            .or_else(|| line.strip_prefix("Product:"))
+        {
+            if tel.model.is_empty() {
+                tel.model = rest.trim().to_string();
+            }
+        }
+
+        if lower.contains("overall-health") || lower.contains("smart health status") {
+            if lower.contains("failed") || lower.contains("critical") {
+                tel.health_passed = false;
+            }
+        }
+
+        // NVMe fields
+        if lower.starts_with("temperature:") && !lower.contains("sensor") {
+            let num: String = line.chars().skip_while(|c| !c.is_ascii_digit() && *c != '-')
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(t) = num.parse::<i32>() {
+                tel.temp_c = Some(t);
+            }
+        } else if lower.starts_with("percentage used:") {
+            let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(pct) = digits.parse::<u16>() {
+                tel.wear_used_pct = Some(pct.min(100) as u8);
+            }
+        } else if lower.starts_with("power on hours:") {
+            let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(hrs) = digits.parse::<u64>() {
+                tel.power_on_hours = Some(hrs);
+            }
+        }
+
+        // SATA ATA attribute table: ID# ATTRIBUTE_NAME FLAG VALUE WORST THRESH ... RAW_VALUE
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 10 {
+            if let Ok(id) = cols[0].parse::<u32>() {
+                let raw_first = cols[9]
+                    .split(&['(', '/', ' ', '-'][..])
+                    .next()
+                    .unwrap_or("");
+                match id {
+                    194 | 190 => {
+                        if tel.temp_c.is_none() {
+                            if let Ok(t) = raw_first.parse::<i32>() {
+                                if (-10..=120).contains(&t) {
+                                    tel.temp_c = Some(t);
+                                }
+                            }
+                        }
+                    }
+                    177 | 231 | 233 => {
+                        if tel.wear_used_pct.is_none() {
+                            // Normalized VALUE (col[3]) represents remaining wear life 0..=100
+                            if let Ok(val) = cols[3].parse::<u16>() {
+                                if val <= 100 {
+                                    tel.wear_used_pct = Some((100 - val) as u8);
+                                }
+                            }
+                        }
+                    }
+                    9 => {
+                        if tel.power_on_hours.is_none() {
+                            if let Ok(h) = raw_first.parse::<u64>() {
+                                tel.power_on_hours = Some(h);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    tel
+}
+
+pub fn probe_smart_telemetry(disk_device: &str, password: Option<&str>) -> Result<SmartTelemetry, String> {
+    if !tool_exists("smartctl") {
+        return Err(
+            "smartctl (smartmontools) sistemde kurulu değil.\nKurulum: sudo pacman -S smartmontools"
+                .into(),
+        );
+    }
+    let output = match run_privileged_cmd(&["smartctl", "-H", "-A", "-i", disk_device], password) {
+        Ok(out) => out,
+        Err(e) => {
+            if e.contains("SMART") || e.contains("Temperature") || e.contains("Model") {
+                e
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    Ok(parse_smartctl_telemetry(disk_device, &output))
+}
+
+// ── Seçici /etc/fstab Kalıcı Otomatik Bağlama (nofail) ───────────────────────
+
+pub const FSTAB_MARKER: &str = "# arch-explorer-automount";
+
+pub fn parse_fstab_automount_uuids(fstab_text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in fstab_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains(FSTAB_MARKER) {
+            continue;
+        }
+        if let Some(first_col) = trimmed.split_whitespace().next() {
+            if let Some(uuid) = first_col.strip_prefix("UUID=") {
+                let clean = uuid.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    set.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    set
+}
+
+pub fn read_fstab_automount_uuids() -> HashSet<String> {
+    std::fs::read_to_string("/etc/fstab")
+        .map(|s| parse_fstab_automount_uuids(&s))
+        .unwrap_or_default()
+}
+
+pub fn fstab_mount_path(label: &str, device: &str) -> String {
+    let raw = if !label.trim().is_empty() && label.trim() != "." {
+        label.trim()
+    } else {
+        device.rsplit('/').next().unwrap_or("disk")
+    };
+    let mut slug: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if slug.trim_matches('_').is_empty() {
+        slug = "disk".to_string();
+    }
+    format!("/mnt/aex_{}", slug)
+}
+
+pub fn build_fstab_automount_line(uuid: &str, mount_point: &str, fs_type: &str) -> String {
+    let fs_lower = fs_type.trim().to_lowercase();
+    let fs_clean = match fs_lower.as_str() {
+        "ntfs" => "ntfs3",
+        "fat" | "fat32" => "vfat",
+        "" => "auto",
+        other => other,
+    };
+    format!(
+        "UUID={}  {}  {}  defaults,nofail,x-systemd.device-timeout=5s  0  2  {}",
+        uuid.trim(),
+        mount_point.trim(),
+        fs_clean,
+        FSTAB_MARKER
+    )
+}
+
+pub fn update_fstab_content(
+    original: &str,
+    uuid: &str,
+    part_device: &str,
+    new_line: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = original
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            if !t.contains(FSTAB_MARKER) {
+                return true;
+            }
+            let first = t.split_whitespace().next().unwrap_or("");
+            let matches_uuid = !uuid.is_empty() && first == format!("UUID={}", uuid);
+            let matches_dev = !part_device.is_empty() && first == part_device;
+            !(matches_uuid || matches_dev)
+        })
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(line) = new_line {
+        lines.push(line.to_string());
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn toggle_fstab_automount(
+    part_device: &str,
+    uuid: &str,
+    fs_type: &str,
+    label: &str,
+    mount_point: &str,
+    enable: bool,
+    password: Option<&str>,
+) -> (bool, String, bool) {
+    if uuid.trim().is_empty() {
+        return (false, format!("{} için UUID bilgisi bulunamadı.", part_device), false);
+    }
+    if is_system_mount(mount_point, false) || mount_point == "/home" {
+        return (false, format!("Güvenlik Kilidi: {} sistem bölümü değiştirilemez.", mount_point), false);
+    }
+    let current = match std::fs::read_to_string("/etc/fstab") {
+        Ok(s) => s,
+        Err(e) => return (false, format!("/etc/fstab okunamadı: {}", e), false),
+    };
+
+    let target_mnt = fstab_mount_path(label, part_device);
+    let new_line = if enable {
+        Some(build_fstab_automount_line(uuid, &target_mnt, fs_type))
+    } else {
+        None
+    };
+    let updated = update_fstab_content(&current, uuid, part_device, new_line.as_deref());
+
+    let cmd_script = if enable {
+        format!(
+            "mkdir -p {} && printf '%s' {} > /etc/fstab",
+            shell_single_quote(&target_mnt),
+            shell_single_quote(&updated)
+        )
+    } else {
+        format!("printf '%s' {} > /etc/fstab", shell_single_quote(&updated))
+    };
+
+    match run_privileged_cmd(&["sh", "-c", &cmd_script], password) {
+        Ok(_) => {
+            let msg = if enable {
+                format!("✓ Açılışta otomatik bağlama etkinleştirildi ({} → {}, nofail).", part_device, target_mnt)
+            } else {
+                format!("✓ {} için otomatik bağlama fstab'dan kaldırıldı.", part_device)
+            };
+            (true, msg, enable)
+        }
+        Err(e) => (false, e, !enable),
+    }
+}
+
+// ── Btrfs Alt Birim (Subvolume) & Snapshot Yönetimi ──────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BtrfsSubvolEntry {
+    pub id: u64,
+    pub gen_num: u64,
+    pub top_level: u64,
+    pub path: String,
+    pub is_snapshot: bool,
+}
+
+pub fn parse_btrfs_subvolumes(output: &str) -> Vec<BtrfsSubvolEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        // Format: ID 256 gen 12345 top level 5 path @home
+        if !t.starts_with("ID ") {
+            continue;
+        }
+        let Some((_, path_part)) = t.split_once(" path ") else {
+            continue;
+        };
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        if toks.len() < 8 {
+            continue;
+        }
+        let id = toks[1].parse::<u64>().unwrap_or(0);
+        let gen_num = toks[3].parse::<u64>().unwrap_or(0);
+        let top_level = toks[6].parse::<u64>().unwrap_or(0);
+        let path = path_part.trim().to_string();
+        let lower = path.to_lowercase();
+        let is_snapshot = lower.contains("snapshot") || lower.contains(".snapshots") || lower.starts_with("@snap");
+        entries.push(BtrfsSubvolEntry {
+            id,
+            gen_num,
+            top_level,
+            path,
+            is_snapshot,
+        });
+    }
+    entries
+}
+
+pub fn list_btrfs_subvolumes(mount_point: &str, password: Option<&str>) -> Result<Vec<BtrfsSubvolEntry>, String> {
+    if !tool_exists("btrfs") {
+        return Err("btrfs-progs kurulu değil (sudo pacman -S btrfs-progs).".into());
+    }
+    if mount_point.is_empty() || !Path::new(mount_point).exists() {
+        return Err("Btrfs bölümü önce bağlanmalıdır.".into());
+    }
+    if let Ok(out) = Command::new("btrfs").args(["subvolume", "list", mount_point]).output() {
+        if out.status.success() {
+            return Ok(parse_btrfs_subvolumes(&String::from_utf8_lossy(&out.stdout)));
+        }
+    }
+    let out = run_privileged_cmd(&["btrfs", "subvolume", "list", mount_point], password)?;
+    Ok(parse_btrfs_subvolumes(&out))
+}
+
+pub fn create_btrfs_readonly_snapshot(
+    mount_point: &str,
+    snapshot_name: &str,
+    password: Option<&str>,
+) -> Result<String, String> {
+    if !tool_exists("btrfs") {
+        return Err("btrfs-progs kurulu değil.".into());
+    }
+    let clean = snapshot_name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.chars().any(|c| c.is_whitespace())
+    {
+        return Err("Geçerli bir snapshot adı girin (boşluk, / veya .. içermemeli).".into());
+    }
+    let base_dir = format!("{}/.arch_explorer_snapshots", mount_point.trim_end_matches('/'));
+    let dest = format!("{}/{}", base_dir, clean);
+    let script = format!(
+        "mkdir -p {} && btrfs subvolume snapshot -r {} {}",
+        shell_single_quote(&base_dir),
+        shell_single_quote(mount_point),
+        shell_single_quote(&dest),
+    );
+    run_privileged_cmd(&["sh", "-c", &script], password)?;
+    Ok(dest)
+}
+
+pub fn delete_btrfs_snapshot(
+    mount_point: &str,
+    subvol_path: &str,
+    password: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = subvol_path.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || matches!(trimmed, "@" | "@home" | "@var" | "@log" | "@pkg" | ".snapshots")
+    {
+        return Err(format!("Güvenlik Kilidi: Ana alt birim '{}' silinemez!", trimmed));
+    }
+    let lower = trimmed.to_lowercase();
+    if !lower.contains("snapshot") && !lower.contains(".snapshots") && !lower.starts_with("@snap") {
+        return Err("Güvenlik Kilidi: Yalnızca anlık görüntü (snapshot) alt birimleri buradan silinebilir.".into());
+    }
+    let full = format!("{}/{}", mount_point.trim_end_matches('/'), trimmed);
+    run_privileged_cmd(&["btrfs", "subvolume", "delete", &full], password)?;
+    Ok(full)
+}
+
+// ── Bölüm Oluşturma / Yeniden Boyutlandırma (parted) & ISO → USB Yazıcı ──────
+
+pub fn parse_partition_number(part_device: &str) -> Option<u32> {
+    let base = part_device.rsplit('/').next()?;
+    let rev_digits: String = base.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+    if rev_digits.is_empty() {
+        return None;
+    }
+    let digits: String = rev_digits.chars().rev().collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+pub fn validate_create_partition_safety(
+    disk_device: &str,
+    unalloc_bytes: u64,
+    size_mb: u64,
+    fs_type: &str,
+    confirm_text: &str,
+) -> Result<(), String> {
+    if !disk_device.starts_with("/dev/") || disk_device.len() < 7 {
+        return Err("Geçersiz disk aygıt yolu.".into());
+    }
+    if confirm_text.trim() != "UYGULA" {
+        return Err("Onay için tam olarak 'UYGULA' yazmalısınız.".into());
+    }
+    if size_mb < 32 {
+        return Err("Bölüm boyutu en az 32 MiB olmalıdır.".into());
+    }
+    let max_mb = (unalloc_bytes / (1024 * 1024)).saturating_add(4);
+    if size_mb > max_mb {
+        return Err(format!("İstenen boyut ({} MiB), ayrılmamış alandan ({} MiB) büyük.", size_mb, max_mb));
+    }
+    let fs_ok = matches!(
+        fs_type.trim().to_lowercase().as_str(),
+        "ext4" | "btrfs" | "ntfs" | "exfat" | "fat32" | "vfat"
+    );
+    if !fs_ok {
+        return Err(format!("Desteklenmeyen dosya sistemi: {}", fs_type));
+    }
+    Ok(())
+}
+
+fn find_parted_free_tail_mb(parted_out: &str) -> Option<(u64, u64)> {
+    let mut best: Option<(u64, u64)> = None;
+    for line in parted_out.lines() {
+        if !line.trim_end_matches(';').ends_with(":free") && !line.contains(":free;") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 4 {
+            let start = cols[1].trim_end_matches("MiB").parse::<f64>().ok()?;
+            let end = cols[2].trim_end_matches("MiB").parse::<f64>().ok()?;
+            let span = (end - start).max(0.0) as u64;
+            if span >= 32 {
+                best = Some(((start.ceil() as u64).max(1), end.floor() as u64));
+            }
+        }
+    }
+    best
+}
+
+pub fn create_partition_and_format(
+    disk_device: &str,
+    unalloc_bytes: u64,
+    size_mb: u64,
+    fs_type: &str,
+    label: &str,
+    confirm_text: &str,
+    password: Option<&str>,
+) -> (bool, String) {
+    if !tool_exists("parted") {
+        return (false, "parted sistemde kurulu değil (sudo pacman -S parted).".into());
+    }
+    if let Err(e) = validate_create_partition_safety(disk_device, unalloc_bytes, size_mb, fs_type, confirm_text) {
+        return (false, e);
+    }
+
+    let before_disks = list_physical_disks_with_partitions();
+    let existing_parts: HashSet<String> = before_disks
+        .iter()
+        .find(|d| d.device == disk_device)
+        .map(|d| d.partitions.iter().map(|p| p.device.clone()).collect())
+        .unwrap_or_default();
+
+    let free_info = match run_privileged_cmd(&["parted", "-sm", disk_device, "unit", "MiB", "print", "free"], password) {
+        Ok(out) => out,
+        Err(e) => return (false, format!("Disk bölüm tablosu okunamadı: {}", e)),
+    };
+    let Some((start_mb, avail_end_mb)) = find_parted_free_tail_mb(&free_info) else {
+        return (false, "Yeterli bitişik ayrılmamış alan bulunamadı.".into());
+    };
+    let end_mb = (start_mb.saturating_add(size_mb)).min(avail_end_mb);
+    let start_arg = format!("{}MiB", start_mb);
+    let end_arg = format!("{}MiB", end_mb);
+    let parted_fs = match fs_type.trim().to_lowercase().as_str() {
+        "fat32" | "vfat" => "fat32",
+        "ntfs" | "exfat" => "ntfs",
+        "btrfs" => "btrfs",
+        _ => "ext4",
+    };
+
+    if let Err(e) = run_privileged_cmd(
+        &["parted", "-s", disk_device, "mkpart", "primary", parted_fs, &start_arg, &end_arg],
+        password,
+    ) {
+        return (false, format!("Bölüm oluşturulamadı: {}", e));
+    }
+    let _ = run_privileged_cmd(&["partprobe", disk_device], password);
+    std::thread::sleep(std::time::Duration::from_millis(450));
+
+    let after_disks = list_physical_disks_with_partitions();
+    let new_part = after_disks
+        .iter()
+        .find(|d| d.device == disk_device)
+        .and_then(|d| d.partitions.iter().find(|p| !existing_parts.contains(&p.device)))
+        .map(|p| p.device.clone());
+
+    let Some(created_dev) = new_part else {
+        return (true, format!("Bölüm tablosu güncellendi ancak yeni aygıt adı otomatik algılanamadı ({} Yenile yapın).", disk_device));
+    };
+
+    match run_mkfs_on_device(&created_dev, fs_type, label, password) {
+        Ok(out) => (
+            true,
+            format!("✓ Yeni bölüm oluşturuldu ve biçimlendirildi: {} ({}, {} MiB)\n{}", created_dev, fs_type, size_mb, out.trim()),
+        ),
+        Err(e) => (false, format!("Bölüm {} oluşturuldu ama biçimlendirme hatası: {}", created_dev, e)),
+    }
+}
+
+pub fn validate_resize_partition_safety(
+    part_device: &str,
+    mount_point: &str,
+    target_mb: u64,
+    max_mb: u64,
+    confirm_text: &str,
+) -> Result<u32, String> {
+    if !part_device.starts_with("/dev/") || part_device.len() < 7 {
+        return Err("Geçersiz bölüm yolu.".into());
+    }
+    if confirm_text.trim() != "UYGULA" {
+        return Err("Onay için tam olarak 'UYGULA' yazmalısınız.".into());
+    }
+    if is_system_mount(mount_point, false) || mount_point == "/home" || mount_point == "[SWAP]" {
+        return Err(format!("Güvenlik Kilidi: Sistem/Home bölümü ({}) yeniden boyutlandırılamaz.", mount_point));
+    }
+    let pnum = parse_partition_number(part_device)
+        .ok_or_else(|| format!("Bölüm numarası çözümlenemedi: {}", part_device))?;
+    if target_mb < 64 {
+        return Err("Hedef boyut en az 64 MiB olmalıdır.".into());
+    }
+    if target_mb > max_mb {
+        return Err(format!("Hedef boyut ({} MiB), kullanılabilir disk alanını ({} MiB) aşıyor.", target_mb, max_mb));
+    }
+    Ok(pnum)
+}
+
+fn find_part_range_mb(parted_out: &str, part_num: u32) -> Option<(u64, u64)> {
+    let prefix = format!("{}:", part_num);
+    for line in parted_out.lines() {
+        if !line.starts_with(&prefix) {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 3 {
+            let start = cols[1].trim_end_matches("MiB").parse::<f64>().ok()?;
+            let end = cols[2].trim_end_matches("MiB").parse::<f64>().ok()?;
+            return Some((start.round() as u64, end.round() as u64));
+        }
+    }
+    None
+}
+
+pub fn resize_partition_and_fs(
+    disk_device: &str,
+    part_device: &str,
+    fs_type: &str,
+    mount_point: &str,
+    current_mb: u64,
+    target_mb: u64,
+    max_mb: u64,
+    confirm_text: &str,
+    password: Option<&str>,
+) -> (bool, String) {
+    if !tool_exists("parted") {
+        return (false, "parted kurulu değil (sudo pacman -S parted).".into());
+    }
+    let part_num = match validate_resize_partition_safety(part_device, mount_point, target_mb, max_mb, confirm_text) {
+        Ok(n) => n,
+        Err(e) => return (false, e),
+    };
+    let fs_l = fs_type.trim().to_lowercase();
+    if !matches!(fs_l.as_str(), "ext4" | "ext3" | "ext2" | "ntfs" | "btrfs") {
+        return (false, format!("{} dosya sistemi otomatik boyutlandırma için desteklenmiyor (ext4/ntfs/btrfs desteklenir).", fs_type));
+    }
+
+    if !mount_point.is_empty() && mount_point != "[SWAP]" {
+        if let Err(e) = run_privileged_cmd(&["umount", part_device], password) {
+            return (false, format!("Boyutlandırma öncesi bölüm ayrılamadı: {}", e));
+        }
+    }
+
+    let tbl = match run_privileged_cmd(&["parted", "-sm", disk_device, "unit", "MiB", "print"], password) {
+        Ok(o) => o,
+        Err(e) => return (false, format!("Disk haritası okunamadı: {}", e)),
+    };
+    let Some((start_mb, _old_end_mb)) = find_part_range_mb(&tbl, part_num) else {
+        return (false, format!("Bölüm #{} başlangıç sektörü bulunamadı.", part_num));
+    };
+    let new_end_arg = format!("{}MiB", start_mb.saturating_add(target_mb));
+    let shrink = target_mb < current_mb;
+    let part_num_str = part_num.to_string();
+
+    if shrink {
+        let size_arg = format!("{}M", target_mb);
+        match fs_l.as_str() {
+            "ext4" | "ext3" | "ext2" => {
+                if let Err(e) = run_privileged_cmd(&["e2fsck", "-fy", part_device], password) {
+                    return (false, format!("Dosya sistemi denetimi (e2fsck) başarısız, işlem durduruldu: {}", e));
+                }
+                if let Err(e) = run_privileged_cmd(&["resize2fs", part_device, &size_arg], password) {
+                    return (false, format!("Dosya sistemi küçültülemedi: {}", e));
+                }
+            }
+            "ntfs" => {
+                if let Err(e) = run_privileged_cmd(&["ntfsresize", "-f", "-s", &size_arg, part_device], password) {
+                    return (false, format!("NTFS küçültülemedi: {}", e));
+                }
+            }
+            _ => return (false, "Btrfs küçültme çevrimdışı modda bu sihirbazda kısıtlıdır; büyütme desteklenir.".into()),
+        }
+        if let Err(e) = run_privileged_cmd(
+            &["parted", "---pretend-input-tty", disk_device, "resizepart", &part_num_str, &new_end_arg],
+            password,
+        ) {
+            let res = run_privileged_cmd(&["parted", "-s", disk_device, "resizepart", &part_num_str, &new_end_arg], password);
+            if res.is_err() {
+                return (false, format!("Bölüm tablosu küçültülemedi: {}", e));
+            }
+        }
+    } else {
+        if let Err(e) = run_privileged_cmd(&["parted", "-s", disk_device, "resizepart", &part_num_str, &new_end_arg], password) {
+            return (false, format!("Bölüm genişletilemedi: {}", e));
+        }
+        let _ = run_privileged_cmd(&["partprobe", disk_device], password);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        match fs_l.as_str() {
+            "ext4" | "ext3" | "ext2" => {
+                let _ = run_privileged_cmd(&["e2fsck", "-fy", part_device], password);
+                if let Err(e) = run_privileged_cmd(&["resize2fs", part_device], password) {
+                    return (false, format!("Bölüm genişletildi ancak resize2fs başarısız: {}", e));
+                }
+            }
+            "ntfs" => {
+                if let Err(e) = run_privileged_cmd(&["ntfsresize", "-f", part_device], password) {
+                    return (false, format!("Bölüm genişletildi ancak ntfsresize başarısız: {}", e));
+                }
+            }
+            "btrfs" => {}
+            _ => {}
+        }
+    }
+    let _ = run_privileged_cmd(&["partprobe", disk_device], password);
+    (true, format!("✓ {} bölümü ~{} MiB boyutuna güncellendi.", part_device, target_mb))
+}
+
+pub fn validate_iso_write_safety(
+    iso_path: &str,
+    disk: &PhysicalDiskInfo,
+    confirm_text: &str,
+) -> Result<u64, String> {
+    if confirm_text.trim() != "YAZ" {
+        return Err("Onay kutusuna tam olarak 'YAZ' yazmalısınız.".into());
+    }
+    if !disk.removable {
+        return Err(format!("Güvenlik Kilidi: {} çıkarılabilir (USB) bir sürücü değil! Yalnızca çıkarılabilir USB belleklere ISO yazılabilir.", disk.device));
+    }
+    if disk.partitions.iter().any(|p| p.is_system || is_system_mount(&p.mount_point, p.is_swap)) {
+        return Err(format!("Güvenlik Kilidi: {} üzerinde aktif sistem bölümü var!", disk.device));
+    }
+    let p = Path::new(iso_path);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext != "iso" && ext != "img" {
+        return Err("Yalnızca .iso veya .img kalıp dosyaları yazdırılabilir.".into());
+    }
+    let meta = std::fs::metadata(p).map_err(|e| format!("Kalıp dosyası okunamadı: {}", e))?;
+    if !meta.is_file() || meta.len() < 1024 * 1024 {
+        return Err("Geçersiz veya eksik disk kalıp dosyası.".into());
+    }
+    if disk.size_bytes > 0 && meta.len() > disk.size_bytes {
+        return Err(format!(
+            "Kalıp dosyası ({}) hedef USB sürücüsünden ({}) büyük!",
+            format_bytes_short(meta.len()),
+            format_bytes_short(disk.size_bytes)
+        ));
+    }
+    Ok(meta.len())
+}
+
+pub fn write_iso_to_usb(
+    iso_path: &str,
+    disk: &PhysicalDiskInfo,
+    confirm_text: &str,
+    password: Option<&str>,
+) -> (bool, String) {
+    let iso_bytes = match validate_iso_write_safety(iso_path, disk, confirm_text) {
+        Ok(b) => b,
+        Err(e) => return (false, e),
+    };
+    for part in &disk.partitions {
+        if part.is_mounted() {
+            if let Err(e) = run_privileged_cmd(&["umount", &part.device], password) {
+                return (false, format!("USB bölümü ayrılamadı ({}): {}", part.device, e));
+            }
+        }
+    }
+    let dd_cmd = format!(
+        "dd if={} of={} bs=4M conv=fsync status=none && sync",
+        shell_single_quote(iso_path),
+        shell_single_quote(&disk.device),
+    );
+    match run_privileged_cmd(&["sh", "-c", &dd_cmd], password) {
+        Ok(_) => (
+            true,
+            format!(
+                "✓ {} ({}) başarıyla {} USB sürücüsüne yazıldı ve eşitlendi.",
+                Path::new(iso_path).file_name().and_then(|n| n.to_str()).unwrap_or(iso_path),
+                format_bytes_short(iso_bytes),
+                disk.device
+            ),
+        ),
+        Err(e) => (false, e),
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +1553,109 @@ mod tests {
         assert!(validate_format_safety("/dev/sda1", "/boot/efi", "FORMAT").is_err());
         assert!(validate_format_safety("/dev/sda1", "/run/media/aiuser/USB", "format").is_err());
         assert!(validate_format_safety("/dev/sda1", "/run/media/aiuser/USB", "FORMAT").is_ok());
+    }
+
+    #[test]
+    fn test_parse_smartctl_telemetry_nvme_and_sata() {
+        let nvme_out = r#"
+Model Number:                       Samsung SSD 980 PRO 2TB
+SMART overall-health self-assessment test result: PASSED
+Temperature:                        41 Celsius
+Percentage Used:                    3%
+Power On Hours:                     1,420
+"#;
+        let t_nvme = parse_smartctl_telemetry("/dev/nvme0n1", nvme_out);
+        assert!(t_nvme.health_passed);
+        assert_eq!(t_nvme.temp_c, Some(41));
+        assert_eq!(t_nvme.wear_used_pct, Some(3));
+        assert_eq!(t_nvme.remaining_life_pct(), Some(97));
+        assert_eq!(t_nvme.power_on_hours, Some(1420));
+        assert_eq!(t_nvme.badge_text(), "41°C · %97 Ömür");
+
+        let sata_out = r#"
+Device Model:     Crucial_CT1000MX500SSD1
+SMART overall-health self-assessment test result: PASSED
+  9 Power_On_Hours          0x0032   099   099   000    Old_age   Always       -       850
+194 Temperature_Celsius     0x0022   063   054   000    Old_age   Always       -       37 (Min/Max 21/46)
+231 SSD_Life_Left           0x0013   094   094   010    Pre-fail  Always       -       94
+"#;
+        let t_sata = parse_smartctl_telemetry("/dev/sda", sata_out);
+        assert!(t_sata.health_passed);
+        assert_eq!(t_sata.temp_c, Some(37));
+        assert_eq!(t_sata.remaining_life_pct(), Some(94));
+        assert_eq!(t_sata.power_on_hours, Some(850));
+        assert_eq!(t_sata.badge_text(), "37°C · %94 Ömür");
+    }
+
+    #[test]
+    fn test_parse_btrfs_subvolumes_and_delete_guard() {
+        let raw = "\
+ID 256 gen 400 top level 5 path @
+ID 257 gen 401 top level 5 path @home
+ID 262 gen 512 top level 5 path .arch_explorer_snapshots/pre_upgrade
+";
+        let list = parse_btrfs_subvolumes(raw);
+        assert_eq!(list.len(), 3);
+        assert!(!list[0].is_snapshot);
+        assert!(!list[1].is_snapshot);
+        assert!(list[2].is_snapshot);
+        assert_eq!(list[2].path, ".arch_explorer_snapshots/pre_upgrade");
+
+        assert!(delete_btrfs_snapshot("/mnt/b", "@", None).is_err());
+        assert!(delete_btrfs_snapshot("/mnt/b", "@home", None).is_err());
+        assert!(delete_btrfs_snapshot("/mnt/b", "normal_subvol", None).is_err());
+    }
+
+    #[test]
+    fn test_fstab_automount_line_and_idempotent_update() {
+        let orig = "UUID=ROOT-111  /  btrfs  defaults  0  1\n";
+        let line = build_fstab_automount_line("WIN-222", "/mnt/aex_Windows", "ntfs");
+        assert!(line.contains("nofail"));
+        assert!(line.contains("ntfs3"));
+        assert!(line.contains(FSTAB_MARKER));
+
+        let added = update_fstab_content(orig, "WIN-222", "/dev/sda2", Some(&line));
+        let uuids = parse_fstab_automount_uuids(&added);
+        assert!(uuids.contains("WIN-222"));
+        assert!(!uuids.contains("ROOT-111"));
+
+        let removed = update_fstab_content(&added, "WIN-222", "/dev/sda2", None);
+        assert_eq!(removed.trim(), orig.trim());
+    }
+
+    #[test]
+    fn test_partition_create_resize_and_iso_writer_safety() {
+        assert_eq!(parse_partition_number("/dev/sdb3"), Some(3));
+        assert_eq!(parse_partition_number("/dev/nvme0n1p12"), Some(12));
+        assert_eq!(parse_partition_number("/dev/sdb"), None);
+
+        assert!(validate_create_partition_safety("/dev/sdb", 4 * 1024 * 1024 * 1024, 1024, "ext4", "NOPE").is_err());
+        assert!(validate_create_partition_safety("/dev/sdb", 4 * 1024 * 1024 * 1024, 1024, "ext4", "UYGULA").is_ok());
+
+        assert!(validate_resize_partition_safety("/dev/sda2", "/", 20_000, 50_000, "UYGULA").is_err());
+        assert!(validate_resize_partition_safety("/dev/sdb1", "/run/media/aiuser/Data", 10_000, 50_000, "UYGULA").is_ok());
+
+        let tmp_iso = std::env::temp_dir().join("aex_test_iso_safety.iso");
+        std::fs::write(&tmp_iso, vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let internal_disk = PhysicalDiskInfo {
+            name: "nvme0n1".into(),
+            device: "/dev/nvme0n1".into(),
+            size_bytes: 500_000_000_000,
+            removable: false,
+            ..Default::default()
+        };
+        assert!(validate_iso_write_safety(tmp_iso.to_str().unwrap(), &internal_disk, "YAZ").is_err());
+
+        let usb_disk = PhysicalDiskInfo {
+            name: "sdc".into(),
+            device: "/dev/sdc".into(),
+            size_bytes: 16_000_000_000,
+            removable: true,
+            ..Default::default()
+        };
+        assert!(validate_iso_write_safety(tmp_iso.to_str().unwrap(), &usb_disk, "yaz").is_err());
+        assert!(validate_iso_write_safety(tmp_iso.to_str().unwrap(), &usb_disk, "YAZ").is_ok());
+        std::fs::remove_file(&tmp_iso).ok();
     }
 }

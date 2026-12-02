@@ -1723,6 +1723,7 @@ pub enum SearchTypeFilter {
     Images,
     Videos,
     Audio,
+    Code,
     Documents,
     Archives,
 }
@@ -1734,6 +1735,20 @@ impl Default for SearchTypeFilter {
 }
 
 impl SearchTypeFilter {
+    pub fn all_filters() -> &'static [SearchTypeFilter] {
+        &[
+            Self::All,
+            Self::Folders,
+            Self::Files,
+            Self::Images,
+            Self::Videos,
+            Self::Audio,
+            Self::Code,
+            Self::Documents,
+            Self::Archives,
+        ]
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::All => "Tümü",
@@ -1742,6 +1757,7 @@ impl SearchTypeFilter {
             Self::Images => "Görsel",
             Self::Videos => "Video",
             Self::Audio => "Ses",
+            Self::Code => "Kod",
             Self::Documents => "Belge",
             Self::Archives => "Arşiv",
         }
@@ -1755,7 +1771,16 @@ impl SearchTypeFilter {
             Self::Images => !is_dir && matches!(ext_lower, "png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp"|"ico"|"svg"|"tiff"|"avif"|"heic"|"heif"),
             Self::Videos => !is_dir && matches!(ext_lower, "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"),
             Self::Audio => !is_dir && matches!(ext_lower, "mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma"),
-            Self::Documents => !is_dir && matches!(ext_lower, "pdf"|"txt"|"md"|"doc"|"docx"|"odt"|"rtf"|"csv"|"json"|"toml"|"yaml"|"yml"|"rs"|"py"|"js"|"ts"|"html"|"css"),
+            Self::Code => !is_dir && matches!(
+                ext_lower,
+                "rs"|"py"|"js"|"ts"|"tsx"|"jsx"|"c"|"cpp"|"cc"|"h"|"hpp"|"go"|"java"|"kt"|"kts"
+                |"cs"|"php"|"rb"|"sh"|"zsh"|"bash"|"fish"|"lua"|"sql"|"toml"|"yaml"|"yml"|"json"
+                |"xml"|"html"|"css"|"scss"|"sass"|"nix"|"zig"|"vue"|"svelte"
+            ),
+            Self::Documents => !is_dir && matches!(
+                ext_lower,
+                "pdf"|"txt"|"md"|"doc"|"docx"|"odt"|"rtf"|"csv"|"xlsx"|"xls"|"pptx"|"ods"|"epub"|"org"
+            ),
             Self::Archives => !is_dir && matches!(ext_lower, "zip"|"tar"|"gz"|"bz2"|"xz"|"7z"|"rar"|"zst"|"tgz"),
         }
     }
