@@ -20,8 +20,8 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
         let c  = &t.colors;
         let sp = &t.spacing;
 
-        // Loading göstergesi
-        if state.dir.is_loading {
+        // Loading göstergesi (akışlı aramada ilk sonuçlar gelince listeyi bekletmeden göster)
+        if state.dir.is_loading && (!state.search.active || state.dir.entries.is_empty()) {
             loading_view(ui, t);
             return;
         }
@@ -33,7 +33,7 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
         }
 
         // Boş klasör
-        let entries = state.dir.visible_entries(&state.search.query);
+        let entries = state.visible_entries();
         if entries.is_empty() {
             empty_view(ui, t, state.search.active);
             return;
@@ -1212,10 +1212,12 @@ fn masonry_grid_item(
         if clicked_on_item {
             let is_ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let is_shift = ui.input(|i| i.modifiers.shift);
-            if is_ctrl {
+            if is_ctrl && !is_shift {
                 state.selection.toggle(entry.path.clone());
             } else if is_shift {
-                let anchor = state.selection.last_clicked.clone().unwrap_or_else(|| entry.path.clone());
+                let anchor = state.selection.anchor.clone()
+                    .or_else(|| state.selection.last_clicked.clone())
+                    .unwrap_or_else(|| entry.path.clone());
                 state.selection.select_range(visible_entries, &anchor, &entry.path, is_ctrl);
             } else {
                 state.selection.select_only(entry.path.clone());
@@ -4569,7 +4571,7 @@ pub fn render_snapshot_styled(
         let sp = &t.spacing;
 
         let entries: Vec<&FileEntry> = snap.dir.entries.iter()
-            .filter(|e| snap.dir.show_hidden || !e.hidden)
+            .filter(|e| snap.dir.show_hidden || (snap.search.active && snap.search.include_hidden) || !e.hidden)
             .collect();
 
         if snap.dir.is_loading && entries.is_empty() {

@@ -532,34 +532,42 @@ impl ArchExplorer {
 
     fn process_search_debounce(state: &mut AppState, tx: &Sender<BackendMsg>, ctx: &egui::Context) {
         if let Some(t) = state.pending_search_changed {
-            if t.elapsed() > std::time::Duration::from_millis(280) {
+            let backend_needed = state.search.uses_backend_search(&state.nav.current_path)
+                || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All;
+            let debounce_ms = if backend_needed { 140 } else { 80 };
+            if t.elapsed() >= std::time::Duration::from_millis(debounce_ms) {
                 state.pending_search_changed = None;
                 let q = state.pending_search_query.take().unwrap_or_default();
                 let opts = state.search.options();
                 state.set_dir_type_filter(opts.type_filter);
-                let is_local_only = !opts.recursive
-                    && !opts.search_in_path
-                    && !opts.include_trash
-                    && !state.nav.current_path.starts_with("adb://");
+                let is_local_only = !state.search.uses_backend_search(&state.nav.current_path)
+                    && opts.type_filter == crate::backend::fs_ops::SearchTypeFilter::All;
                 if is_local_only {
                     state.search.cancel_bg_search();
                     state.search.query = q;
                     state.dir.is_loading = false;
                     state.search.started_at = None;
                     state.search.finished_at = None;
+                    if state.search.matched_count > 0 {
+                        // Detaylı aramadan hızlı aramaya dönüldüyse mevcut klasör içeriğini tazele
+                        state.search.matched_count = 0;
+                        state.needs_reload = true;
+                    }
                 } else if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
                     let tx = tx.clone();
                     let dir = state.nav.current_path.clone();
                     let query = q.clone();
                     let (gen, cancel) = state.search.begin_bg_search();
                     let ctx_bg = ctx.clone();
+                    state.dir.entries = std::sync::Arc::new(Vec::new());
+                    state.dir.last_entries_ptr = 0;
                     state.dir.is_loading = true;
                     std::thread::spawn(move || {
                         crate::backend::fs_ops::search_files_streaming(
                             dir,
                             query,
                             opts,
-                            Some(500),
+                            None,
                             &cancel,
                             |update| {
                                 tx.send(BackendMsg::SearchUpdate { gen, update }).ok();
@@ -1398,7 +1406,10 @@ impl ArchExplorer {
                         || std::fs::canonicalize(cur_norm).map(|c| c.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default()
                            == std::fs::canonicalize(chg_norm).map(|c| c.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default();
 
-                    if matches_current {
+                    let backend_search_active = self.state.search.active
+                        && (self.state.search.uses_backend_search(&self.state.nav.current_path)
+                            || self.state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All);
+                    if matches_current && !backend_search_active {
                         self.state.needs_reload = true;
                         self.sync_watchers();
                     }
@@ -2705,7 +2716,7 @@ impl ArchExplorer {
                     }
 
                     if move_dir.is_some() || jump_edge.is_some() {
-                        let visible_entries = state.dir.visible_entries(&state.search.query);
+                        let visible_entries = state.visible_entries();
                         let v_len = visible_entries.len();
                         if v_len > 0 {
                             let cur_path = state.selection.last_clicked.clone()
@@ -2867,8 +2878,7 @@ impl ArchExplorer {
                     if state.panels.active == crate::state::ActivePanel::Preview {
                         if state.preview_mode == crate::state::PreviewBehaviorMode::AlwaysOpen {
                             if state.search.active {
-                                state.search.clear();
-                                state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                                state.dismiss_search(false);
                             } else if state.search.quick_filter_bar
                                 || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All
                             {
@@ -2893,8 +2903,7 @@ impl ArchExplorer {
                         state.panels.close();
                     }
                 } else if state.search.active {
-                    state.search.clear();
-                    state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                    state.dismiss_search(false);
                 } else if state.search.quick_filter_bar
                     || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All
                 {
@@ -2928,21 +2937,32 @@ impl ArchExplorer {
                 state.terminal.toggle(Some(cur));
             }
 
-            // Enter — rename varsa onayla, yoksa metin girişi / modal yokken seçili öğeyi aç
+            // Enter — rename varsa onayla; hızlı aramada seçim yoksa detaylı aramaya geç; yoksa seçili öğeyi aç
             if i.key_pressed(Key::Enter) {
                 if state.rename_target.is_some() {
                     state.commit_rename();
-                } else if !state.search.active
-                    && !term_typing
+                } else if !term_typing
                     && !any_dialog_open
                     && !ctx_wants_kbd
                     && state.panels.context_menu.is_none()
                 {
-                    let sel = state.selected_paths();
-                    if sel.len() == 1 {
-                        let p = &sel[0];
-                        if let Some(entry) = state.dir.entries.iter().find(|e| e.path == *p).cloned() {
-                            crate::ui::file_grid::open_entry(state, &entry);
+                    if state.search.active
+                        && !state.search.recursive
+                        && state.selection.count() == 0
+                        && (!state.search.query.trim().is_empty()
+                            || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All)
+                    {
+                        state.search.recursive = true;
+                        state.pending_search_query = Some(state.search.query.clone());
+                        state.pending_search_changed = Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+                        ctx.request_repaint();
+                    } else {
+                        let sel = state.selected_paths();
+                        if sel.len() == 1 {
+                            let p = &sel[0];
+                            if let Some(entry) = state.dir.entries.iter().find(|e| e.path == *p).cloned() {
+                                crate::ui::file_grid::open_entry(state, &entry);
+                            }
                         }
                     }
                 }

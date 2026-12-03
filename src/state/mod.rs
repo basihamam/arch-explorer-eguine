@@ -632,11 +632,27 @@ pub fn virtual_location_label(path: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
+pub struct SearchNavSnapshot {
+    pub query: String,
+    pub recursive: bool,
+    pub case_sensitive: bool,
+    pub search_in_path: bool,
+    pub include_hidden: bool,
+    pub include_trash: bool,
+    pub type_filter: crate::backend::fs_ops::SearchTypeFilter,
+    pub entries: std::sync::Arc<Vec<FileEntry>>,
+    pub matched_count: usize,
+    pub scanned_count: usize,
+    pub estimated_total: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct NavigationState {
     pub current_path: String,
     pub history: VecDeque<String>,
     pub history_idx: usize,
+    pub search_snapshots: VecDeque<Option<SearchNavSnapshot>>,
 }
 
 impl NavigationState {
@@ -647,22 +663,48 @@ impl NavigationState {
 
         let mut history = VecDeque::new();
         history.push_back(home.clone());
+        let mut search_snapshots = VecDeque::new();
+        search_snapshots.push_back(None);
 
         Self {
             current_path: home,
             history,
             history_idx: 0,
+            search_snapshots,
         }
     }
 
     pub fn with_path(path: String) -> Self {
         let mut history = VecDeque::new();
         history.push_back(path.clone());
+        let mut search_snapshots = VecDeque::new();
+        search_snapshots.push_back(None);
         Self {
             current_path: path,
             history,
             history_idx: 0,
+            search_snapshots,
         }
+    }
+
+    pub fn sync_search_slots(&mut self) {
+        while self.search_snapshots.len() < self.history.len() {
+            self.search_snapshots.push_back(None);
+        }
+        while self.search_snapshots.len() > self.history.len() {
+            self.search_snapshots.pop_back();
+        }
+    }
+
+    pub fn set_search_at_current(&mut self, snap: Option<SearchNavSnapshot>) {
+        self.sync_search_slots();
+        if let Some(slot) = self.search_snapshots.get_mut(self.history_idx) {
+            *slot = snap;
+        }
+    }
+
+    pub fn search_at_current(&self) -> Option<&SearchNavSnapshot> {
+        self.search_snapshots.get(self.history_idx).and_then(|s| s.as_ref())
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -716,10 +758,13 @@ impl NavigationState {
         };
 
         if is_parent {
+            self.sync_search_slots();
             self.history.insert(self.history_idx, path.clone());
+            self.search_snapshots.insert(self.history_idx, None);
             self.current_path = path;
             if self.history.len() > 100 {
                 self.history.pop_front();
+                self.search_snapshots.pop_front();
                 self.history_idx = self.history_idx.saturating_sub(1);
             }
             return;
@@ -731,17 +776,21 @@ impl NavigationState {
 
     /// Yeni path'e git — history'ye ekle, ileri geçmişi sil
     pub fn push(&mut self, path: String) {
+        self.sync_search_slots();
         // İleri geçmişi sil
         while self.history.len() > self.history_idx + 1 {
             self.history.pop_back();
+            self.search_snapshots.pop_back();
         }
         self.history.push_back(path.clone());
+        self.search_snapshots.push_back(None);
         self.history_idx = self.history.len() - 1;
         self.current_path = path;
 
         // History çok büyümesin
         if self.history.len() > 100 {
             self.history.pop_front();
+            self.search_snapshots.pop_front();
             self.history_idx = self.history_idx.saturating_sub(1);
         }
     }
@@ -1103,6 +1152,8 @@ pub struct SelectionState {
     pub ranges: Vec<(usize, usize)>,
     pub last_clicked: Option<String>,
     pub anchor: Option<String>,
+    /// Önceki Ctrl+Click seçiminin tabanı (sonraki Shift+Click aralığında ilk Ctrl seçimleri korunur)
+    pub ctrl_preserved: Option<HashSet<String>>,
 }
 
 impl SelectionState {
@@ -1112,6 +1163,7 @@ impl SelectionState {
             ranges: Vec::new(),
             last_clicked: None,
             anchor: None,
+            ctrl_preserved: None,
         }
     }
 
@@ -1139,11 +1191,13 @@ impl SelectionState {
         }
         self.last_clicked = Some(path.clone());
         self.anchor = Some(path);
+        self.ctrl_preserved = Some(self.selected.clone());
     }
 
     pub fn select_only(&mut self, path: String) {
         self.selected.clear();
         self.ranges.clear();
+        self.ctrl_preserved = None;
         self.selected.insert(path.clone());
         self.last_clicked = Some(path.clone());
         self.anchor = Some(path);
@@ -1152,6 +1206,7 @@ impl SelectionState {
     pub fn select_many(&mut self, paths: &[String]) {
         self.selected.clear();
         self.ranges.clear();
+        self.ctrl_preserved = None;
         for p in paths {
             self.selected.insert(p.clone());
         }
@@ -1162,6 +1217,7 @@ impl SelectionState {
     pub fn select_all(&mut self, entries: &[FileEntry]) {
         self.selected.clear();
         self.ranges.clear();
+        self.ctrl_preserved = None;
         for e in entries {
             self.selected.insert(e.path.clone());
         }
@@ -1170,7 +1226,7 @@ impl SelectionState {
         }
     }
 
-    /// Shift+click aralık seçimi (keep_existing = true ise önceki seçimi koruyup aralığı ekler)
+    /// Shift+click aralık seçimi (önceki Ctrl+Click seçimleri `ctrl_preserved` ile korunur)
     pub fn select_range(&mut self, entries: &[FileEntry], from: &str, to: &str, keep_existing: bool) {
         let idx_from = entries.iter().position(|e| e.path == from);
         let idx_to   = entries.iter().position(|e| e.path == to);
@@ -1178,26 +1234,43 @@ impl SelectionState {
         if let (Some(a), Some(b)) = (idx_from, idx_to) {
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             if !keep_existing {
-                self.selected.clear();
+                if let Some(ref base) = self.ctrl_preserved {
+                    self.selected = base.clone();
+                } else {
+                    self.selected.clear();
+                }
                 self.ranges.clear();
             }
             self.ranges.push((lo, hi));
             for e in &entries[lo..=hi] {
                 self.selected.insert(e.path.clone());
             }
+            if keep_existing && self.ctrl_preserved.is_some() {
+                self.ctrl_preserved = Some(self.selected.clone());
+            }
         } else if let Some(b) = idx_to {
             // Anchor görünür listede bulunamazsa sadece hedefi seç/ekle
             if !keep_existing {
-                self.selected.clear();
+                if let Some(ref base) = self.ctrl_preserved {
+                    self.selected = base.clone();
+                } else {
+                    self.selected.clear();
+                }
                 self.ranges.clear();
             }
             self.selected.insert(entries[b].path.clone());
+            if keep_existing && self.ctrl_preserved.is_some() {
+                self.ctrl_preserved = Some(self.selected.clone());
+            }
         }
         self.last_clicked = Some(to.to_string());
     }
 
     pub fn deselect(&mut self, path: &str) {
         self.selected.remove(path);
+        if let Some(ref mut base) = self.ctrl_preserved {
+            base.remove(path);
+        }
         if self.last_clicked.as_deref() == Some(path) {
             self.last_clicked = None;
         }
@@ -1209,6 +1282,7 @@ impl SelectionState {
     pub fn clear(&mut self) {
         self.selected.clear();
         self.ranges.clear();
+        self.ctrl_preserved = None;
         self.last_clicked = None;
         self.anchor = None;
     }
@@ -1329,6 +1403,14 @@ impl SearchState {
             type_filter: self.type_filter,
             max_depth: 10,
         }
+    }
+
+    pub fn uses_backend_search(&self, current_path: &str) -> bool {
+        self.recursive
+            || self.search_in_path
+            || self.include_trash
+            || self.include_hidden
+            || current_path.starts_with("adb://")
     }
 
     pub fn has_custom_filters(&self) -> bool {
@@ -2626,6 +2708,9 @@ impl AppState {
 
     pub fn open_devices_page(&mut self) {
         self.active_tag_filter = None;
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         if self.nav.current_path != VIRTUAL_DEVICES_PATH {
             self.nav.push(VIRTUAL_DEVICES_PATH.to_string());
         }
@@ -2637,6 +2722,9 @@ impl AppState {
 
     pub fn open_storage_page(&mut self, scope: Option<String>) {
         self.active_tag_filter = None;
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         if let Some(sc) = scope.filter(|s| !s.is_empty() && !is_virtual_location(s)) {
             self.storage_view.scope_path = sc;
         } else if self.storage_view.scope_path.is_empty() || is_virtual_location(&self.storage_view.scope_path) {
@@ -2677,8 +2765,83 @@ impl AppState {
         self.dir.last_entries_ptr = 0;
     }
 
+    pub fn snapshot_active_search(&self) -> Option<SearchNavSnapshot> {
+        if !self.search.active || is_virtual_location(&self.nav.current_path) {
+            return None;
+        }
+        Some(SearchNavSnapshot {
+            query: self.search.query.clone(),
+            recursive: self.search.recursive,
+            case_sensitive: self.search.case_sensitive,
+            search_in_path: self.search.search_in_path,
+            include_hidden: self.search.include_hidden,
+            include_trash: self.search.include_trash,
+            type_filter: self.search.type_filter,
+            entries: std::sync::Arc::clone(&self.dir.entries),
+            matched_count: self.search.matched_count,
+            scanned_count: self.search.scanned_count,
+            estimated_total: self.search.estimated_total,
+        })
+    }
+
+    pub fn restore_search_snapshot(&mut self, snap: SearchNavSnapshot) {
+        self.search.cancel_bg_search();
+        self.search.generation = self.search.generation.wrapping_add(1);
+        self.search.active = true;
+        self.search.query = snap.query;
+        self.search.recursive = snap.recursive;
+        self.search.case_sensitive = snap.case_sensitive;
+        self.search.search_in_path = snap.search_in_path;
+        self.search.include_hidden = snap.include_hidden;
+        self.search.include_trash = snap.include_trash;
+        self.search.type_filter = snap.type_filter;
+        self.search.buf_sync_needed = true;
+        self.search.filters_open = false;
+        self.search.is_focused = false;
+        self.search.request_focus = false;
+        self.search.matched_count = snap.matched_count;
+        self.search.scanned_count = snap.scanned_count;
+        self.search.estimated_total = snap.estimated_total;
+        self.search.started_at = None;
+        self.search.last_match_at = None;
+        self.search.finished_at = None;
+        self.search.visual_progress = 0.0;
+        self.dir.type_filter = snap.type_filter;
+        self.dir.entries = snap.entries;
+        self.dir.last_entries_ptr = 0;
+        self.dir.load_error = None;
+        self.dir.is_loading = false;
+        self.pending_listing = None;
+        self.pending_search_query = None;
+        self.pending_search_changed = None;
+    }
+
+    pub fn dismiss_search(&mut self, always_reload: bool) {
+        let was_backend = self.search.uses_backend_search(&self.nav.current_path)
+            || self.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All;
+        self.search.clear();
+        self.nav.set_search_at_current(None);
+        self.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+        if always_reload || was_backend {
+            self.needs_reload = true;
+        }
+    }
+
+    pub fn visible_entries(&mut self) -> std::sync::Arc<Vec<FileEntry>> {
+        if self.search.active
+            && (self.search.uses_backend_search(&self.nav.current_path)
+                || self.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All)
+        {
+            return std::sync::Arc::clone(&self.dir.entries);
+        }
+        self.dir.visible_entries(&self.search.query)
+    }
+
     pub fn navigate(&mut self, path: String) {
         self.active_tag_filter = None;
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         self.nav.push(path);
         self.selection.clear();
         self.search.clear();
@@ -2688,6 +2851,9 @@ impl AppState {
 
     pub fn navigate_breadcrumb(&mut self, path: String) {
         self.active_tag_filter = None;
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         self.nav.navigate_breadcrumb(path);
         self.selection.clear();
         self.search.clear();
@@ -2763,6 +2929,7 @@ impl AppState {
             tab.path        = self.nav.current_path.clone();
             tab.history     = self.nav.history.clone();
             tab.history_idx = self.nav.history_idx;
+            tab.search_snapshots = self.nav.search_snapshots.clone();
             tab.selection   = self.selection.selected.clone();
             tab.search_query = self.search.query.clone();
             tab.entries     = Some(self.dir.entries.clone());
@@ -2786,6 +2953,7 @@ impl AppState {
             self.nav.current_path = tab.path.clone();
             self.nav.history      = tab.history.clone();
             self.nav.history_idx  = tab.history_idx;
+            self.nav.search_snapshots = tab.search_snapshots.clone();
             self.selection.selected = tab.selection.clone();
             self.search.query     = tab.search_query.clone();
             self.search.active    = !tab.search_query.is_empty();
@@ -2848,6 +3016,7 @@ impl AppState {
             tab.path        = self.nav.current_path.clone();
             tab.history     = self.nav.history.clone();
             tab.history_idx = self.nav.history_idx;
+            tab.search_snapshots = self.nav.search_snapshots.clone();
             tab.selection   = self.selection.selected.clone();
             tab.search_query = self.search.query.clone();
             tab.entries     = Some(self.dir.entries.clone());
@@ -2871,6 +3040,7 @@ impl AppState {
             self.nav.current_path = tab.path.clone();
             self.nav.history      = tab.history.clone();
             self.nav.history_idx  = tab.history_idx;
+            self.nav.search_snapshots = tab.search_snapshots.clone();
             self.selection.selected = tab.selection.clone();
             self.search.query     = tab.search_query.clone();
             self.search.active    = !tab.search_query.is_empty();
@@ -2905,6 +3075,7 @@ impl AppState {
             tab.path        = self.nav.current_path.clone();
             tab.history     = self.nav.history.clone();
             tab.history_idx = self.nav.history_idx;
+            tab.search_snapshots = self.nav.search_snapshots.clone();
             tab.selection   = self.selection.selected.clone();
             tab.search_query = self.search.query.clone();
             tab.entries     = Some(self.dir.entries.clone());
@@ -2927,6 +3098,7 @@ impl AppState {
             self.nav.current_path = tab.path.clone();
             self.nav.history      = tab.history.clone();
             self.nav.history_idx  = tab.history_idx;
+            self.nav.search_snapshots = tab.search_snapshots.clone();
             self.selection.selected = tab.selection.clone();
             self.search.query     = tab.search_query.clone();
             self.search.active    = !tab.search_query.is_empty();
@@ -3007,20 +3179,42 @@ impl AppState {
     }
 
     pub fn go_back(&mut self) {
+        if !self.nav.can_go_back() {
+            return;
+        }
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         if self.nav.go_back().is_some() {
             self.selection.clear();
-            self.search.clear();
             self.panels.close_context_menu();
-            self.sync_after_location_change(false);
+            if let Some(snap) = self.nav.search_at_current().cloned() {
+                self.restore_search_snapshot(snap);
+                self.sync_after_location_change(true);
+            } else {
+                self.search.clear();
+                self.sync_after_location_change(false);
+            }
         }
     }
 
     pub fn go_forward(&mut self) {
+        if !self.nav.can_go_forward() {
+            return;
+        }
+        if let Some(snap) = self.snapshot_active_search() {
+            self.nav.set_search_at_current(Some(snap));
+        }
         if self.nav.go_forward().is_some() {
             self.selection.clear();
-            self.search.clear();
             self.panels.close_context_menu();
-            self.sync_after_location_change(false);
+            if let Some(snap) = self.nav.search_at_current().cloned() {
+                self.restore_search_snapshot(snap);
+                self.sync_after_location_change(true);
+            } else {
+                self.search.clear();
+                self.sync_after_location_change(false);
+            }
         }
     }
 
@@ -3046,6 +3240,12 @@ impl AppState {
 
     pub fn apply_pending(&mut self) {
         if let Some(listing) = self.pending_listing.take() {
+            if self.search.active
+                && (self.search.uses_backend_search(&self.nav.current_path)
+                    || self.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All)
+            {
+                return;
+            }
             let path_clean = listing.path.trim_end_matches('/');
             let key = if path_clean.is_empty() { "/" } else { path_clean };
 
@@ -3851,6 +4051,7 @@ pub struct TabEntry {
     pub path:        String,
     pub history:     VecDeque<String>,
     pub history_idx: usize,
+    pub search_snapshots: VecDeque<Option<SearchNavSnapshot>>,
     pub selection:   HashSet<String>,
     pub search_query: String,
     pub label:       String,  // klasör adı
@@ -3873,7 +4074,9 @@ impl TabEntry {
             });
         let mut history = VecDeque::new();
         history.push_back(path.clone());
-        Self { path: path.clone(), history, history_idx: 0, selection: HashSet::new(), search_query: String::new(), label, entries: None, view_mode: None, sort_by: None, sort_asc: None, view_scale: None, media_grid_style: None }
+        let mut search_snapshots = VecDeque::new();
+        search_snapshots.push_back(None);
+        Self { path: path.clone(), history, history_idx: 0, search_snapshots, selection: HashSet::new(), search_query: String::new(), label, entries: None, view_mode: None, sort_by: None, sort_asc: None, view_scale: None, media_grid_style: None }
     }
 
     pub fn update_label(&mut self) {

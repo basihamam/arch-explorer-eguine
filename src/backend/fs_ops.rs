@@ -1860,7 +1860,7 @@ pub fn search_files_streaming<F>(
 ) where
     F: FnMut(SearchStreamUpdate),
 {
-    let limit = max_results.unwrap_or(500).max(1);
+    let limit = max_results.unwrap_or(usize::MAX).max(1);
     let q_raw = query.trim();
     let q_cmp = if opts.case_sensitive { q_raw.to_string() } else { q_raw.to_lowercase() };
     let match_all = q_cmp.is_empty() || q_cmp == "*";
@@ -1887,7 +1887,7 @@ pub fn search_files_streaming<F>(
         .unwrap_or(false);
 
     let max_depth = if opts.recursive { opts.max_depth.max(1) } else { 1 };
-    let scan_budget = (limit * 10).max(2000);
+    let scan_budget = max_results.map(|m| (m * 10).max(2000)).unwrap_or(usize::MAX);
 
     // İlk düzey öğe sayısından hızlı yaklaşık toplam tahmini
     let top_hint = std::fs::read_dir(&actual_root)
@@ -1896,25 +1896,28 @@ pub fn search_files_streaming<F>(
         .max(12);
     let mut estimated_total = if opts.recursive { top_hint.saturating_mul(22).max(160) } else { top_hint };
 
-    // (priority_score, depth, is_dir_rank, lowercase_name, path)
-    let mut ranked: Vec<(u8, usize, u8, String, std::path::PathBuf)> = Vec::new();
+    // (priority_score, depth, is_dir_rank, lowercase_name, FileEntry)
+    // FileEntry eşleşme anında bir kez oluşturulur; ara anlık görüntülerde tekrar stat yapılmaz.
+    let mut ranked: Vec<(u8, usize, u8, String, FileEntry)> = Vec::new();
     let mut scanned: usize = 0;
     let mut last_emit = std::time::Instant::now();
     let mut last_emitted_len: usize = 0;
     let mut first_batch_sent = false;
 
-    let build_snapshot = |items: &[(u8, usize, u8, String, std::path::PathBuf)]| -> Vec<FileEntry> {
-        let mut sorted = items.to_vec();
-        sorted.sort_by(|a, b| {
+    let build_snapshot = |items: &[(u8, usize, u8, String, FileEntry)]| -> Vec<FileEntry> {
+        let mut indices: Vec<usize> = (0..items.len()).collect();
+        indices.sort_unstable_by(|&ia, &ib| {
+            let a = &items[ia];
+            let b = &items[ib];
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
         });
-        sorted
+        indices
             .into_iter()
             .take(limit)
-            .filter_map(|(_, _, _, _, p)| build_entry(&p))
+            .map(|idx| items[idx].4.clone())
             .collect()
     };
 
@@ -2012,18 +2015,23 @@ pub fn search_files_streaming<F>(
             continue;
         };
 
-        ranked.push((
-            priority,
-            entry.depth(),
-            if is_dir { 0 } else { 1 },
-            name.to_lowercase(),
-            path.to_path_buf(),
-        ));
+        if let Some(fe) = build_entry(path) {
+            ranked.push((
+                priority,
+                entry.depth(),
+                if is_dir { 0 } else { 1 },
+                name.to_lowercase(),
+                fe,
+            ));
+        }
 
-        let should_flush_first = !first_batch_sent && ranked.len() >= 16;
+        let elapsed_since_emit = last_emit.elapsed();
+        let should_flush_first = !first_batch_sent
+            && !ranked.is_empty()
+            && (ranked.len() >= 5 || elapsed_since_emit >= std::time::Duration::from_millis(45));
         let should_flush_more = ranked.len() > last_emitted_len
-            && (ranked.len() - last_emitted_len >= 40
-                || last_emit.elapsed() >= std::time::Duration::from_millis(150));
+            && (ranked.len() - last_emitted_len >= 25
+                || elapsed_since_emit >= std::time::Duration::from_millis(110));
 
         if should_flush_first || should_flush_more {
             first_batch_sent = true;
@@ -2391,6 +2399,41 @@ mod tests {
             cancelled_updates.last().map(|u| u.results.len()).unwrap_or(0) < 25,
             "cancelled walk should not complete all items"
         );
+
+        let _ = fs::remove_dir_all(tmp_root);
+    }
+
+    #[test]
+    fn test_search_streaming_no_500_cap() {
+        use std::sync::atomic::AtomicBool;
+        let tmp_root = "/tmp/arch_exp_no_500_cap_test";
+        let _ = fs::remove_dir_all(tmp_root);
+        fs::create_dir_all(tmp_root).unwrap();
+        for i in 0..560 {
+            fs::write(format!("{}/deep_many_{:03}.txt", tmp_root, i), "x").unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        search_files_streaming(
+            tmp_root.to_string(),
+            "deep_many".to_string(),
+            SearchOptions {
+                recursive: true,
+                ..Default::default()
+            },
+            None,
+            &cancel,
+            |u| updates.push(u),
+        );
+
+        let first = updates.first().expect("must emit early batch");
+        assert!(!first.done, "first batch should stream before completion");
+        assert!(first.results.len() < 100, "early batch should arrive quickly without waiting for 560 items, got {}", first.results.len());
+
+        let last = updates.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.results.len(), 560, "recursive search must not cap at 500 results");
 
         let _ = fs::remove_dir_all(tmp_root);
     }

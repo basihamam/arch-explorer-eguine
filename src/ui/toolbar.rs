@@ -548,7 +548,7 @@ fn render_quick_filter_strip(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 }
 
                 let total = state.dir.entries.len();
-                let vis = state.dir.visible_entries(&state.search.query).len();
+                let vis = state.visible_entries().len();
                 let count_txt = if state.dir.type_filter != SearchTypeFilter::All || !state.search.query.is_empty() {
                     format!("{} / {} öğe", vis, total)
                 } else {
@@ -1077,11 +1077,11 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                 state.search.is_focused = te_resp.has_focus();
 
                 if te_resp.changed() {
-                    if !state.search.recursive
-                        && !state.search.search_in_path
-                        && !state.search.include_trash
+                    if !buf.trim().is_empty() {
+                        state.search.active = true;
+                    }
+                    if !state.search.uses_backend_search(&state.nav.current_path)
                         && state.search.type_filter == crate::backend::fs_ops::SearchTypeFilter::All
-                        && !state.nav.current_path.starts_with("adb://")
                     {
                         state.search.query = buf.clone();
                     }
@@ -1089,6 +1089,15 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                     state.pending_search_changed = Some(std::time::Instant::now());
                 }
                 if te_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    // Hızlı aramada Enter'a basılınca alt klasörleri de kapsayan detaylı aramaya geç
+                    if !state.search.recursive
+                        && (!buf.trim().is_empty()
+                            || state.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All)
+                    {
+                        state.search.recursive = true;
+                        state.search.active = true;
+                        state.search.query = buf.clone();
+                    }
                     trigger_now = true;
                 }
 
@@ -1326,14 +1335,13 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
     if trigger_now {
         state.pending_search_query = Some(buf.clone());
         state.pending_search_changed = Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+        ui.ctx().request_repaint();
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
 
     if clear_requested {
-        state.search.clear();
-        state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
-        state.needs_reload = true;
+        state.dismiss_search(true);
         ui.ctx().data_mut(|d| {
             d.remove::<String>(buf_id);
         });
@@ -1341,9 +1349,7 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
         if state.search.filters_open {
             state.search.filters_open = false;
         } else {
-            state.search.clear();
-            state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
-            state.needs_reload = true;
+            state.dismiss_search(true);
             ui.ctx().data_mut(|d| {
                 d.remove::<String>(buf_id);
             });

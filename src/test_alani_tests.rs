@@ -4851,4 +4851,205 @@ mod tests {
         st.switch_tab(0);
         assert!(_tok.1.load(std::sync::atomic::Ordering::Relaxed));
     }
+
+    #[test]
+    fn test_82_ctrl_then_shift_selection_preserves_ctrl_items() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::SelectionState;
+
+        let make_entry = |name: &str| FileEntry {
+            name: name.into(),
+            path: format!("/tmp/sel_test/{}", name),
+            is_dir: false,
+            is_symlink: false,
+            size: 10,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        };
+        let entries: Vec<FileEntry> = (0..8)
+            .map(|i| make_entry(&format!("f{}.txt", i)))
+            .collect();
+
+        let mut sel = SelectionState::default();
+        // 1. Ctrl+Click en üstteki (0) ve en alttaki (7)
+        sel.toggle(entries[0].path.clone());
+        sel.toggle(entries[7].path.clone());
+        assert_eq!(sel.count(), 2);
+        assert_eq!(sel.anchor.as_deref(), Some(entries[7].path.as_str()));
+
+        // 2. Shift+Click birkaç satır yukarıdaki (4) — Ctrl+Click ile seçilmiş (0) KAYBOLMAMALI!
+        let anchor = sel.anchor.clone().unwrap();
+        sel.select_range(&entries, &anchor, &entries[4].path, false);
+        assert!(sel.is_selected(&entries[0].path), "En üstteki ilk Ctrl seçimi korunmalı!");
+        for i in 4..=7 {
+            assert!(sel.is_selected(&entries[i].path), "Aralıktaki öğe {} seçili olmalı", i);
+        }
+        assert!(!sel.is_selected(&entries[2].path));
+        assert_eq!(sel.count(), 5);
+
+        // 3. Kullanıcı Shift+Click ile aralığı daraltırsa (6), 4-5 temizlenir ama ilk Ctrl (0) yine kalır
+        sel.select_range(&entries, &anchor, &entries[6].path, false);
+        assert!(sel.is_selected(&entries[0].path), "İlk Ctrl seçimi daraltmada da korunmalı!");
+        assert!(!sel.is_selected(&entries[4].path));
+        assert!(sel.is_selected(&entries[6].path));
+        assert!(sel.is_selected(&entries[7].path));
+        assert_eq!(sel.count(), 3);
+
+        // 4. Normal Ctrl/Shift'siz tek tık önceki çoklu seçimi sıfırlar
+        sel.select_only(entries[3].path.clone());
+        assert_eq!(sel.count(), 1);
+        assert!(!sel.is_selected(&entries[0].path));
+    }
+
+    #[test]
+    fn test_83_quick_search_enter_promotes_and_back_restores_search() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::AppState;
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.nav.current_path = "/tmp/search_root".into();
+        st.nav.history.clear();
+        st.nav.push("/tmp/search_root".into());
+
+        // 1. Hızlı arama (recursive = false) başlat, sonra Enter ile detaylı aramaya geç
+        assert!(st.apply_folder_typeahead("alfa"));
+        assert!(st.search.active);
+        assert!(!st.search.recursive);
+
+        let r1 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(r1, |ctx| {
+            egui::TopBottomPanel::top("tb_enter_1").show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        let r2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(r2, |ctx| {
+            egui::TopBottomPanel::top("tb_enter_1").show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        assert!(st.search.recursive, "Hızlı aramada Enter'a basınca özyinelemeli detaylı aramaya geçmeli");
+
+        // 2. Detaylı arama sonuçlarını yerleştir -> alt klasöre gir -> Geri gelince sonuçlar hazır dönmeli
+        let hit_dir = FileEntry {
+            name: "sub_hedef".into(),
+            path: "/tmp/search_root/alt/sub_hedef".into(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rwxr-xr-x".into(),
+            mime_type: "inode/directory".into(),
+            extension: String::new(),
+            hidden: false,
+            is_executable: false,
+        };
+        let hit_file = FileEntry {
+            name: "alfa_sonuc.txt".into(),
+            path: "/tmp/search_root/alt/alfa_sonuc.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 42,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        };
+        st.dir.entries = std::sync::Arc::new(vec![hit_dir.clone(), hit_file.clone()]);
+        st.search.matched_count = 2;
+
+        // Alt klasöre gir
+        st.navigate("/tmp/search_root/alt/sub_hedef".into());
+        assert!(!st.search.active);
+        assert!(st.needs_reload);
+
+        // Geri tuşuna bas (go_back) -> arama ve sonuçlar yeniden tarama olmadan hazır dönmeli
+        st.go_back();
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+        assert!(st.search.active);
+        assert!(st.search.recursive);
+        assert_eq!(st.search.query, "alfa");
+        assert!(!st.needs_reload, "Hazır arama sonuçları yeniden disk taraması başlatmamalı");
+        assert_eq!(st.dir.entries.len(), 2);
+        assert_eq!(st.dir.entries[1].name, "alfa_sonuc.txt");
+
+        // İleri tuşuyla alt klasöre tekrar dönebilmeli
+        st.go_forward();
+        assert_eq!(st.nav.current_path, "/tmp/search_root/alt/sub_hedef");
+        assert!(!st.search.active);
+    }
+
+    #[test]
+    fn test_84_streaming_search_renders_while_loading() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, ViewMode};
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::List;
+        st.search.active = true;
+        st.search.recursive = true;
+        st.search.query = "stream".into();
+        st.dir.is_loading = true; // Arama arka planda sürüyor
+        st.dir.entries = std::sync::Arc::new(vec![FileEntry {
+            name: "stream_hit_01.txt".into(),
+            path: "/tmp/stream_dir/sub/stream_hit_01.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 128,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        }]);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &theme, &mut st);
+            });
+        });
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("stream_hit_01.txt")),
+            "Arama devam ederken (is_loading=true) ilk gelen sonuçlar hemen çizilmeli; rendered = {:?}",
+            texts
+        );
+    }
 }

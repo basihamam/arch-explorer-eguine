@@ -81,7 +81,7 @@ pub fn render_quick_look(
         return;
     }
 
-    let entries = state.dir.visible_entries(&state.search.query);
+    let entries = state.visible_entries();
     let cur_idx = entries.iter().position(|e| e.path == path);
     let step_sibling = |delta: isize| -> Option<String> {
         let len = entries.len();

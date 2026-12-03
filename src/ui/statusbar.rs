@@ -208,7 +208,7 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
 
         // Search / type filter indicator
         if state.search.active && !state.search.query.is_empty() {
-            let match_count = state.dir.visible_entries(&state.search.query).len();
+            let match_count = state.visible_entries().len();
             let f_note = if state.dir.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
                 format!(" [{}]", state.dir.type_filter.label())
             } else {
