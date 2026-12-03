@@ -325,6 +325,7 @@ fn default_true() -> bool { true }
 fn default_one() -> f32 { 1.0 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PerfSettings {
     /// Limit background thumbnail generation in huge folders (e.g. max 500 active textures)
     pub max_cached_textures: usize,
@@ -362,6 +363,9 @@ pub struct PerfSettings {
     /// Sağ tık bağlam menü boyutu çarpanı (0.75..=1.35)
     #[serde(default = "default_one")]
     pub context_menu_scale: f32,
+    /// Windows Explorer tarzı Hızlı Erişim / ağaç yapılı yer imleri görünümü
+    #[serde(default)]
+    pub windows_style_bookmarks: bool,
 }
 
 impl Default for PerfSettings {
@@ -380,6 +384,7 @@ impl Default for PerfSettings {
             font_scale: 1.0,
             icon_scale: 1.0,
             context_menu_scale: 1.0,
+            windows_style_bookmarks: false,
         }
     }
 }
@@ -997,6 +1002,9 @@ pub struct SidebarState {
     pub adb_devices: Vec<crate::backend::adb::AdbDevice>,
     pub drag_over_bookmark: Option<String>,
     pub devices_expanded: bool,
+    pub quick_access_expanded: bool,
+    pub expanded_tree_dirs: HashSet<String>,
+    pub tree_children_cache: std::collections::HashMap<String, Vec<crate::backend::fs_ops::FileEntry>>,
 }
 
 impl SidebarState {
@@ -1008,6 +1016,9 @@ impl SidebarState {
             adb_devices: Vec::new(),
             drag_over_bookmark: None,
             devices_expanded: false,
+            quick_access_expanded: true,
+            expanded_tree_dirs: HashSet::new(),
+            tree_children_cache: std::collections::HashMap::new(),
         }
     }
 }
@@ -2060,6 +2071,7 @@ pub struct AppState {
     pub active_tag_filter: Option<String>,
     pub storage_view: StorageViewState,
     pub plugin_last_output: Option<(String, bool, String)>,
+    pub file_chooser: Option<crate::portal::FileChooserState>,
 }
 
 #[derive(Clone, Debug)]
@@ -2409,6 +2421,7 @@ impl AppState {
             active_tag_filter:        None,
             storage_view:             StorageViewState::default(),
             plugin_last_output:       None,
+            file_chooser:             None,
         };
 
         app_state.dir.show_hidden = crate::theme::load_saved_show_hidden().unwrap_or(false);
@@ -2828,20 +2841,42 @@ impl AppState {
     }
 
     pub fn visible_entries(&mut self) -> std::sync::Arc<Vec<FileEntry>> {
-        if self.search.active
+        let base = if self.search.active
             && (self.search.uses_backend_search(&self.nav.current_path)
                 || self.search.type_filter != crate::backend::fs_ops::SearchTypeFilter::All)
         {
-            return std::sync::Arc::clone(&self.dir.entries);
+            std::sync::Arc::clone(&self.dir.entries)
+        } else {
+            self.dir.visible_entries(&self.search.query)
+        };
+        if let Some(ref fc) = self.file_chooser {
+            let filtered: Vec<FileEntry> = base
+                .iter()
+                .filter(|e| fc.entry_visible(e))
+                .cloned()
+                .collect();
+            return std::sync::Arc::new(filtered);
         }
-        self.dir.visible_entries(&self.search.query)
+        base
+    }
+
+    /// Arama aktifken yeni bir konuma gitmeden önce geçmişte hem mevcut klasör (normal)
+    /// hem arama adımı korunacak biçimde arama anlık görüntüsünü kaydeder.
+    fn push_search_step_before_leaving(&mut self) {
+        if let Some(snap) = self.snapshot_active_search() {
+            if self.nav.search_at_current().is_some() {
+                self.nav.set_search_at_current(Some(snap));
+            } else {
+                let cur_dir = self.nav.current_path.clone();
+                self.nav.push(cur_dir);
+                self.nav.set_search_at_current(Some(snap));
+            }
+        }
     }
 
     pub fn navigate(&mut self, path: String) {
         self.active_tag_filter = None;
-        if let Some(snap) = self.snapshot_active_search() {
-            self.nav.set_search_at_current(Some(snap));
-        }
+        self.push_search_step_before_leaving();
         self.nav.push(path);
         self.selection.clear();
         self.search.clear();
@@ -2851,9 +2886,7 @@ impl AppState {
 
     pub fn navigate_breadcrumb(&mut self, path: String) {
         self.active_tag_filter = None;
-        if let Some(snap) = self.snapshot_active_search() {
-            self.nav.set_search_at_current(Some(snap));
-        }
+        self.push_search_step_before_leaving();
         self.nav.navigate_breadcrumb(path);
         self.selection.clear();
         self.search.clear();
@@ -3178,7 +3211,48 @@ impl AppState {
         self.sync_terminal_cwd();
     }
 
+    pub fn can_go_back(&self) -> bool {
+        self.nav.can_go_back() || (self.search.active && !is_virtual_location(&self.nav.current_path))
+    }
+
     pub fn go_back(&mut self) {
+        // Arama görünümündeyken Geri:
+        // Önce içinde bulunduğumuz klasörün normal (aramasız) haline dön!
+        if self.search.active && !is_virtual_location(&self.nav.current_path) {
+            let prev_is_plain_same_dir = self.nav.can_go_back() && {
+                let prev_idx = self.nav.history_idx - 1;
+                let prev_path = self.nav.history[prev_idx].trim_end_matches('/');
+                let cur_path = self.nav.current_path.trim_end_matches('/');
+                let prev_has_search = self.nav.search_snapshots.get(prev_idx).and_then(|s| s.as_ref()).is_some();
+                prev_path == cur_path && !prev_has_search
+            };
+            if prev_is_plain_same_dir {
+                if let Some(snap) = self.snapshot_active_search() {
+                    self.nav.set_search_at_current(Some(snap));
+                }
+                if self.nav.go_back().is_some() {
+                    self.selection.clear();
+                    self.panels.close_context_menu();
+                    self.search.clear();
+                    self.sync_after_location_change(false);
+                }
+                return;
+            }
+            if let Some(snap) = self.snapshot_active_search() {
+                let cur_dir = self.nav.current_path.clone();
+                self.nav.sync_search_slots();
+                self.nav.set_search_at_current(None);
+                self.nav.push(cur_dir);
+                self.nav.set_search_at_current(Some(snap));
+                self.nav.go_back();
+                self.selection.clear();
+                self.panels.close_context_menu();
+                self.search.clear();
+                self.sync_after_location_change(false);
+                return;
+            }
+        }
+
         if !self.nav.can_go_back() {
             return;
         }

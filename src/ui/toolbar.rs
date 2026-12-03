@@ -29,7 +29,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         ui.set_height(h);
         ui.horizontal(|ui| {
             // ── Nav Buttons ───────────────────────────────────────────────
-            nav_btn(ui, t, icon(t, "back"), state.nav.can_go_back(), || {
+            nav_btn(ui, t, icon(t, "back"), state.can_go_back(), || {
                 state.go_back();
             }).on_hover_text("Back (Alt+Left)");
             nav_btn(ui, t, icon(t, "forward"), state.nav.can_go_forward(), || {

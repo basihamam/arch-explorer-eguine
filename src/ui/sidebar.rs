@@ -51,43 +51,34 @@ pub fn render(
         .show(ui, |ui| {
             ui.add_space(sp.sm);
 
-            // ── Bookmarks ─────────────────────────────────────────────────
+            // ── Bookmarks / Windows Quick Access ──────────────────────────
             if t.sidebar.show_bookmarks && !state.sidebar.bookmarks.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(t.spacing.md);
-                    ui.label(
-                        RichText::new("BOOKMARKS")
-                            .color(c.text_hint())
-                            .size(t.typography.size_xs)
-                            .strong()
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("+").color(c.text_hint()).size(13.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Mevcut klasörü yer imlerine ekle").clicked() {
-                            let cur_path = state.active_context_path();
-                            let name = std::path::Path::new(&cur_path)
-                                .file_name().map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| cur_path.clone());
-                            let _ = crate::backend::fs_ops::add_bookmark_full(crate::backend::fs_ops::Bookmark {
-                                path: cur_path.clone(),
-                                name,
-                                icon: "folder".to_string(),
-                                pinned: false,
-                                order: 99,
-                                color: String::new(),
-                            });
-                            state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
-                            state.notify.success("Yer imlerine eklendi".into());
-                        }
+                if state.perf_settings.windows_style_bookmarks {
+                    render_windows_quick_access(ui, t, state, tx);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_space(t.spacing.md);
+                        ui.label(
+                            RichText::new("BOOKMARKS")
+                                .color(c.text_hint())
+                                .size(t.typography.size_xs)
+                                .strong()
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("+").color(c.text_hint()).size(13.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Mevcut klasörü yer imlerine ekle").clicked() {
+                                pin_current_dir_to_bookmarks(state);
+                            }
+                        });
                     });
-                });
-                ui.add_space(sp.xs);
+                    ui.add_space(sp.xs);
 
-                let bms = state.sidebar.bookmarks.clone();
-                for bm in &bms {
-                    bookmark_item(ui, t, state, bm, tx);
+                    let bms = state.sidebar.bookmarks.clone();
+                    for bm in &bms {
+                        bookmark_item(ui, t, state, bm, tx);
+                    }
+
+                    ui.add_space(sp.md);
                 }
-
-                ui.add_space(sp.md);
             }
 
             // ── Devices ───────────────────────────────────────────────────
@@ -151,8 +142,11 @@ pub fn render(
                     adb_sidebar_item(ui, t, state, adb_dev);
                 }
 
+                let active_mount_dev = active_mount_device_for_path(&all_devices, &state.nav.current_path);
+
                 for dev in &visible_devices {
-                    device_sidebar_item(ui, t, state, dev, tx);
+                    let is_active = active_mount_dev.as_deref() == Some(dev.device.as_str());
+                    device_sidebar_item(ui, t, state, dev, is_active, tx);
                 }
 
                 if all_devices.len() > 5 {
@@ -375,6 +369,379 @@ pub fn find_matching_unmounted_device(
     }).cloned()
 }
 
+fn pin_current_dir_to_bookmarks(state: &mut AppState) {
+    let cur_path = state.active_context_path();
+    let name = std::path::Path::new(&cur_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| cur_path.clone());
+    let _ = crate::backend::fs_ops::add_bookmark_full(crate::backend::fs_ops::Bookmark {
+        path: cur_path,
+        name,
+        icon: "folder".to_string(),
+        pinned: true,
+        order: 99,
+        color: String::new(),
+    });
+    state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
+    state.notify.success("Yer imlerine eklendi".into());
+}
+
+fn activate_bookmark(state: &mut AppState, bm_path: &str, bm_name: &str, bm_icon: &str, tx: &Sender<BackendMsg>) {
+    state.panels.close_modal_or_canvas();
+    if bm_name.to_lowercase() == "terminal" || bm_icon == "terminal" {
+        let cur = state.active_context_path();
+        state.open_terminal(Some(cur));
+    } else if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, bm_path, bm_name) {
+        trigger_direct_mount_and_open(state, &dev, tx);
+    } else {
+        state.navigate(bm_path.to_string());
+    }
+}
+
+fn attach_bookmark_dnd_and_menu(
+    ui: &Ui,
+    resp: &egui::Response,
+    t: &AexTheme,
+    state: &mut AppState,
+    bm_path: &str,
+    bm_name: &str,
+    is_drag_over: bool,
+    removable: bool,
+    tx: &Sender<BackendMsg>,
+) {
+    if is_drag_over {
+        state.drag.target_dir = Some(bm_path.to_string());
+    }
+    if is_drag_over && ui.input(|i| i.pointer.any_released()) {
+        let dest = bm_path.to_string();
+        let sources = state.drag.sources.clone();
+        let copy = state.drag.copy_mode;
+        state.drag.cancel();
+        state.start_transfer_drag(sources, dest, copy);
+    }
+
+    let path_owned = bm_path.to_string();
+    let name_owned = bm_name.to_string();
+    let tx_cl = tx.clone();
+    resp.context_menu(move |ui| {
+        if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
+            state.panels.close_modal_or_canvas();
+            state.open_in_new_tab(path_owned.clone());
+            ui.close_menu();
+        }
+        if ui.button("Aç / Open").clicked() {
+            state.panels.close_modal_or_canvas();
+            if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, &path_owned, &name_owned) {
+                trigger_direct_mount_and_open(state, &dev, &tx_cl);
+            } else {
+                state.navigate(path_owned.clone());
+            }
+            ui.close_menu();
+        }
+        if removable {
+            ui.separator();
+            if ui.button(format!("{} Yer İmlerinden Kaldır / Sabitlemeyi Kaldır", icon(t, "trash"))).clicked() {
+                crate::backend::fs_ops::remove_bookmark(path_owned.clone()).ok();
+                state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
+                state.notify.info("Yer imi kaldırıldı".into());
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+fn draw_tree_chevron(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    if expanded {
+        painter.line_segment([Pos2::new(center.x - 3.0, center.y - 1.5), Pos2::new(center.x, center.y + 2.0)], stroke);
+        painter.line_segment([Pos2::new(center.x, center.y + 2.0), Pos2::new(center.x + 3.0, center.y - 1.5)], stroke);
+    } else {
+        painter.line_segment([Pos2::new(center.x - 1.5, center.y - 3.0), Pos2::new(center.x + 2.0, center.y)], stroke);
+        painter.line_segment([Pos2::new(center.x + 2.0, center.y), Pos2::new(center.x - 1.5, center.y + 3.0)], stroke);
+    }
+}
+
+fn load_cached_quick_subdirs(state: &mut AppState, parent_path: &str) -> Vec<crate::backend::fs_ops::FileEntry> {
+    if let Some(cached) = state.sidebar.tree_children_cache.get(parent_path) {
+        return cached.clone();
+    }
+    let show_hidden = state.dir.show_hidden;
+    let mut dirs = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(parent_path) {
+        for entry in rd.flatten() {
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            dirs.push(crate::backend::fs_ops::FileEntry {
+                name,
+                path: entry.path().to_string_lossy().to_string(),
+                is_dir: true,
+                is_symlink: ft.is_symlink(),
+                size: 0,
+                modified: String::new(),
+                created: String::new(),
+                accessed: String::new(),
+                permissions: String::new(),
+                mime_type: "inode/directory".into(),
+                extension: String::new(),
+                hidden: false,
+                is_executable: false,
+            });
+        }
+    }
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.truncate(18);
+    state.sidebar.tree_children_cache.insert(parent_path.to_string(), dirs.clone());
+    dirs
+}
+
+fn render_windows_quick_access(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    // Windows Explorer "Hızlı Erişim" katlanabilir üst başlık
+    let header_w = (ui.available_width() - sp.sm * 2.0).max(80.0);
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(header_w + sp.sm, 24.0), Sense::click());
+    let plus_rect = Rect::from_center_size(Pos2::new(hdr_rect.right() - 12.0, hdr_rect.center().y), Vec2::new(20.0, 20.0));
+    let pointer_pos = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
+    let plus_hov = pointer_pos.map_or(false, |p| plus_rect.contains(p));
+
+    if hdr_resp.hovered() && !plus_hov {
+        ui.painter().rect_filled(
+            hdr_rect.shrink2(Vec2::new(4.0, 1.0)),
+            Rounding::same(s.radius_sm),
+            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 140),
+        );
+    }
+    draw_tree_chevron(
+        ui.painter(),
+        Pos2::new(hdr_rect.min.x + sp.sm + 4.0, hdr_rect.center().y),
+        state.sidebar.quick_access_expanded,
+        c.text_hint(),
+    );
+    ui.painter().text(
+        Pos2::new(hdr_rect.min.x + sp.sm + 16.0, hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        "★",
+        FontId::new(11.5, FontFamily::Proportional),
+        c.warning(),
+    );
+    ui.painter().text(
+        Pos2::new(hdr_rect.min.x + sp.sm + 32.0, hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Hızlı Erişim",
+        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+        c.text_primary(),
+    );
+    if plus_hov {
+        ui.painter().rect_filled(
+            plus_rect,
+            Rounding::same(3.0),
+            Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 190),
+        );
+    }
+    ui.painter().text(
+        plus_rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        FontId::new(13.0, FontFamily::Proportional),
+        if plus_hov { c.accent() } else { c.text_hint() },
+    );
+
+    if hdr_resp.clicked() {
+        if plus_hov {
+            pin_current_dir_to_bookmarks(state);
+        } else {
+            state.sidebar.quick_access_expanded = !state.sidebar.quick_access_expanded;
+        }
+    }
+
+    if state.sidebar.quick_access_expanded {
+        ui.add_space(2.0);
+        let bms = state.sidebar.bookmarks.clone();
+        for bm in &bms {
+            let can_expand = !crate::state::is_virtual_location(&bm.path)
+                && !bm.path.starts_with("adb://")
+                && !bm.path.starts_with("trash:")
+                && bm.icon != "terminal"
+                && std::path::Path::new(&bm.path).is_dir();
+            let is_expanded = can_expand && state.sidebar.expanded_tree_dirs.contains(&bm.path);
+
+            let row_w = ui.available_width();
+            let row_resp = ui.add_sized(
+                Vec2::new(row_w, 25.0),
+                egui::Button::new("").fill(Color32::TRANSPARENT).stroke(Stroke::NONE),
+            );
+            let rect = row_resp.rect;
+            let chevron_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x + sp.sm, rect.min.y),
+                Vec2::new(16.0, rect.height()),
+            );
+            let ptr = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
+            let chevron_hov = can_expand && ptr.map_or(false, |p| chevron_rect.contains(p));
+            let pointer_over = ptr.map_or(false, |p| rect.contains(p));
+            let is_self_dragged = state.drag.sources.iter().any(|src| {
+                src == &bm.path || std::path::Path::new(&bm.path).starts_with(std::path::Path::new(src))
+            });
+            let is_drag_over = state.drag.dragging && pointer_over && !is_self_dragged;
+            let is_active = state.nav.current_path == bm.path;
+
+            let bg = if is_active {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38)
+            } else if is_drag_over {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 52)
+            } else if row_resp.hovered() {
+                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 185)
+            } else if !t.assets.sidebar_image.trim().is_empty() {
+                Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 135)
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect.shrink2(Vec2::new(4.0, 0.5)), Rounding::same(s.radius_sm), bg);
+
+            if is_active {
+                let pill_h = 13.0_f32;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(Pos2::new(rect.min.x + 5.0, rect.center().y - pill_h / 2.0), Vec2::new(3.0, pill_h)),
+                    Rounding::same(1.5),
+                    c.accent(),
+                );
+            }
+            if is_drag_over {
+                ui.painter().rect_stroke(rect.shrink2(Vec2::new(4.0, 0.5)), Rounding::same(s.radius_sm), Stroke::new(1.5_f32, c.accent()));
+            }
+
+            if can_expand {
+                draw_tree_chevron(
+                    ui.painter(),
+                    chevron_rect.center(),
+                    is_expanded,
+                    if chevron_hov || is_active { c.accent() } else { c.text_hint() },
+                );
+            }
+
+            let icon_col = if bm.color.is_empty() {
+                if is_active || is_drag_over { c.accent() } else { c.text_secondary() }
+            } else {
+                crate::theme::types::hex_to_color32(&bm.color)
+            };
+            ui.painter().text(
+                Pos2::new(chevron_rect.right() + 4.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                sidebar_icon(t, &bm.icon),
+                FontId::new(t.icons.size_sm, FontFamily::Monospace),
+                icon_col,
+            );
+            draw_sidebar_text(
+                ui,
+                t,
+                Pos2::new(chevron_rect.right() + 23.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &bm.name,
+                FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() },
+            );
+
+            // Sağ tarafta Windows Hızlı Erişim sabitleme rozeti
+            if is_active || row_resp.hovered() {
+                ui.painter().text(
+                    Pos2::new(rect.right() - 10.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "◆",
+                    FontId::new(8.5, FontFamily::Proportional),
+                    c.text_hint(),
+                );
+            }
+
+            if row_resp.clicked() {
+                if chevron_hov {
+                    if is_expanded {
+                        state.sidebar.expanded_tree_dirs.remove(&bm.path);
+                    } else {
+                        state.sidebar.expanded_tree_dirs.insert(bm.path.clone());
+                        state.sidebar.tree_children_cache.remove(&bm.path);
+                    }
+                } else {
+                    activate_bookmark(state, &bm.path, &bm.name, &bm.icon, tx);
+                }
+            }
+            attach_bookmark_dnd_and_menu(ui, &row_resp, t, state, &bm.path, &bm.name, is_drag_over, true, tx);
+
+            // Genişletilmiş alt klasörler (Windows ağaç görünümü)
+            if is_expanded {
+                let subdirs = load_cached_quick_subdirs(state, &bm.path);
+                let guide_x = chevron_rect.center().x;
+                for sub in subdirs {
+                    let sub_resp = ui.add_sized(
+                        Vec2::new(row_w, 22.0),
+                        egui::Button::new("").fill(Color32::TRANSPARENT).stroke(Stroke::NONE),
+                    );
+                    let sr = sub_resp.rect;
+                    let s_ptr = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
+                    let s_over = s_ptr.map_or(false, |p| sr.contains(p));
+                    let s_self = state.drag.sources.iter().any(|src| {
+                        src == &sub.path || std::path::Path::new(&sub.path).starts_with(std::path::Path::new(src))
+                    });
+                    let s_drag = state.drag.dragging && s_over && !s_self;
+                    let s_active = state.nav.current_path == sub.path;
+
+                    // Dikey ağaç kılavuz çizgisi
+                    ui.painter().vline(guide_x, sr.top()..=sr.bottom(), Stroke::new(1.0_f32, c.border()));
+
+                    let s_bg = if s_active {
+                        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 34)
+                    } else if s_drag {
+                        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 48)
+                    } else if sub_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 165)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let child_bg_rect = Rect::from_min_max(Pos2::new(guide_x + 6.0, sr.top() + 0.5), Pos2::new(sr.right() - 4.0, sr.bottom() - 0.5));
+                    ui.painter().rect_filled(child_bg_rect, Rounding::same(s.radius_sm), s_bg);
+                    if s_drag {
+                        ui.painter().rect_stroke(child_bg_rect, Rounding::same(s.radius_sm), Stroke::new(1.4_f32, c.accent()));
+                    }
+                    ui.painter().text(
+                        Pos2::new(guide_x + 12.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        icon(t, "folder"),
+                        FontId::new((t.icons.size_sm * 0.90).max(10.0), FontFamily::Monospace),
+                        if s_active || s_drag { c.accent() } else { c.text_hint() },
+                    );
+                    draw_sidebar_text(
+                        ui,
+                        t,
+                        Pos2::new(guide_x + 28.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        &sub.name,
+                        FontId::new((t.typography.size_sm * 0.94).max(10.5), FontFamily::Proportional),
+                        if s_active || s_drag { c.text_primary() } else { c.text_secondary() },
+                    );
+
+                    if sub_resp.clicked() {
+                        state.panels.close_modal_or_canvas();
+                        state.navigate(sub.path.clone());
+                    }
+                    attach_bookmark_dnd_and_menu(ui, &sub_resp, t, state, &sub.path, &sub.name, s_drag, false, tx);
+                }
+            }
+        }
+    }
+
+    ui.add_space(sp.sm);
+}
+
 fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark, tx: &Sender<BackendMsg>) {
     let c  = &t.colors;
     let sp = &t.spacing;
@@ -475,67 +842,64 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark,
     );
 
     if resp.clicked() {
-        state.panels.close_modal_or_canvas();
-        if bm_name.to_lowercase() == "terminal" || bm_icon == "terminal" {
-            let cur = state.active_context_path();
-            state.open_terminal(Some(cur));
-        } else if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, &bm_path, &bm_name) {
-            trigger_direct_mount_and_open(state, &dev, tx);
-        } else {
-            state.navigate(bm_path.clone());
-        }
+        activate_bookmark(state, &bm_path, &bm_name, &bm_icon, tx);
     }
 
-    // Drag & Drop — dosya bu bookmark'a bırakıldı mı?
-    if is_drag_over && ui.input(|i| i.pointer.any_released()) {
-        let dest = bm.path.clone();
-        let sources = state.drag.sources.clone();
-        let copy = state.drag.copy_mode;
-        state.drag.cancel();
-        state.start_transfer_drag(sources, dest, copy);
-    }
-
-    // Context menu
-    resp.context_menu(|ui| {
-        if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
-            state.panels.close_modal_or_canvas();
-            state.open_in_new_tab(bm_path.clone());
-            ui.close_menu();
-        }
-        if ui.button("Aç / Open").clicked() {
-            state.panels.close_modal_or_canvas();
-            if let Some(dev) = find_matching_unmounted_device(&state.sidebar.block_devices, &bm_path, &bm_name) {
-                trigger_direct_mount_and_open(state, &dev, tx);
-            } else {
-                state.navigate(bm_path.clone());
-            }
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button(format!("{} Yer İmlerinden Kaldır / Remove Bookmark", icon(t, "trash"))).clicked() {
-            crate::backend::fs_ops::remove_bookmark(bm_path).ok();
-            state.sidebar.bookmarks = crate::backend::fs_ops::get_bookmarks();
-            state.notify.info("Yer imi kaldırıldı".into());
-            ui.close_menu();
-        }
-    });
+    attach_bookmark_dnd_and_menu(ui, &resp, t, state, &bm_path, &bm_name, is_drag_over, true, tx);
 }
 
 // ── Device item (mounted or unmounted) matching screenshot ───────────────────
+
+pub(crate) fn path_matches_mount_prefix(path: &str, mount_point: &str) -> bool {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || crate::state::is_virtual_location(path)
+        || path.starts_with("adb://")
+    {
+        return false;
+    }
+    let mp = mount_point.trim_end_matches('/');
+    let p = path.trim_end_matches('/');
+    if mp.is_empty() {
+        true
+    } else {
+        p == mp || path.starts_with(&format!("{}/", mp))
+    }
+}
+
+pub(crate) fn active_mount_device_for_path(
+    devices: &[crate::backend::mounts::BlockDevice],
+    current_path: &str,
+) -> Option<String> {
+    if crate::state::is_virtual_location(current_path) || current_path.starts_with("adb://") {
+        return None;
+    }
+    devices
+        .iter()
+        .filter(|d| d.is_mounted)
+        .filter_map(|d| {
+            let mp = d.mount_point.as_deref()?;
+            if path_matches_mount_prefix(current_path, mp) {
+                Some((mp.trim_end_matches('/').len(), d.device.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, dev)| dev)
+}
 
 fn device_sidebar_item(
     ui: &mut Ui,
     t: &AexTheme,
     state: &mut AppState,
     dev: &crate::backend::mounts::BlockDevice,
+    is_active: bool,
     tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
 ) {
     let c  = &t.colors;
     let sp = &t.spacing;
     let s  = &t.shape;
-
-    let is_active = dev.is_mounted
-        && dev.mount_point.as_ref().map(|mp| state.nav.current_path.starts_with(mp)).unwrap_or(false);
 
     // Eşleşen DriveInfo bul (doluluk oranı için)
     let drive_info = dev.mount_point.as_ref().and_then(|mp| {
@@ -1329,5 +1693,40 @@ mod tests {
         state.open_in_new_tab(adb_path.clone());
         assert_eq!(state.tabs.len(), initial_tabs + 4);
         assert_eq!(state.nav.current_path, adb_path);
+    }
+
+    #[test]
+    fn test_active_mount_longest_prefix_single_highlight() {
+        use crate::backend::mounts::BlockDevice;
+        let mk = |dev: &str, mp: &str| BlockDevice {
+            name: dev.rsplit('/').next().unwrap_or(dev).to_string(),
+            device: dev.to_string(),
+            size: "100G".into(),
+            fs_type: "ext4".into(),
+            label: mp.into(),
+            model: String::new(),
+            part_label: String::new(),
+            is_system: mp == "/",
+            mount_point: Some(mp.to_string()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "u".into(),
+            is_removable: false,
+        };
+        let devs = vec![
+            mk("/dev/nvme0n1p2", "/"),
+            mk("/dev/nvme0n1p3", "/home"),
+            mk("/dev/sdb1", "/mnt"),
+            mk("/dev/sda1", "/mnt/Depo"),
+        ];
+
+        assert_eq!(active_mount_device_for_path(&devs, "/mnt/Depo/projeler/src").as_deref(), Some("/dev/sda1"));
+        assert_eq!(active_mount_device_for_path(&devs, "/mnt/Depo").as_deref(), Some("/dev/sda1"));
+        // Boundary check: /mnt/Depo2 must match /mnt, NOT /mnt/Depo
+        assert_eq!(active_mount_device_for_path(&devs, "/mnt/Depo2/file").as_deref(), Some("/dev/sdb1"));
+        assert_eq!(active_mount_device_for_path(&devs, "/home/aiuser/Downloads").as_deref(), Some("/dev/nvme0n1p3"));
+        assert_eq!(active_mount_device_for_path(&devs, "/usr/bin").as_deref(), Some("/dev/nvme0n1p2"));
+        assert_eq!(active_mount_device_for_path(&devs, "devices://"), None);
+        assert_eq!(active_mount_device_for_path(&devs, "adb://dev1/sdcard"), None);
     }
 }

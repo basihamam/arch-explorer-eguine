@@ -5052,4 +5052,261 @@ mod tests {
             texts
         );
     }
+
+    #[test]
+    fn test_85_hover_tooltip_persists_across_multiple_list_rows() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, ViewMode};
+
+        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match s {
+                    egui::Shape::Text(ts) => {
+                        if ts.galley.job.text.contains(needle) {
+                            return Some(ts.pos + ts.galley.rect.center().to_vec2());
+                        }
+                        None
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|inner| walk(inner, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::List;
+        st.search.active = true;
+        st.search.recursive = true;
+        st.search.query = "hover_hit".into();
+
+        let entries: Vec<FileEntry> = (0..8)
+            .map(|idx| FileEntry {
+                name: format!("hover_hit_{:02}.txt", idx),
+                path: format!("/tmp/hover_test/sub_{}/hover_hit_{:02}.txt", idx, idx),
+                is_dir: false,
+                is_symlink: false,
+                size: 512 + idx as u64,
+                modified: "2026-12-03 10:00".into(),
+                created: "2026-12-03 10:00".into(),
+                accessed: "2026-12-03 10:00".into(),
+                permissions: "rw-r--r--".into(),
+                mime_type: "text/plain".into(),
+                extension: "txt".into(),
+                hidden: false,
+                is_executable: false,
+            })
+            .collect();
+        st.dir.entries = std::sync::Arc::new(entries);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0));
+        let out0 = ctx.run(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &theme, &mut st);
+            });
+        });
+        let row1_rect: Option<egui::Rect> = ctx.data_mut(|d| {
+            d.get_temp(egui::Id::new("item_rect_single_/tmp/hover_test/sub_1/hover_hit_01.txt"))
+        });
+        let row1_pos = row1_rect
+            .map(|r| egui::pos2(r.min.x + 80.0, r.center().y))
+            .or_else(|| find_text_center(&out0.shapes, "hover_hit_01.txt"))
+            .expect("Row 1 rect/text must exist in list view");
+
+        // Hover row 1 while rows 2..7 render after it in the same pass
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.05),
+                events: vec![egui::Event::PointerMoved(row1_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::file_grid::render(ui, &theme, &mut st);
+                });
+            },
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.55),
+                events: vec![egui::Event::PointerMoved(row1_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::file_grid::render(ui, &theme, &mut st);
+                });
+            },
+        );
+        // Second frame once tooltip area size is laid out
+        let out3 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.60),
+                events: vec![egui::Event::PointerMoved(row1_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::file_grid::render(ui, &theme, &mut st);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out2.shapes, &mut texts);
+        collect_rendered_text_galleys(&out3.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Konum:")),
+            "1. satır (son satır olmayan) üzerinde beklenince Konum/bilgi ipucu açılmalı (row1_rect={:?}, pos={:?}); rendered = {:?}",
+            row1_rect,
+            row1_pos,
+            texts
+        );
+    }
+
+    #[test]
+    fn test_86_search_back_returns_to_search_then_underlying_folder() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::AppState;
+
+        let mut st = AppState::new();
+        st.nav.current_path = "/tmp/base_dir".into();
+        st.nav.history = vec!["/tmp/base_dir".into()].into();
+        st.nav.history_idx = 0;
+        st.nav.search_snapshots.clear();
+
+        // Önce arama yapılacak hedef klasöre git
+        st.navigate("/tmp/search_root".into());
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+
+        // Detaylı arama başlat
+        st.search.active = true;
+        st.search.recursive = true;
+        st.search.query = "alfa".into();
+        st.dir.entries = std::sync::Arc::new(vec![FileEntry {
+            name: "sub_hedef".into(),
+            path: "/tmp/search_root/alt/sub_hedef".into(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rwxr-xr-x".into(),
+            mime_type: "inode/directory".into(),
+            extension: String::new(),
+            hidden: false,
+            is_executable: false,
+        }]);
+        st.search.matched_count = 1;
+
+        // Alt klasöre gir
+        st.navigate("/tmp/search_root/alt/sub_hedef".into());
+        assert!(!st.search.active);
+
+        // 1. Geri -> Hazır arama ekranı
+        assert!(st.can_go_back());
+        st.go_back();
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+        assert!(st.search.active);
+        assert_eq!(st.search.query, "alfa");
+        assert!(!st.needs_reload);
+        assert_eq!(st.dir.entries.len(), 1);
+
+        // 2. Geri -> Aramanın başladığı /tmp/search_root klasörünün normal hali (base_dir'a atlamamalı!)
+        assert!(st.can_go_back());
+        st.go_back();
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+        assert!(!st.search.active);
+        assert!(st.needs_reload);
+
+        // 3. Geri -> /tmp/base_dir
+        assert!(st.can_go_back());
+        st.go_back();
+        assert_eq!(st.nav.current_path, "/tmp/base_dir");
+        assert!(!st.search.active);
+
+        // İleri -> /tmp/search_root (normal) -> /tmp/search_root (arama) -> sub_hedef
+        st.go_forward();
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+        assert!(!st.search.active);
+
+        st.go_forward();
+        assert_eq!(st.nav.current_path, "/tmp/search_root");
+        assert!(st.search.active);
+        assert_eq!(st.search.query, "alfa");
+
+        st.go_forward();
+        assert_eq!(st.nav.current_path, "/tmp/search_root/alt/sub_hedef");
+        assert!(!st.search.active);
+    }
+
+    #[test]
+    fn test_87_windows_quick_access_bookmarks_and_file_chooser_render() {
+        use crate::backend::fs_ops::Bookmark;
+        use crate::portal::{FileChooserMode, FileChooserSpec, FileChooserState, FileFilterSpec};
+        use crate::state::AppState;
+        use std::sync::mpsc::channel;
+
+        let root_tmp = format!("/tmp/arch_exp_qa_{}", std::process::id());
+        let sub_dir = format!("{}/AltKlasor", root_tmp);
+        let _ = std::fs::create_dir_all(&sub_dir);
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = channel();
+
+        let mut st = AppState::new();
+        st.perf_settings.windows_style_bookmarks = true;
+        st.sidebar.bookmarks = vec![Bookmark {
+            path: root_tmp.clone(),
+            name: "HızlıProje".into(),
+            icon: "folder".into(),
+            pinned: true,
+            order: 0,
+            color: String::new(),
+        }];
+        st.sidebar.expanded_tree_dirs.insert(root_tmp.clone());
+
+        let mut spec = FileChooserSpec::default();
+        spec.mode = FileChooserMode::SaveFile;
+        spec.title = "Dosya Farklı Kaydet".into();
+        spec.accept_label = "Kaydet".into();
+        spec.current_name = "deneme.txt".into();
+        spec.filters = vec![FileFilterSpec {
+            name: "Metin".into(),
+            patterns: vec!["*.txt".into()],
+        }];
+        st.file_chooser = Some(FileChooserState::from_spec(spec));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            crate::ui::file_chooser::render_titlebar(ctx, &theme, &mut st);
+            egui::SidePanel::left("qa_sidebar_test").show(ctx, |ui| {
+                crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+            });
+            crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut st);
+        });
+
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+        let _ = std::fs::remove_dir_all(&root_tmp);
+
+        assert!(texts.iter().any(|(t, _)| t.contains("Hızlı Erişim")));
+        assert!(texts.iter().any(|(t, _)| t.contains("HızlıProje")));
+        assert!(texts.iter().any(|(t, _)| t.contains("AltKlasor")));
+        assert!(texts.iter().any(|(t, _)| t.contains("Dosya Farklı Kaydet")));
+        assert!(texts.iter().any(|(t, _)| t.contains("Kaydet")));
+    }
 }

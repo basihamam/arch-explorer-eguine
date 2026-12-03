@@ -157,6 +157,15 @@ pub struct ArchExplorer {
 
 impl ArchExplorer {
     pub fn new(cc: &eframe::CreationContext, initial_path: Option<String>) -> Self {
+        Self::new_with_chooser(cc, initial_path, None)
+    }
+
+    pub fn new_with_chooser(
+        cc: &eframe::CreationContext,
+        initial_path: Option<String>,
+        chooser_spec: Option<crate::portal::FileChooserSpec>,
+    ) -> Self {
+        let is_chooser = chooser_spec.is_some();
         // Tema motoru başlat
         let theme = ThemeEngine::init();
 
@@ -170,7 +179,17 @@ impl ArchExplorer {
             log::warn!("Kur: sudo pacman -S ttf-jetbrains-mono-nerd");
         }
 
-        let state = AppState::new();
+        let mut state = AppState::new();
+        let effective_initial = initial_path.or_else(|| {
+            chooser_spec
+                .as_ref()
+                .map(|s| s.current_folder.clone())
+                .filter(|p| !p.is_empty())
+        });
+        if let Some(spec) = chooser_spec {
+            state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
+            state.panels.close_preview();
+        }
         let scaled_init_theme = state.perf_settings.apply_scales_to_theme(&theme.active);
         let zf = state.perf_settings.ui_scale.clamp(0.75, 1.50);
         if (zf - 1.0).abs() > 0.005 {
@@ -205,7 +224,7 @@ impl ArchExplorer {
         };
 
         // İlk yükleme
-        if app.state.always_root {
+        if !is_chooser && app.state.always_root {
             app.state.pending_root_auth = Some(crate::state::RootAuthRequest {
                 title: "Her zaman root olarak aç etkin — lütfen şifrenizi girin".to_string(),
                 cmd: "true".to_string(),
@@ -218,9 +237,11 @@ impl ArchExplorer {
         }
 
         // Single-instance IPC Listener: Başka süreçlerden gelen açma komutlarını karşıla
-        let ipc_tx = app.tx.clone();
-        let egui_ctx = app.egui_ctx.clone();
-        std::thread::spawn(move || {
+        // (Dosya seçici pencereleri ana pencere soketini devralmaz.)
+        if !is_chooser {
+            let ipc_tx = app.tx.clone();
+            let egui_ctx = app.egui_ctx.clone();
+            std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             use std::os::unix::net::UnixListener;
 
@@ -284,9 +305,10 @@ impl ArchExplorer {
                     }
                 }
             }
-        });
+            });
+        }
 
-        if let Some(ref p) = initial_path {
+        if let Some(ref p) = effective_initial {
             if std::path::Path::new(p).exists() {
                 app.state.navigate(p.clone());
             }
@@ -298,7 +320,7 @@ impl ArchExplorer {
         app.load_sidebar_data();
 
         // Haftalık sistem paket kontrolü (Arch Linux / Debian bağımlılıkları — haftada 1 kez)
-        if crate::backend::sys_deps::should_run_weekly_check() {
+        if !is_chooser && crate::backend::sys_deps::should_run_weekly_check() {
             let dep_tx = app.tx.clone();
             std::thread::spawn(move || {
                 let report = crate::backend::sys_deps::check_system_dependencies(true);
@@ -1938,18 +1960,32 @@ impl eframe::App for ArchExplorer {
         UI_HEARTBEAT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 0. Root pencere kapatılmak istendiğinde
         if ctx.input(|i| i.viewport().close_requested()) {
-            crate::state::record_window_closed(&self.state);
-            if !self.sub_windows.is_empty() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let promoted = self.sub_windows.remove(0);
-                self.state = promoted.state;
-                self.tx = promoted.tx;
-                self.rx = promoted.rx;
-                self.last_paste_time = promoted.last_paste_time;
-                self.last_ctrl_time = promoted.last_ctrl_time;
-                self.sync_watchers();
-                ctx.request_repaint();
-                return;
+            if let Some(ref mut fc) = self.state.file_chooser {
+                if !fc.finished {
+                    fc.finished = true;
+                    crate::portal::write_chooser_result(
+                        &fc.spec,
+                        &crate::portal::FileChooserResult {
+                            accepted: false,
+                            paths: Vec::new(),
+                            current_filter: None,
+                        },
+                    );
+                }
+            } else {
+                crate::state::record_window_closed(&self.state);
+                if !self.sub_windows.is_empty() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    let promoted = self.sub_windows.remove(0);
+                    self.state = promoted.state;
+                    self.tx = promoted.tx;
+                    self.rx = promoted.rx;
+                    self.last_paste_time = promoted.last_paste_time;
+                    self.last_ctrl_time = promoted.last_ctrl_time;
+                    self.sync_watchers();
+                    ctx.request_repaint();
+                    return;
+                }
             }
         }
 
@@ -2876,7 +2912,9 @@ impl ArchExplorer {
                     state.cancel_rename();
                 } else if state.panels.active != crate::state::ActivePanel::None {
                     if state.panels.active == crate::state::ActivePanel::Preview {
-                        if state.preview_mode == crate::state::PreviewBehaviorMode::AlwaysOpen {
+                        if state.file_chooser.is_none()
+                            && state.preview_mode == crate::state::PreviewBehaviorMode::AlwaysOpen
+                        {
                             if state.search.active {
                                 state.dismiss_search(false);
                             } else if state.search.quick_filter_bar
@@ -2893,7 +2931,7 @@ impl ArchExplorer {
                         }
                     } else if state.panels.active.is_canvas_view()
                         && crate::state::is_virtual_location(&state.nav.current_path)
-                        && state.nav.can_go_back()
+                        && state.can_go_back()
                     {
                         state.go_back();
                     } else {
@@ -2909,6 +2947,8 @@ impl ArchExplorer {
                 {
                     state.search.quick_filter_bar = false;
                     state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                } else if state.file_chooser.is_some() {
+                    crate::ui::file_chooser::cancel_chooser(ctx, state);
                 } else {
                     state.selection.clear();
                 }
@@ -2937,8 +2977,17 @@ impl ArchExplorer {
                 state.terminal.toggle(Some(cur));
             }
 
+            // Alt+Enter — Seçili dosya/klasör için Bilgi / Özellikler (Properties) aç
+            if i.modifiers.alt && i.key_pressed(Key::Enter) && !term_typing && !any_dialog_open {
+                let target = state.selection.last_clicked.clone()
+                    .or_else(|| state.selected_paths().into_iter().next());
+                if let Some(p) = target {
+                    state.panels.open_properties(p);
+                }
+            }
+
             // Enter — rename varsa onayla; hızlı aramada seçim yoksa detaylı aramaya geç; yoksa seçili öğeyi aç
-            if i.key_pressed(Key::Enter) {
+            if i.key_pressed(Key::Enter) && !i.modifiers.alt {
                 if state.rename_target.is_some() {
                     state.commit_rename();
                 } else if !term_typing
@@ -3019,16 +3068,23 @@ impl ArchExplorer {
             state.drag.copy_mode = ctx.input(|i| i.modifiers.ctrl);
         }
 
+        let is_chooser = state.file_chooser.is_some();
+
         // ── Custom Titlebar ──────────────────────────────────────────────
-        crate::ui::titlebar::render_tagged(ctx, t, state, window_tag);
+        if is_chooser {
+            crate::ui::file_chooser::render_titlebar(ctx, t, state);
+        } else {
+            crate::ui::titlebar::render_tagged(ctx, t, state, window_tag);
+        }
 
         // ── Top TabBar (under titlebar, full window width) ───────────────
         // Tek sekme ve tek bölme durumunda kullanıcı isteğiyle gizlenir (özel tasarım tercihi)
         // Ancak bir dosya/klasör sürüklenirken sekmelere veya yeni sekmeye bırakılabilmesi için gösterilir!
-        let show_tab_bar = state.dual_pane
-            || state.tabs.tabs.len() > 1
-            || state.drag.dragging
-            || !ctx.input(|i| i.raw.hovered_files.is_empty());
+        let show_tab_bar = !is_chooser
+            && (state.dual_pane
+                || state.tabs.tabs.len() > 1
+                || state.drag.dragging
+                || !ctx.input(|i| i.raw.hovered_files.is_empty()));
         if show_tab_bar {
             crate::ui::tab_bar::render_top_panel_tagged(ctx, t, state, window_tag);
         }
@@ -3087,9 +3143,12 @@ impl ArchExplorer {
                 state.active_preview_path = None;
             }
         }
+        if sel_changed && is_chooser {
+            crate::ui::file_chooser::sync_chooser_filename_from_selection(state, &sel_paths);
+        }
         state.tab_just_switched = false;
 
-        if !state.is_rubber_banding {
+        if !state.is_rubber_banding && !is_chooser {
             match state.preview_mode {
                 crate::state::PreviewBehaviorMode::AlwaysOpen => {
                     if !state.panels.is_preview_open() {
@@ -3248,11 +3307,16 @@ impl ArchExplorer {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(format!("is_resizing_preview_{}", window_tag)), preview_is_resizing));
         state.is_resizing_preview = preview_is_resizing;
 
-        // ── Bottom Terminal Panel (VS Codium style) ──────────────────────
-        crate::ui::terminal_panel::render_tagged(ctx, t, state, tx, window_tag);
+        // ── Bottom Terminal Panel / File Chooser Bar / Status Bar ───────
+        if is_chooser {
+            crate::ui::file_chooser::render_bottom_bar(ctx, t, state);
+        } else {
+            // Bottom Terminal Panel (VS Codium style)
+            crate::ui::terminal_panel::render_tagged(ctx, t, state, tx, window_tag);
 
-        // ── Bottom Status Bar (Always docked and visible at bottom, Nemo style) ───
-        crate::ui::statusbar::render_bottom_panel_tagged(ctx, t, state, window_tag);
+            // Bottom Status Bar (Always docked and visible at bottom, Nemo style)
+            crate::ui::statusbar::render_bottom_panel_tagged(ctx, t, state, window_tag);
+        }
 
         // ── Ana içerik ───────────────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {

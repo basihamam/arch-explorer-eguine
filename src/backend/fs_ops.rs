@@ -1900,9 +1900,10 @@ pub fn search_files_streaming<F>(
     // FileEntry eşleşme anında bir kez oluşturulur; ara anlık görüntülerde tekrar stat yapılmaz.
     let mut ranked: Vec<(u8, usize, u8, String, FileEntry)> = Vec::new();
     let mut scanned: usize = 0;
-    let mut last_emit = std::time::Instant::now();
+    let mut last_batch_emit = std::time::Instant::now();
+    let mut last_progress_emit = std::time::Instant::now();
     let mut last_emitted_len: usize = 0;
-    let mut first_batch_sent = false;
+    let mut batches_emitted: usize = 0;
 
     let build_snapshot = |items: &[(u8, usize, u8, String, FileEntry)]| -> Vec<FileEntry> {
         let mut indices: Vec<usize> = (0..items.len()).collect();
@@ -1972,8 +1973,8 @@ pub fn search_files_streaming<F>(
         };
 
         if !opts.type_filter.matches(is_dir, &ext_lower) {
-            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
-                last_emit = std::time::Instant::now();
+            if last_progress_emit.elapsed() >= std::time::Duration::from_millis(140) {
+                last_progress_emit = std::time::Instant::now();
                 on_update(SearchStreamUpdate {
                     results: Vec::new(),
                     scanned,
@@ -2003,8 +2004,8 @@ pub fn search_files_streaming<F>(
         } else if opts.search_in_path && rel_path_cmp.contains(&q_cmp) {
             3
         } else {
-            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
-                last_emit = std::time::Instant::now();
+            if last_progress_emit.elapsed() >= std::time::Duration::from_millis(140) {
+                last_progress_emit = std::time::Instant::now();
                 on_update(SearchStreamUpdate {
                     results: Vec::new(),
                     scanned,
@@ -2025,20 +2026,39 @@ pub fn search_files_streaming<F>(
             ));
         }
 
-        let elapsed_since_emit = last_emit.elapsed();
-        let should_flush_first = !first_batch_sent
-            && !ranked.is_empty()
-            && (ranked.len() >= 5 || elapsed_since_emit >= std::time::Duration::from_millis(45));
-        let should_flush_more = ranked.len() > last_emitted_len
-            && (ranked.len() - last_emitted_len >= 25
-                || elapsed_since_emit >= std::time::Duration::from_millis(110));
+        // Kademeli akış temposu:
+        // 0: İlk ~5 eşleşme / 50ms -> hemen görünür
+        // 1: Sonraki ~25 eşleşme / 450ms -> listeyi hızlı doldurur
+        // 2: ~200 eşleşme veya 2.5 sn -> kullanıcı sonuçları rahatça inceleyebilsin
+        // 3+: ~350 eşleşme veya 5 sn -> büyük ağaçlarda satırlar uçup gitmez
+        let elapsed_since_batch = last_batch_emit.elapsed();
+        let new_hits = ranked.len().saturating_sub(last_emitted_len);
+        let (batch_min_hits, max_wait) = match batches_emitted {
+            0 => (5usize, std::time::Duration::from_millis(50)),
+            1 => (25usize, std::time::Duration::from_millis(450)),
+            2 => (200usize, std::time::Duration::from_millis(2500)),
+            _ => (350usize, std::time::Duration::from_millis(5000)),
+        };
+        let should_flush_batch = !ranked.is_empty()
+            && ranked.len() > last_emitted_len
+            && (new_hits >= batch_min_hits || elapsed_since_batch >= max_wait);
 
-        if should_flush_first || should_flush_more {
-            first_batch_sent = true;
+        if should_flush_batch {
+            batches_emitted += 1;
             last_emitted_len = ranked.len();
-            last_emit = std::time::Instant::now();
+            last_batch_emit = std::time::Instant::now();
+            last_progress_emit = last_batch_emit;
             on_update(SearchStreamUpdate {
                 results: build_snapshot(&ranked),
+                scanned,
+                estimated_total,
+                done: false,
+            });
+        } else if last_progress_emit.elapsed() >= std::time::Duration::from_millis(140) {
+            // İlerleme çubuğu pürüzsüz aksın ama satır sırası bekleme süresince sabit kalsın
+            last_progress_emit = std::time::Instant::now();
+            on_update(SearchStreamUpdate {
+                results: Vec::new(),
                 scanned,
                 estimated_total,
                 done: false,

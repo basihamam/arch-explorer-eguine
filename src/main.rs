@@ -8,6 +8,7 @@ mod theme;
 mod state;
 mod ui;
 mod backend;
+pub mod portal;
 pub mod font_loader;
 
 #[cfg(test)]
@@ -71,6 +72,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // ── XDG Desktop Portal Dosya Seçici D-Bus Servisi (--xdg-portal) ──
+    if args.iter().any(|a| a == "--xdg-portal") {
+        env_logger::Builder::from_default_env()
+            .filter_level(log::LevelFilter::Info)
+            .init();
+        if let Err(e) = crate::portal::run_xdg_portal_daemon() {
+            log::error!("Portal daemon error: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // ── Native Wayland / Patched Winit DnD Desteği ───────────────────
     // winit 0.30'a smithay-client-toolkit (SCTK) wl_data_device entegrasyonu yamalandı.
     // Artık XWayland zorlamasına gerek kalmadan hem yerel Wayland compositöründe (Hyprland vb.)
@@ -85,11 +98,14 @@ fn main() -> eframe::Result<()> {
         .filter_module("naga", log::LevelFilter::Warn)
         .init();
 
+    let chooser_spec = crate::portal::parse_file_chooser_cli(&args);
+
     // Nemo tarzı tek süreç (daemon) mimarisi:
     // Varsayılan olarak mevcut süreç varsa aynı süreç altında yeni bir Wayland penceresi (veya sekme) açılır.
     // RAM kullanımı katlanmaz (+200MB yerine sadece ~15MB Wayland tamponu).
-    // Bağımsız ayrı süreç istenirse '--standalone' parametresi verilebilir.
-    let standalone = args.iter().any(|a| a == "--standalone" || a == "--new-instance");
+    // Bağımsız ayrı süreç istenirse '--standalone' veya '--file-chooser' parametresi verilebilir.
+    let standalone = chooser_spec.is_some()
+        || args.iter().any(|a| a == "--standalone" || a == "--new-instance");
     let force_new_tab = args.iter().any(|a| a == "--new-tab");
     let has_explicit_path = args.iter().skip(1).any(|a| !a.starts_with("--"));
     let target_path = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
@@ -103,15 +119,32 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let (win_title, win_size, win_app_id, persist_win) = if let Some(ref spec) = chooser_spec {
+        crate::portal::spawn_hyprland_float_watcher();
+        (
+            spec.title.clone(),
+            [940.0_f32, 620.0_f32],
+            "arch-explorer-chooser",
+            false,
+        )
+    } else {
+        (
+            "Arch Explorer".to_string(),
+            [1200.0_f32, 750.0_f32],
+            "arch-explorer",
+            true,
+        )
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Arch Explorer")
-            .with_inner_size([1200.0, 750.0])
+            .with_title(&win_title)
+            .with_inner_size(win_size)
             .with_min_inner_size([600.0, 400.0])
             .with_transparent(true)          // Hyprland blur için şeffaflık
             .with_decorations(false)         // custom titlebar
             .with_drag_and_drop(true)        // OS seviyesinde dosya sürükle-bırak (DroppedFile/XDND) desteğini aç
-            .with_app_id("arch-explorer"),   // Hyprland windowrulev2 için
+            .with_app_id(win_app_id),        // Hyprland windowrulev2 için
 
         renderer: eframe::Renderer::Wgpu,
 
@@ -127,21 +160,23 @@ fn main() -> eframe::Result<()> {
         },
 
         // Persistent egui state (panel boyutları, scroll pozisyonları vs)
-        persist_window: true,
+        persist_window: persist_win,
 
         ..Default::default()
     };
 
-    let init_path = if args.iter().skip(1).any(|a| !a.starts_with("--")) {
+    let init_path = if let Some(ref spec) = chooser_spec {
+        Some(spec.current_folder.clone())
+    } else if has_explicit_path {
         Some(target_path)
     } else {
         None
     };
 
     eframe::run_native(
-        "Arch Explorer",
+        &win_title,
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::ArchExplorer::new(cc, init_path)))),
+        Box::new(move |cc| Ok(Box::new(app::ArchExplorer::new_with_chooser(cc, init_path, chooser_spec)))),
     )
 }
 

@@ -241,6 +241,9 @@ pub fn render(
                                         if ui.is_rect_visible(rect) {
                                             draw_column_row(ui, t, entry, rect, is_sel, resp.hovered(), true);
                                         }
+                                        if !state.drag.dragging && resp.hovered() {
+                                            crate::ui::file_grid::attach_delayed_hover_tooltip(&resp, ui, t, entry, is_sel);
+                                        }
 
                                         if resp.clicked() {
                                             let mods = ui.input(|i| i.modifiers);

@@ -1,0 +1,738 @@
+// src/portal.rs — Floating File Chooser (--file-chooser) & XDG Desktop Portal (--xdg-portal) backend
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileChooserMode {
+    OpenFile,
+    SaveFile,
+    SaveFiles,
+    SelectFolder,
+}
+
+impl Default for FileChooserMode {
+    fn default() -> Self {
+        Self::OpenFile
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileFilterSpec {
+    pub name: String,
+    pub patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChooserSpec {
+    pub mode: FileChooserMode,
+    pub title: String,
+    pub accept_label: String,
+    pub current_folder: String,
+    pub current_name: String,
+    pub multiple: bool,
+    pub directory: bool,
+    pub filters: Vec<FileFilterSpec>,
+    pub result_file: Option<String>,
+}
+
+impl Default for FileChooserSpec {
+    fn default() -> Self {
+        let home = dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        Self {
+            mode: FileChooserMode::OpenFile,
+            title: "Dosya Seç".to_string(),
+            accept_label: "Aç".to_string(),
+            current_folder: home,
+            current_name: String::new(),
+            multiple: false,
+            directory: false,
+            filters: Vec::new(),
+            result_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileChooserResult {
+    pub accepted: bool,
+    pub paths: Vec<String>,
+    pub current_filter: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct FileChooserState {
+    pub spec: FileChooserSpec,
+    pub selected_filter_idx: Option<usize>,
+    pub filename_input: String,
+    pub error: Option<String>,
+    pub finished: bool,
+    pub accepted_paths: Vec<String>,
+}
+
+impl FileChooserState {
+    pub fn from_spec(spec: FileChooserSpec) -> Self {
+        let initial_filter = if spec.filters.is_empty() { None } else { Some(0) };
+        let initial_name = spec.current_name.clone();
+        Self {
+            spec,
+            selected_filter_idx: initial_filter,
+            filename_input: initial_name,
+            error: None,
+            finished: false,
+            accepted_paths: Vec::new(),
+        }
+    }
+
+    pub fn active_filter(&self) -> Option<&FileFilterSpec> {
+        self.selected_filter_idx.and_then(|idx| self.spec.filters.get(idx))
+    }
+
+    pub fn entry_visible(&self, entry: &crate::backend::fs_ops::FileEntry) -> bool {
+        if entry.is_dir {
+            return true;
+        }
+        if self.spec.directory || self.spec.mode == FileChooserMode::SelectFolder {
+            return false;
+        }
+        if let Some(flt) = self.active_filter() {
+            matches_filter(entry, flt)
+        } else {
+            true
+        }
+    }
+}
+
+pub fn matches_glob_ci(text: &str, pat: &str) -> bool {
+    let p = pat.trim();
+    if p.is_empty() || p == "*" || p == "*.*" {
+        return true;
+    }
+    let t_low = text.to_lowercase();
+    let p_low = p.to_lowercase();
+    if let Some(ext_pat) = p_low.strip_prefix("*.") {
+        if !ext_pat.contains('*') && !ext_pat.contains('?') {
+            return t_low.ends_with(&format!(".{}", ext_pat));
+        }
+    }
+    let t_chars: Vec<char> = t_low.chars().collect();
+    let p_chars: Vec<char> = p_low.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t_chars.len() {
+        if pi < p_chars.len() && (p_chars[pi] == '?' || p_chars[pi] == t_chars[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p_chars.len() && p_chars[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_chars.len() && p_chars[pi] == '*' {
+        pi += 1;
+    }
+    pi == p_chars.len()
+}
+
+pub fn matches_filter(entry: &crate::backend::fs_ops::FileEntry, filter: &FileFilterSpec) -> bool {
+    if entry.is_dir || filter.patterns.is_empty() {
+        return true;
+    }
+    filter.patterns.iter().any(|pat| {
+        let trimmed = pat.trim();
+        if trimmed == "*" || trimmed == "*.*" || trimmed == "*/*" {
+            return true;
+        }
+        if let Some(prefix) = trimmed.strip_suffix("/*") {
+            return entry.mime_type.to_lowercase().starts_with(&format!("{}/", prefix.to_lowercase()));
+        }
+        if trimmed.contains('/') {
+            return entry.mime_type.eq_ignore_ascii_case(trimmed);
+        }
+        matches_glob_ci(&entry.name, trimmed)
+    })
+}
+
+pub fn write_chooser_result(spec: &FileChooserSpec, res: &FileChooserResult) {
+    if res.accepted {
+        for p in &res.paths {
+            println!("{}", p);
+        }
+    }
+    if let Some(ref out_path) = spec.result_file {
+        if let Ok(json) = serde_json::to_string_pretty(res) {
+            let _ = std::fs::write(out_path, json);
+        }
+    }
+}
+
+pub fn parse_file_chooser_cli(args: &[String]) -> Option<FileChooserSpec> {
+    if !args.iter().any(|a| a == "--file-chooser") {
+        return None;
+    }
+    // Eğer --spec-file verilmişse doğrudan JSON spec yükle
+    if let Some(pos) = args.iter().position(|a| a == "--spec-file") {
+        if let Some(path) = args.get(pos + 1) {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(spec) = serde_json::from_str::<FileChooserSpec>(&raw) {
+                    return Some(spec);
+                }
+            }
+        }
+    }
+
+    let mut spec = FileChooserSpec::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--save" => {
+                spec.mode = FileChooserMode::SaveFile;
+                if spec.title == "Dosya Seç" {
+                    spec.title = "Farklı Kaydet".into();
+                }
+                if spec.accept_label == "Aç" {
+                    spec.accept_label = "Kaydet".into();
+                }
+            }
+            "--directory" | "--select-folder" => {
+                spec.directory = true;
+                spec.mode = FileChooserMode::SelectFolder;
+                if spec.title == "Dosya Seç" {
+                    spec.title = "Klasör Seç".into();
+                }
+                if spec.accept_label == "Aç" {
+                    spec.accept_label = "Klasör Seç".into();
+                }
+            }
+            "--multiple" => spec.multiple = true,
+            "--title" => {
+                if let Some(v) = args.get(i + 1) {
+                    spec.title = v.clone();
+                    i += 1;
+                }
+            }
+            "--accept-label" | "--accept" => {
+                if let Some(v) = args.get(i + 1) {
+                    spec.accept_label = v.clone();
+                    i += 1;
+                }
+            }
+            "--current-folder" | "--dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    if std::path::Path::new(v).is_dir() {
+                        spec.current_folder = v.clone();
+                    }
+                    i += 1;
+                }
+            }
+            "--current-name" => {
+                if let Some(v) = args.get(i + 1) {
+                    spec.current_name = v.clone();
+                    i += 1;
+                }
+            }
+            "--filter" => {
+                if let Some(v) = args.get(i + 1) {
+                    // Format: "Görseller|*.png,*.jpg,*.webp" veya "*.png,*.jpg"
+                    let (name, pats_raw) = if let Some((n, p)) = v.split_once('|') {
+                        (n.trim().to_string(), p)
+                    } else {
+                        (v.trim().to_string(), v.as_str())
+                    };
+                    let patterns: Vec<String> = pats_raw
+                        .split([',', ';', ' '])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !patterns.is_empty() {
+                        spec.filters.push(FileFilterSpec { name, patterns });
+                    }
+                    i += 1;
+                }
+            }
+            "--json-out" | "--result-file" => {
+                if let Some(v) = args.get(i + 1) {
+                    spec.result_file = Some(v.clone());
+                    i += 1;
+                }
+            }
+            other if !other.starts_with("--") && std::path::Path::new(other).is_dir() => {
+                spec.current_folder = other.to_string();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(spec)
+}
+
+/// Hyprland üzerinde `arch-explorer-chooser` penceresini kullanıcının config'ine bağımlı kalmadan
+/// otomatik float + center moduna geçirir.
+pub fn spawn_hyprland_float_watcher() {
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+        return;
+    }
+    std::thread::spawn(|| {
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let Ok(out) = std::process::Command::new("hyprctl")
+                .args(["clients", "-j"])
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+                continue;
+            };
+            let Some(arr) = val.as_array() else { continue; };
+            let mut found = false;
+            for c in arr {
+                let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+                let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(std::process::id() as u64);
+                if class_str == "arch-explorer-chooser" || pid_ok {
+                    if let Some(addr) = c.get("address").and_then(|v| v.as_str()) {
+                        let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if !floating {
+                            let _ = std::process::Command::new("hyprctl")
+                                .args(["dispatch", "setfloating", &format!("address:{}", addr)])
+                                .output();
+                            let _ = std::process::Command::new("hyprctl")
+                                .args(["dispatch", "resizewindowpixel", "exact 940 620,", &format!("address:{}", addr)])
+                                .output();
+                            let _ = std::process::Command::new("hyprctl")
+                                .args(["dispatch", "centerwindow", "1"])
+                                .output();
+                        }
+                        found = true;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    });
+}
+
+pub fn path_to_file_uri(path: &str) -> String {
+    let mut encoded = String::from("file://");
+    for byte in path.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.' | '~') {
+            encoded.push(ch);
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    encoded
+}
+
+fn cbytes_to_path_string(bytes: &[u8]) -> Option<String> {
+    let trimmed = if let Some(nul_pos) = bytes.iter().position(|&b| b == 0) {
+        &bytes[..nul_pos]
+    } else {
+        bytes
+    };
+    let s = String::from_utf8_lossy(trimmed).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn extract_string_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<String> {
+    let v = opts.get(key)?;
+    match &**v {
+        zbus::zvariant::Value::Str(s) if !s.is_empty() => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn extract_bool_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> bool {
+    opts.get(key)
+        .map(|v| matches!(&**v, zbus::zvariant::Value::Bool(true)))
+        .unwrap_or(false)
+}
+
+fn extract_bytes_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<String> {
+    let v = opts.get(key)?;
+    let raw: Vec<u8> = match &**v {
+        zbus::zvariant::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| match item {
+                zbus::zvariant::Value::U8(b) => Some(*b),
+                _ => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    cbytes_to_path_string(&raw)
+}
+
+fn extract_filters_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>) -> Vec<FileFilterSpec> {
+    let Some(v) = opts.get("filters") else {
+        return Vec::new();
+    };
+    let zbus::zvariant::Value::Array(arr) = &**v else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr.iter() {
+        let zbus::zvariant::Value::Structure(st) = entry else {
+            continue;
+        };
+        let fields = st.fields();
+        if fields.len() < 2 {
+            continue;
+        }
+        let name = match &fields[0] {
+            zbus::zvariant::Value::Str(s) => s.as_str().to_string(),
+            _ => continue,
+        };
+        let zbus::zvariant::Value::Array(pats) = &fields[1] else {
+            continue;
+        };
+        let mut patterns = Vec::new();
+        for p_item in pats.iter() {
+            let zbus::zvariant::Value::Structure(pst) = p_item else {
+                continue;
+            };
+            let pf = pst.fields();
+            if pf.len() >= 2 {
+                if let zbus::zvariant::Value::Str(s) = &pf[1] {
+                    if !s.is_empty() {
+                        patterns.push(s.as_str().to_string());
+                    }
+                }
+            }
+        }
+        out.push(FileFilterSpec { name, patterns });
+    }
+    out
+}
+
+pub fn build_spec_from_portal_options(
+    mode: FileChooserMode,
+    title: &str,
+    options: &HashMap<String, zbus::zvariant::OwnedValue>,
+) -> FileChooserSpec {
+    let mut spec = FileChooserSpec::default();
+    spec.mode = mode;
+    spec.title = if title.trim().is_empty() {
+        match mode {
+            FileChooserMode::SaveFile | FileChooserMode::SaveFiles => "Dosya Kaydet".into(),
+            FileChooserMode::SelectFolder => "Klasör Seç".into(),
+            FileChooserMode::OpenFile => "Dosya Seç".into(),
+        }
+    } else {
+        title.to_string()
+    };
+    spec.accept_label = extract_string_opt(options, "accept_label").unwrap_or_else(|| match mode {
+        FileChooserMode::SaveFile | FileChooserMode::SaveFiles => "Kaydet".into(),
+        _ => "Aç".into(),
+    });
+    spec.multiple = extract_bool_opt(options, "multiple");
+    spec.directory = extract_bool_opt(options, "directory") || mode == FileChooserMode::SelectFolder;
+    if spec.directory {
+        spec.mode = FileChooserMode::SelectFolder;
+    }
+    if let Some(folder) = extract_bytes_opt(options, "current_folder") {
+        if std::path::Path::new(&folder).is_dir() {
+            spec.current_folder = folder;
+        }
+    }
+    if let Some(file_p) = extract_bytes_opt(options, "current_file") {
+        let p = PathBuf::from(&file_p);
+        if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+            spec.current_folder = parent.to_string_lossy().to_string();
+        }
+        if let Some(fname) = p.file_name() {
+            spec.current_name = fname.to_string_lossy().to_string();
+        }
+    }
+    if let Some(name) = extract_string_opt(options, "current_name") {
+        spec.current_name = name;
+    }
+    spec.filters = extract_filters_opt(options);
+    spec
+}
+
+struct PortalRequestHandle {
+    cancelled: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
+impl PortalRequestHandle {
+    async fn close(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(ref mut ch) = *guard {
+                let _ = ch.kill();
+            }
+        }
+    }
+}
+
+struct ArchExplorerPortalBackend;
+
+impl ArchExplorerPortalBackend {
+    async fn invoke_chooser(
+        conn: &zbus::Connection,
+        handle: zbus::zvariant::ObjectPath<'_>,
+        spec: FileChooserSpec,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        let req_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let spec_path = std::env::temp_dir().join(format!("ae_portal_spec_{}.json", req_id));
+        let out_path = std::env::temp_dir().join(format!("ae_portal_out_{}.json", req_id));
+
+        let mut spec_with_out = spec;
+        spec_with_out.result_file = Some(out_path.to_string_lossy().to_string());
+        if let Ok(json) = serde_json::to_string(&spec_with_out) {
+            if std::fs::write(&spec_path, json).is_err() {
+                return Ok((2, HashMap::new()));
+            }
+        } else {
+            return Ok((2, HashMap::new()));
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+        let req_iface = PortalRequestHandle {
+            cancelled: cancelled.clone(),
+            child: child_slot.clone(),
+        };
+        let handle_owned = handle.to_owned();
+        let _ = conn.object_server().at(&handle_owned, req_iface).await;
+
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("arch-explorer"));
+        let spawn_res = std::process::Command::new(exe)
+            .arg("--file-chooser")
+            .arg("--spec-file")
+            .arg(&spec_path)
+            .spawn();
+
+        match spawn_res {
+            Ok(child) => {
+                if let Ok(mut guard) = child_slot.lock() {
+                    *guard = Some(child);
+                }
+            }
+            Err(_) => {
+                let _ = conn.object_server().remove::<PortalRequestHandle, _>(&handle_owned).await;
+                let _ = std::fs::remove_file(&spec_path);
+                let _ = std::fs::remove_file(&out_path);
+                return Ok((2, HashMap::new()));
+            }
+        }
+
+        let wait_child = child_slot.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            loop {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let done = {
+                    let mut guard = wait_child.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut ch) = *guard {
+                        matches!(ch.try_wait(), Ok(Some(_)) | Err(_))
+                    } else {
+                        true
+                    }
+                };
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        })
+        .await;
+
+        let _ = conn.object_server().remove::<PortalRequestHandle, _>(&handle_owned).await;
+        let _ = std::fs::remove_file(&spec_path);
+
+        let parsed: Option<FileChooserResult> = std::fs::read_to_string(&out_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let _ = std::fs::remove_file(&out_path);
+
+        match parsed {
+            Some(res) if res.accepted && !res.paths.is_empty() => {
+                let uris: Vec<String> = res.paths.iter().map(|p| path_to_file_uri(p)).collect();
+                let mut map: HashMap<String, zbus::zvariant::OwnedValue> = HashMap::new();
+                if let Ok(val) = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(uris)) {
+                    map.insert("uris".to_string(), val);
+                }
+                Ok((0, map))
+            }
+            _ => Ok((1, HashMap::new())),
+        }
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.FileChooser")]
+impl ArchExplorerPortalBackend {
+    async fn open_file(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        handle: zbus::zvariant::ObjectPath<'_>,
+        _app_id: &str,
+        _parent_window: &str,
+        title: &str,
+        options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        let spec = build_spec_from_portal_options(FileChooserMode::OpenFile, title, &options);
+        Self::invoke_chooser(conn, handle, spec).await
+    }
+
+    async fn save_file(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        handle: zbus::zvariant::ObjectPath<'_>,
+        _app_id: &str,
+        _parent_window: &str,
+        title: &str,
+        options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        let spec = build_spec_from_portal_options(FileChooserMode::SaveFile, title, &options);
+        Self::invoke_chooser(conn, handle, spec).await
+    }
+
+    async fn save_files(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        handle: zbus::zvariant::ObjectPath<'_>,
+        _app_id: &str,
+        _parent_window: &str,
+        title: &str,
+        options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        let spec = build_spec_from_portal_options(FileChooserMode::SaveFiles, title, &options);
+        Self::invoke_chooser(conn, handle, spec).await
+    }
+}
+
+pub fn run_xdg_portal_daemon() -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Tokio runtime error: {}", e))?;
+
+    rt.block_on(async {
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| format!("Session D-Bus connection failed: {}", e))?;
+
+        conn.object_server()
+            .at("/org/freedesktop/portal/desktop", ArchExplorerPortalBackend)
+            .await
+            .map_err(|e| format!("Portal object export failed: {}", e))?;
+
+        conn.request_name("org.freedesktop.impl.portal.desktop.arch-explorer")
+            .await
+            .map_err(|e| format!("Portal bus name request failed: {}", e))?;
+
+        log::info!("Arch Explorer XDG Desktop FileChooser Portal listening on D-Bus");
+        std::future::pending::<()>().await;
+        Ok(())
+    })
+}
+
+pub fn portal_install_status() -> (bool, bool, bool) {
+    let sys_portal = std::path::Path::new("/usr/share/xdg-desktop-portal/portals/arch-explorer.portal").exists();
+    let dbus_svc = std::path::Path::new("/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.arch-explorer.service").exists()
+        || dirs::data_dir()
+            .map(|d| d.join("dbus-1/services/org.freedesktop.impl.portal.desktop.arch-explorer.service").exists())
+            .unwrap_or(false);
+    let conf = dirs::config_dir()
+        .map(|c| {
+            let p = c.join("xdg-desktop-portal/hyprland-portals.conf");
+            std::fs::read_to_string(p).map(|s| s.contains("arch-explorer")).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    (sys_portal, dbus_svc, conf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_filter_matching_and_file_uri() {
+        let args: Vec<String> = vec![
+            "arch-explorer",
+            "--file-chooser",
+            "--multiple",
+            "--title",
+            "Ek Seç",
+            "--accept",
+            "Yükle",
+            "--dir",
+            "/tmp",
+            "--current-name",
+            "rapor.png",
+            "--filter",
+            "Görseller|*.png;*.jpg",
+            "--filter",
+            "Rust|*.rs",
+            "--result-file",
+            "/tmp/chooser_res.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let spec = parse_file_chooser_cli(&args).expect("spec should parse");
+        assert_eq!(spec.mode, FileChooserMode::OpenFile);
+        assert!(spec.multiple);
+        assert_eq!(spec.title, "Ek Seç");
+        assert_eq!(spec.accept_label, "Yükle");
+        assert_eq!(spec.current_folder, "/tmp");
+        assert_eq!(spec.current_name, "rapor.png");
+        assert_eq!(spec.filters.len(), 2);
+        assert_eq!(spec.filters[0].patterns, vec!["*.png", "*.jpg"]);
+        assert_eq!(spec.result_file.as_deref(), Some("/tmp/chooser_res.json"));
+
+        let st = FileChooserState::from_spec(spec);
+        let mk_entry = |name: &str, is_dir: bool, mime: &str| crate::backend::fs_ops::FileEntry {
+            name: name.into(),
+            path: format!("/tmp/{}", name),
+            is_dir,
+            is_symlink: false,
+            size: 10,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: String::new(),
+            mime_type: mime.into(),
+            extension: String::new(),
+            hidden: false,
+            is_executable: false,
+        };
+        assert!(st.entry_visible(&mk_entry("alt_klasor", true, "inode/directory")));
+        assert!(st.entry_visible(&mk_entry("FOTO.PNG", false, "image/png")));
+        assert!(!st.entry_visible(&mk_entry("notes.txt", false, "text/plain")));
+
+        assert_eq!(
+            path_to_file_uri("/home/aiuser/arch-explorer(euguine)/dosya adı.rs"),
+            "file:///home/aiuser/arch-explorer%28euguine%29/dosya%20ad%C4%B1.rs"
+        );
+    }
+}

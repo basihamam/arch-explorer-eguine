@@ -3548,6 +3548,16 @@ pub fn open_entry(state: &mut AppState, entry: &FileEntry) {
     let is_adb_folder = entry.path.starts_with("adb://") && (entry.is_symlink || entry.extension.is_empty());
     if entry.is_dir || is_adb_folder {
         state.navigate(entry.path.clone());
+    } else if let Some(ref mut fc) = state.file_chooser {
+        match fc.spec.mode {
+            crate::portal::FileChooserMode::SelectFolder => {}
+            crate::portal::FileChooserMode::SaveFile | crate::portal::FileChooserMode::SaveFiles => {
+                fc.filename_input = entry.name.clone();
+            }
+            crate::portal::FileChooserMode::OpenFile => {
+                fc.accepted_paths = vec![entry.path.clone()];
+            }
+        }
     } else {
         let ext = entry.extension.to_lowercase();
         let is_video = matches!(ext.as_str(), "mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts");
@@ -3827,9 +3837,10 @@ fn truncate_name(name: &str, max_chars: usize) -> String {
 struct HoverTimerState {
     last_path: String,
     start_time: std::time::Instant,
+    last_seen_frame: u64,
 }
 
-fn attach_delayed_hover_tooltip(
+pub(crate) fn attach_delayed_hover_tooltip(
     resp: &egui::Response,
     ui: &mut Ui,
     t: &AexTheme,
@@ -3840,9 +3851,21 @@ fn attach_delayed_hover_tooltip(
 
     // İmleç basılı tutuluyor veya tıklanıyorken gizle; seçili öğe üzerinde beklendiğinde de bilgi kutusu gösterilsin!
     let _ = is_sel;
+    let frame_nr = ui.ctx().cumulative_pass_nr();
     let any_click = ui.ctx().input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked() || i.pointer.primary_down());
-    if !resp.hovered() || any_click {
+    if any_click {
         ui.ctx().data_mut(|d| d.remove::<HoverTimerState>(timer_id));
+        return;
+    }
+    if !resp.hovered() {
+        // Diğer öğelerin çizimi aktif öğenin zamanlayıcısını sıfırlamamalı!
+        ui.ctx().data_mut(|d| {
+            if let Some(st) = d.get_temp::<HoverTimerState>(timer_id) {
+                if st.last_path == entry.path || st.last_seen_frame + 2 < frame_nr {
+                    d.remove::<HoverTimerState>(timer_id);
+                }
+            }
+        });
         return;
     }
 
@@ -3852,14 +3875,16 @@ fn attach_delayed_hover_tooltip(
         let state = d.get_temp_mut_or_insert_with(timer_id, || HoverTimerState {
             last_path: entry.path.clone(),
             start_time: now,
+            last_seen_frame: frame_nr,
         });
+        state.last_seen_frame = frame_nr;
 
         if state.last_path != entry.path {
             state.last_path = entry.path.clone();
             state.start_time = now;
             false
         } else {
-            state.start_time.elapsed() >= std::time::Duration::from_millis(500)
+            state.start_time.elapsed() >= std::time::Duration::from_millis(450)
         }
     });
 
@@ -3868,8 +3893,7 @@ fn attach_delayed_hover_tooltip(
             render_entry_hover_tooltip(ui, t, entry);
         });
     } else {
-        // Request repaint so that once the 750ms passes, the tooltip shows up smoothly
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(90));
     }
 }
 

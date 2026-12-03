@@ -607,6 +607,25 @@ fn tab_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Them
 
     ui.add_space(sp.xs);
     ui.horizontal(|ui| {
+        ui.label(RichText::new("Yer İmleri Görünümü:").color(c.text_secondary()).size(t.typography.size_sm));
+        ui.add_space(sp.sm);
+        if ui.radio(!state.perf_settings.windows_style_bookmarks,
+            RichText::new("Modern (Mevcut)").color(c.text_secondary()).size(t.typography.size_sm)).clicked()
+        {
+            state.perf_settings.windows_style_bookmarks = false;
+            state.save_perf_settings();
+        }
+        ui.add_space(sp.sm);
+        if ui.radio(state.perf_settings.windows_style_bookmarks,
+            RichText::new("Windows Tarzı (Hızlı Erişim Ağacı)").color(c.text_secondary()).size(t.typography.size_sm)).clicked()
+        {
+            state.perf_settings.windows_style_bookmarks = true;
+            state.save_perf_settings();
+        }
+    });
+
+    ui.add_space(sp.xs);
+    ui.horizontal(|ui| {
         ui.label(RichText::new("Sidebar width").color(c.text_secondary()).size(t.typography.size_sm));
         ui.add_space(sp.md);
         let mut w = engine.active.layout.sidebar_width;
@@ -885,6 +904,73 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             });
             state.notify.info("Önizleme ve doku bellek havuzu boşaltıldı".into());
         }
+    });
+
+    ui.add_space(sp.md);
+    section(ui, t, "SİSTEM DOSYA SEÇİCİ PORTALI (FIREFOX / TARAYICILAR)");
+    ui.add_space(sp.sm);
+    egui::Frame {
+        fill: c.bg_surface0(),
+        rounding: Rounding::same(t.shape.radius_md),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        inner_margin: Margin::same(10.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        let (has_portal, has_dbus, has_conf) = crate::portal::portal_install_status();
+        let all_ok = has_portal && has_dbus && has_conf;
+        let status_txt = if all_ok {
+            "Aktif: XDG Desktop Portal ve Hyprland portal yapılandırması kurulu."
+        } else {
+            "Tarayıcı / uygulama dosya seçicilerinin Nemo yerine Arch Explorer açması için sistem portalı kurulumu gerekli."
+        };
+        let status_col = if all_ok { c.success() } else { c.warning() };
+        ui.label(RichText::new(status_txt).color(status_col).size(t.typography.size_xs).strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Durum: arch-explorer.portal [{}]  |  D-Bus servisi [{}]  |  hyprland-portals.conf [{}]",
+                if has_portal { "OK" } else { "Eksik" },
+                if has_dbus { "OK" } else { "Eksik" },
+                if has_conf { "OK" } else { "Eksik" },
+            ))
+            .color(c.text_hint())
+            .size(10.5),
+        );
+        ui.add_space(sp.sm);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Dosya Seçici Penceresini Test Et").size(t.typography.size_xs),
+                    )
+                    .fill(c.bg_surface1())
+                    .stroke(Stroke::new(1.0_f32, c.accent())),
+                )
+                .clicked()
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let dir = state.nav.current_path.clone();
+                    let _ = std::process::Command::new(exe)
+                        .args(["--file-chooser", "--title", "Arch Explorer — Test Seçici", "--dir", &dir])
+                        .spawn();
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Portal Kurulum Komutunu Kopyala").size(t.typography.size_xs),
+                    )
+                    .fill(c.bg_surface1())
+                    .stroke(Stroke::new(1.0_f32, c.border())),
+                )
+                .clicked()
+            {
+                let cmd = "bash \"/home/aiuser/arch-explorer(euguine)/scripts/install_portal.sh\"";
+                ui.ctx().copy_text(cmd.to_string());
+                state.notify.info("Kurulum komutu panoya kopyalandı".into());
+            }
+        });
     });
 
     ui.add_space(sp.md);
