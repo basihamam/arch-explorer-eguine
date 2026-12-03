@@ -440,19 +440,6 @@ fn format_search_parent_path(entry_path: &str) -> Option<String> {
     if s.is_empty() {
         return Some("/".to_string());
     }
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy();
-        let home_trimmed = home_str.trim_end_matches('/');
-        if !home_trimmed.is_empty() {
-            if let Some(rest) = s.strip_prefix(home_trimmed) {
-                if rest.is_empty() {
-                    return Some("~".to_string());
-                } else if rest.starts_with('/') {
-                    return Some(format!("~{}", rest));
-                }
-            }
-        }
-    }
     Some(s.into_owned())
 }
 
@@ -467,11 +454,9 @@ fn truncate_path_middle(ui: &Ui, path: &str, font_id: &FontId, max_width: f32) -
     if chars.len() <= 6 {
         return truncate_to_width(ui, path, font_id, max_width);
     }
-    let head: String = if path.starts_with("~/") {
-        "~/".to_string()
-    } else if path.starts_with('/') {
+    let head: String = if path.starts_with('/') {
         let second_slash = path[1..].find('/').map(|i| i + 2);
-        second_slash.map(|end| path[..end.min(10)].to_string()).unwrap_or_else(|| "/".to_string())
+        second_slash.map(|end| path[..end.min(12)].to_string()).unwrap_or_else(|| "/".to_string())
     } else {
         String::new()
     };
@@ -1714,7 +1699,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
     let sp = &t.spacing;
     let s  = &t.shape;
 
-    let is_searching = state.search.active;
+    let is_searching = state.search.active && state.search.recursive;
     let base_row_h = (t.layout.item_height * state.view_scale).clamp(18.0, 80.0);
     let row_h = if is_searching { base_row_h.max(38.0) } else { base_row_h };
     let show_thumb = row_h >= 28.0;
@@ -1737,10 +1722,18 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 initial_layout
             };
 
-            // Column headers sticky inside scroll area
-            let head_rect = list_headers_with_layout(ui, t, state, &layout, pane_tag);
-
+            // Column headers: sticky translucent overlay inside scroll area when enabled
+            let sticky_headers = state.perf_settings.sticky_list_headers;
             let bg_rect = ui.clip_rect();
+            let head_rect = if sticky_headers {
+                let (alloc_head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
+                Rect::from_min_size(
+                    Pos2::new(alloc_head_rect.min.x, bg_rect.min.y),
+                    Vec2::new(layout.total_w, 26.0),
+                )
+            } else {
+                list_headers_with_layout(ui, t, state, &layout, pane_tag)
+            };
             let ptr_clicked  = ui.ctx().input(|i| i.pointer.primary_clicked());
             let ptr_sec      = ui.ctx().input(|i| i.pointer.secondary_clicked());
             let ptr_pos      = ui.ctx().input(|i| i.pointer.interact_pos());
@@ -2157,10 +2150,13 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let click_pos = resp.interact_pointer_pos()
                     .or_else(|| ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.press_origin()).or(i.pointer.latest_pos())));
                 let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-                let clicked_on_item = click_pos.map_or(false, |p| hit_area.contains(p));
-                let drag_originated_on_item = press_origin.map_or(false, |p| hit_area.contains(p));
+                let under_sticky_header = sticky_headers
+                    && (click_pos.map_or(false, |p| p.y <= head_rect.bottom())
+                        || press_origin.map_or(false, |o| o.y <= head_rect.bottom()));
+                let clicked_on_item = !under_sticky_header && click_pos.map_or(false, |p| hit_area.contains(p));
+                let drag_originated_on_item = !under_sticky_header && press_origin.map_or(false, |p| hit_area.contains(p));
 
-                if !state.drag.dragging && !is_renaming {
+                if !state.drag.dragging && !is_renaming && !under_sticky_header {
                     attach_delayed_hover_tooltip(&resp, ui, t, entry, is_sel);
                 }
 
@@ -2168,7 +2164,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let is_clean_tap = press_origin
                     .zip(click_pos)
                     .map_or(true, |(a, b)| a.distance(b) < 4.5);
-                if !is_renaming && !state.is_rubber_banding && is_clean_tap {
+                if !is_renaming && !state.is_rubber_banding && is_clean_tap && !under_sticky_header {
                     let mods = ui.input(|i| i.modifiers);
                     let is_ctrl = mods.ctrl || mods.command;
                     let is_shift = mods.shift;
@@ -2214,7 +2210,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     }
                 }
 
-                if resp.secondary_clicked() {
+                if resp.secondary_clicked() && !under_sticky_header {
                     let pos = ui.ctx().pointer_interact_pos()
                         .or_else(|| ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).or(i.pointer.press_origin())))
                         .unwrap_or_else(|| rect.center());
@@ -2239,11 +2235,13 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     begin_item_drag(ui, t, state, entry, Some(idx));
                 }
 
-                // Drop target handling for folders
-                let is_pointer_over = ui.ctx().pointer_interact_pos()
-                    .or_else(|| ui.ctx().pointer_hover_pos())
-                    .map(|p| rect.contains(p))
-                    .unwrap_or(false);
+                // Drop target handling for folders (arama modunda boş satır kenarına kazara bırakmayı önle)
+                let drop_hit = if state.search.active { hit_area } else { rect };
+                let is_pointer_over = !under_sticky_header
+                    && ui.ctx().pointer_interact_pos()
+                        .or_else(|| ui.ctx().pointer_hover_pos())
+                        .map(|p| drop_hit.contains(p) && p.y > head_rect.bottom())
+                        .unwrap_or(false);
                 handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
             }
 
@@ -2284,6 +2282,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 if let Some(pos) = ui.ctx().pointer_interact_pos() {
                     state.panels.context_menu = Some(ContextMenuState { x: pos.x, y: pos.y, target: None });
                 }
+            }
+            if sticky_headers {
+                let _ = render_list_headers_at(ui, t, state, &layout, pane_tag, head_rect, true);
             }
         });
 }
@@ -2336,9 +2337,35 @@ fn compute_column_drop_target<'a>(columns: &'a [ListColumnInfo], head_left: f32,
 }
 
 fn list_headers_with_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, layout: &ListTableLayout, pane_tag: &str) -> Rect {
-    let c = &t.colors;
-
     let (head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
+    render_list_headers_at(ui, t, state, layout, pane_tag, head_rect, false)
+}
+
+fn render_list_headers_at(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    layout: &ListTableLayout,
+    pane_tag: &str,
+    head_rect: Rect,
+    sticky_translucent: bool,
+) -> Rect {
+    let c = &t.colors;
+    if sticky_translucent {
+        let vis_hdr = head_rect.intersect(ui.clip_rect());
+        if vis_hdr.is_positive() {
+            let hdr_alpha = if t.effects.glass_panels {
+                (t.effects.panel_opacity * 208.0).clamp(155.0, 236.0) as u8
+            } else {
+                228
+            };
+            ui.painter().rect_filled(
+                vis_hdr,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(), hdr_alpha),
+            );
+        }
+    }
     let mut changed = false;
     let mut is_resizing_any = false;
 
@@ -2970,6 +2997,11 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
         });
 }
 
+fn drag_distance_passes(origin: Pos2, cur: Pos2, search_active: bool) -> bool {
+    let min_dist = if search_active { 12.0 } else { 10.0 };
+    (cur - origin).length() >= min_dist
+}
+
 fn should_begin_item_drag(
     ui: &Ui,
     state: &AppState,
@@ -2987,10 +3019,10 @@ fn should_begin_item_drag(
     {
         return false;
     }
-    // 1-2px yanlışlıkla titremeleri engelle: en az ~4px hareket bekle
+    // Yanlışlıkla dokunma/tıklama titremelerini engelle (arama modunda daha yüksek eşik)
     ui.ctx().input(|i| {
         if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.interact_pos().or(i.pointer.latest_pos())) {
-            (cur - orig).length() >= 4.0
+            drag_distance_passes(orig, cur, state.search.active)
         } else {
             true
         }
@@ -4420,15 +4452,31 @@ fn draw_list_metadata_columns(
     }
 }
 
-fn list_headers_readonly(
+fn list_headers_readonly_at(
     ui: &mut Ui,
     t: &AexTheme,
     layout: &ListTableLayout,
     sort_by: crate::state::SortBy,
     sort_asc: bool,
+    head_rect: Rect,
+    sticky_translucent: bool,
 ) -> Rect {
     let c = &t.colors;
-    let (head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
+    if sticky_translucent {
+        let vis_hdr = head_rect.intersect(ui.clip_rect());
+        if vis_hdr.is_positive() {
+            let hdr_alpha = if t.effects.glass_panels {
+                (t.effects.panel_opacity * 208.0).clamp(155.0, 236.0) as u8
+            } else {
+                228
+            };
+            ui.painter().rect_filled(
+                vis_hdr,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(), hdr_alpha),
+            );
+        }
+    }
 
     let name_header_rect = Rect::from_min_max(
         Pos2::new(head_rect.min.x + layout.name_x_start, head_rect.min.y),
@@ -4498,7 +4546,7 @@ pub fn render_snapshot_tagged(
     pane_tag: &str,
 ) {
     let default_cols = crate::state::ListViewColumns::default();
-    render_snapshot_styled(ui, t, snap, pane_tag, &default_cols, true);
+    render_snapshot_styled(ui, t, snap, pane_tag, &default_cols, true, true);
 }
 
 /// Pasif (odakta olmayan) Dual Pane panelini aktif panelle BİREBİR aynı ızgara/liste/kompakt
@@ -4510,6 +4558,7 @@ pub fn render_snapshot_styled(
     pane_tag: &str,
     list_columns: &crate::state::ListViewColumns,
     animate_gifs: bool,
+    sticky_headers: bool,
 ) {
     ui.ctx().data_mut(|d| {
         d.insert_temp(egui::Id::new("perf_animate_grid_gifs"), animate_gifs);
@@ -4869,7 +4918,7 @@ pub fn render_snapshot_styled(
                     });
             }
             ViewMode::List | ViewMode::Columns => {
-                let is_searching = snap.search.active;
+                let is_searching = snap.search.active && snap.search.recursive;
                 let base_row_h = (t.layout.item_height * snap.view_scale).clamp(18.0, 80.0);
                 let row_h = if is_searching { base_row_h.max(38.0) } else { base_row_h };
                 let show_thumb = row_h >= 28.0;
@@ -4890,9 +4939,16 @@ pub fn render_snapshot_styled(
                             initial_layout
                         };
 
-                        let _head_rect = list_headers_readonly(ui, t, &layout, snap.dir.sort_by, snap.dir.sort_asc);
-
                         let bg_rect = ui.clip_rect();
+                        let (alloc_head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
+                        let sticky_head_rect = Rect::from_min_size(
+                            Pos2::new(alloc_head_rect.min.x, bg_rect.min.y),
+                            Vec2::new(layout.total_w, 26.0),
+                        );
+                        if !sticky_headers {
+                            let _ = list_headers_readonly_at(ui, t, &layout, snap.dir.sort_by, snap.dir.sort_asc, alloc_head_rect, false);
+                        }
+
                         let list_top_y = ui.cursor().min.y;
                         let view_top = (bg_rect.min.y - list_top_y).max(0.0);
                         let view_bottom = (bg_rect.max.y - list_top_y).max(0.0);
@@ -4966,6 +5022,9 @@ pub fn render_snapshot_styled(
                         let bottom_spacer = (total_count.saturating_sub(end_idx)) as f32 * row_h;
                         if bottom_spacer > 0.0 { ui.add_space(bottom_spacer); }
                         ui.add_space(60.0);
+                        if sticky_headers {
+                            let _ = list_headers_readonly_at(ui, t, &layout, snap.dir.sort_by, snap.dir.sort_asc, sticky_head_rect, true);
+                        }
                     });
             }
         }
@@ -5578,6 +5637,25 @@ mod tests {
         let icon_font = 32.0_f32;
         let icon_font_id = FontId::new(icon_font, FontFamily::Proportional);
         assert_eq!(icon_font_id.family, FontFamily::Proportional);
+    }
+
+    #[test]
+    fn test_search_path_no_tilde_and_drag_threshold() {
+        if let Some(home) = dirs::home_dir() {
+            let p = format!("{}/Belgeler/not.txt", home.to_string_lossy());
+            let formatted = format_search_parent_path(&p).expect("parent exists");
+            assert!(!formatted.contains('~'), "search parent path must never abbreviate with ~: {}", formatted);
+            assert!(formatted.ends_with("/Belgeler"), "got {}", formatted);
+        }
+
+        let origin = Pos2::new(100.0, 100.0);
+        // Normal modda < 10px mikro kıpırdama sürükleme başlatmamalı
+        assert!(!drag_distance_passes(origin, Pos2::new(109.0, 100.0), false));
+        assert!(drag_distance_passes(origin, Pos2::new(111.0, 100.0), false));
+
+        // Arama modunda eşik >= 12px
+        assert!(!drag_distance_passes(origin, Pos2::new(111.0, 100.0), true));
+        assert!(drag_distance_passes(origin, Pos2::new(113.0, 100.0), true));
     }
 }
 

@@ -10,6 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct DuEntry {
     pub size_bytes: u64,
     pub timestamp:  u64,  // unix seconds
+    #[serde(default)]
+    pub dir_mtime_secs: u64,
+    #[serde(default)]
+    pub dir_mtime_nanos: u32,
+}
+
+fn current_dir_mtime(path: &str) -> (u64, u32) {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 fn cache_path() -> std::path::PathBuf {
@@ -210,10 +223,17 @@ pub fn resolve_dir_display(
     (None, None, false)
 }
 
-/// Önbellekten boyut döner — bellekten anında, yoksa None (ASLA UI thread'i dondurmaz!)
+/// Önbellekten boyut döner — klasör değişmediyse (`dir_mtime` eşleşiyorsa) yeniden taramadan anında verir
 pub fn get_cached_size(path: &str) -> Option<u64> {
     let cache_lock = get_mem_cache().read().ok()?;
     let entry = cache_lock.get(path)?;
+    if entry.dir_mtime_secs > 0 {
+        let (cur_secs, cur_nanos) = current_dir_mtime(path);
+        if cur_secs > 0 && cur_secs == entry.dir_mtime_secs && cur_nanos == entry.dir_mtime_nanos {
+            return Some(entry.size_bytes);
+        }
+        return None;
+    }
     let age = now_secs().saturating_sub(entry.timestamp);
     if age < stale_secs(path) {
         Some(entry.size_bytes)
@@ -373,8 +393,16 @@ pub fn compute_and_cache(path: String) -> u64 {
         raw_size
     };
 
+    let (dir_mtime_secs, dir_mtime_nanos) = current_dir_mtime(&path);
+    let du_entry = DuEntry {
+        size_bytes: size,
+        timestamp: now_secs(),
+        dir_mtime_secs,
+        dir_mtime_nanos,
+    };
+
     let mem_snapshot = if let Ok(mut mem) = get_mem_cache().write() {
-        mem.insert(path.clone(), DuEntry { size_bytes: size, timestamp: now_secs() });
+        mem.insert(path.clone(), du_entry.clone());
         Some(mem.clone())
     } else {
         None
@@ -387,7 +415,7 @@ pub fn compute_and_cache(path: String) -> u64 {
         }
     } else {
         let mut cache = load_cache();
-        cache.insert(path, DuEntry { size_bytes: size, timestamp: now_secs() });
+        cache.insert(path, du_entry);
         save_cache(&cache);
     }
     size
@@ -480,6 +508,39 @@ mod tests {
         assert_eq!(get_dir_info(&dir_str), None);
 
         // Cleanup
+        std::fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_du_cache_mtime_persistence_ignores_old_timestamp_when_unchanged() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "aex_test_du_mtime_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dir_str = temp_dir.to_string_lossy().to_string();
+        let (ms, mn) = current_dir_mtime(&dir_str);
+
+        // Old timestamp (10 hours ago) should STILL hit cache if mtime matches!
+        if let Ok(mut mem) = get_mem_cache().write() {
+            mem.insert(
+                dir_str.clone(),
+                DuEntry {
+                    size_bytes: 4242,
+                    timestamp: now_secs().saturating_sub(36_000),
+                    dir_mtime_secs: ms,
+                    dir_mtime_nanos: mn,
+                },
+            );
+        }
+        assert_eq!(get_cached_size(&dir_str), Some(4242));
+
+        // Modify mtime by adding a file -> cache must invalidate!
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(temp_dir.join("new_item.txt"), "abc").unwrap();
+        assert_eq!(get_cached_size(&dir_str), None);
+
+        invalidate(&dir_str);
         std::fs::remove_dir_all(temp_dir).ok();
     }
 }

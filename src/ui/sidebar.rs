@@ -442,6 +442,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark,
 
     // Drag-over border
     if is_drag_over {
+        state.drag.target_dir = Some(bm.path.clone());
         ui.painter().rect_stroke(item_rect, Rounding::same(s.radius_sm), Stroke::new(1.5_f32, c.accent()));
     }
 
@@ -740,6 +741,9 @@ fn device_sidebar_item(
         .unwrap_or(false);
 
     if dev.is_mounted && state.drag.dragging && pointer_over_dev {
+        if let Some(ref mp) = dev.mount_point {
+            state.drag.target_dir = Some(mp.clone());
+        }
         ui.painter().rect_filled(rect, Rounding::same(s.radius_sm),
             Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 40));
         ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.5, c.accent()));
@@ -919,6 +923,7 @@ fn adb_sidebar_item(
         .unwrap_or(false);
 
     if adb_dev.is_authorized && state.drag.dragging && pointer_over_adb {
+        state.drag.target_dir = Some(target_path.clone());
         ui.painter().rect_filled(rect, Rounding::same(s.radius_sm),
             Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 40));
         ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.5, c.accent()));
@@ -965,6 +970,9 @@ fn quick_item(
     let is_drag_over = is_dragging && drop_target.is_some() && pointer_over_quick && !is_self_dragged;
 
     if is_drag_over {
+        if let Some(ref target) = drop_target {
+            state.drag.target_dir = Some(target.clone());
+        }
         ui.painter().rect_filled(
             rect,
             Rounding::same(s.radius_sm),

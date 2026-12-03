@@ -208,7 +208,7 @@ fn tab_btn(ui: &mut Ui, t: &AexTheme, label: &str, tab: SettingsTab, active: &mu
 
 // ── Appearance Tab ────────────────────────────────────────────────────────────
 
-fn tab_appearance(ui: &mut Ui, t: &AexTheme, _state: &mut AppState, engine: &mut ThemeEngine) {
+fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
     let c  = &t.colors;
     let sp = &t.spacing;
     let s  = &t.shape;
@@ -320,6 +320,85 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, _state: &mut AppState, engine: &mut
             ui.add_space(sp.xs);
         }
     });
+
+    ui.add_space(sp.md);
+    section(ui, t, "BOYUTLANDIRMA & ÖLÇEKLEME");
+    ui.add_space(sp.xs);
+    {
+        let mut scale_changed = false;
+        let mut save_scale_after = false;
+
+        let sliders: [(&str, &mut f32, std::ops::RangeInclusive<f32>); 4] = [
+            ("Genel Arayüz Ölçeği", &mut state.perf_settings.ui_scale, 0.75..=1.50),
+            ("Yazı Boyutu Çarpanı", &mut state.perf_settings.font_scale, 0.80..=1.40),
+            ("İkon & Simge Boyutu", &mut state.perf_settings.icon_scale, 0.80..=1.50),
+            ("Sağ Tık Menüsü Boyutu", &mut state.perf_settings.context_menu_scale, 0.75..=1.35),
+        ];
+        for (lbl, val, range) in sliders {
+            ui.horizontal(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(RichText::new(lbl).color(c.text_secondary()).size(t.typography.size_sm));
+                let r = ui.add(
+                    egui::Slider::new(val, range)
+                        .step_by(0.05)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                if r.changed() {
+                    scale_changed = true;
+                    if !r.dragged() {
+                        save_scale_after = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    save_scale_after = true;
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.set_min_width(180.0);
+            ui.label(RichText::new("Dosya Görünüm Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+            let mut vs = state.view_scale;
+            let r = ui.add(
+                egui::Slider::new(&mut vs, 0.60..=2.00)
+                    .step_by(0.05)
+                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+            );
+            if r.changed() {
+                state.set_view_scale_for_current_dir(vs);
+            }
+        });
+
+        ui.add_space(sp.xs);
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Ölçekleri %100'e Sıfırla").size(t.typography.size_xs).color(c.text_secondary()))
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            state.perf_settings.ui_scale = 1.0;
+            state.perf_settings.font_scale = 1.0;
+            state.perf_settings.icon_scale = 1.0;
+            state.perf_settings.context_menu_scale = 1.0;
+            state.set_view_scale_for_current_dir(1.0);
+            ui.ctx().set_zoom_factor(1.0);
+            scale_changed = true;
+            save_scale_after = true;
+        }
+
+        if scale_changed {
+            let scaled = state.perf_settings.apply_scales_to_theme(&engine.active);
+            ui.ctx().set_zoom_factor(state.perf_settings.ui_scale.clamp(0.75, 1.50));
+            ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&scaled));
+            ui.ctx().request_repaint();
+        }
+        if save_scale_after {
+            state.save_perf_settings();
+        }
+    }
 
     ui.add_space(sp.md);
     section(ui, t, "EFFECTS & TRANSPARENCY");
@@ -570,6 +649,13 @@ fn tab_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Them
     section(ui, t, "LIST VIEW COLUMNS");
     ui.add_space(sp.sm);
 
+    let mut sticky_hdrs = state.perf_settings.sticky_list_headers;
+    if ui.checkbox(&mut sticky_hdrs, RichText::new("Liste görünümünde sütun başlıklarını yukarıda şeffaf sabitle").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.sticky_list_headers = sticky_hdrs;
+        state.save_perf_settings();
+    }
+    ui.add_space(sp.xs);
+
     let mut cols_changed = false;
     ui.label(RichText::new("Liste görünümünde görüntülenecek sütunlar:").color(c.text_hint()).size(t.typography.size_xs));
     ui.add_space(sp.xs);
@@ -764,6 +850,15 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
         state.save_perf_settings();
     }
     ui.label(RichText::new("Açıkken imleç pencereden çıktığında animasyonlar durur; kapalıyken aynı çalışma alanında çalışmayı sürdürür, yalnızca başka çalışma alanına geçince durur")
+        .color(c.text_disabled()).size(t.typography.size_xs).italics());
+
+    ui.add_space(sp.xs);
+    let mut fake_prog = state.perf_settings.fake_search_progress;
+    if ui.checkbox(&mut fake_prog, RichText::new("Yalancı Arama İlerleme Çubuğu (Windows Tarzı Çubuk)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
+        state.perf_settings.fake_search_progress = fake_prog;
+        state.save_perf_settings();
+    }
+    ui.label(RichText::new("Açıkken durum çubuğunun üstünde Windows Gezgini gibi akıcı arama animasyonu ilerler; kapalıyken taranan gerçek dosya sayısına göre ilerler")
         .color(c.text_disabled()).size(t.typography.size_xs).italics());
 
     ui.add_space(sp.xs);
@@ -972,6 +1067,7 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             state.always_root = false;
             state.perf_settings = crate::state::PerfSettings::default();
             state.list_columns = crate::state::ListViewColumns::default();
+            ui.ctx().set_zoom_factor(1.0);
 
             // Sekmeleri ana dizine sıfırla
             let default_home = dirs::home_dir()

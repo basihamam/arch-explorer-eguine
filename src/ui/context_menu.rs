@@ -29,7 +29,8 @@ pub fn render(
     let ih = t.context_menu.item_height;
 
     let screen  = ctx.screen_rect();
-    let menu_w  = 230.0_f32;
+    let cm_scale = (ih / 28.0).clamp(0.75, 1.40);
+    let menu_w  = (230.0_f32 * cm_scale).clamp(175.0, 320.0);
 
     // item sayısına göre yükseklik
     let item_count = if cm.target.is_some() { 22.0 } else { 7.5 };
@@ -892,10 +893,11 @@ fn ctx_item_arrow(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str) -> Res
             FontId::new(t.icons.size_sm, FontFamily::Monospace), c.text_secondary(),
         );
         let lx = t.spacing.md + 20.0;
+        let lbl_sz = (t.typography.size_sm * (h / 28.0).clamp(0.75, 1.35)).clamp(9.5, 19.0);
         ui.painter().text(
             rect.min + Vec2::new(lx, h / 2.0),
             Align2::LEFT_CENTER, label,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional), c.text_secondary(),
+            FontId::new(lbl_sz, FontFamily::Proportional), c.text_secondary(),
         );
         // Arrow ▶
         ui.painter().text(
@@ -971,18 +973,21 @@ fn ctx_item_colored(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shor
                 FontId::new(t.icons.size_sm, FontFamily::Monospace), color,
             );
         }
+        let cm_scale = (h / 28.0).clamp(0.75, 1.35);
+        let lbl_sz = (t.typography.size_sm * cm_scale).clamp(9.5, 19.0);
+        let sc_sz = (t.typography.size_xs * cm_scale).clamp(8.5, 16.0);
         let lx = if t.context_menu.show_icons { t.spacing.md + 20.0 } else { t.spacing.md };
         ui.painter().text(
             rect.min + Vec2::new(lx, h / 2.0),
             Align2::LEFT_CENTER, label,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional), color,
+            FontId::new(lbl_sz, FontFamily::Proportional), color,
         );
         if t.context_menu.show_shortcuts {
             if let Some(sc) = shortcut {
                 ui.painter().text(
                     rect.max - Vec2::new(t.spacing.md, h / 2.0),
                     Align2::RIGHT_CENTER, sc,
-                    FontId::new(t.typography.size_xs, FontFamily::Monospace), c.text_hint(),
+                    FontId::new(sc_sz, FontFamily::Monospace), c.text_hint(),
                 );
             }
         }

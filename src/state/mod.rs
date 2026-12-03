@@ -322,6 +322,7 @@ pub fn save_list_columns_to_disk(cfg: &ListViewColumns) {
 // ── Performance & Memory Optimization Settings ───────────────────────────────
 
 fn default_true() -> bool { true }
+fn default_one() -> f32 { 1.0 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PerfSettings {
@@ -343,6 +344,24 @@ pub struct PerfSettings {
     /// Açıkken imleç pencereden çıktığında animasyonlar durur; kapalıyken sadece başka çalışma alanına geçince durur
     #[serde(default)]
     pub pause_when_unfocused: bool,
+    /// Açıkken durum çubuğunda Windows tarzı adaptif/akıcı arama ilerleme çubuğu gösterilir; kapalıyken taranan gerçek dosya oranına göre ilerler
+    #[serde(default = "default_true")]
+    pub fake_search_progress: bool,
+    /// Liste görünümünde sütun başlıkları kaydırma sırasında yukarıda şeffaf biçimde sabit kalır
+    #[serde(default = "default_true")]
+    pub sticky_list_headers: bool,
+    /// Genel arayüz ölçeği (0.75..=1.50)
+    #[serde(default = "default_one")]
+    pub ui_scale: f32,
+    /// Yazı boyutu çarpanı (0.80..=1.40)
+    #[serde(default = "default_one")]
+    pub font_scale: f32,
+    /// İkon & simge boyutu çarpanı (0.80..=1.50)
+    #[serde(default = "default_one")]
+    pub icon_scale: f32,
+    /// Sağ tık bağlam menü boyutu çarpanı (0.75..=1.35)
+    #[serde(default = "default_one")]
+    pub context_menu_scale: f32,
 }
 
 impl Default for PerfSettings {
@@ -355,7 +374,40 @@ impl Default for PerfSettings {
             show_system_disks: true,
             show_all_disks: false,
             pause_when_unfocused: false,
+            fake_search_progress: true,
+            sticky_list_headers: true,
+            ui_scale: 1.0,
+            font_scale: 1.0,
+            icon_scale: 1.0,
+            context_menu_scale: 1.0,
         }
+    }
+}
+
+impl PerfSettings {
+    pub fn apply_scales_to_theme(&self, base: &crate::theme::types::AexTheme) -> crate::theme::types::AexTheme {
+        let mut out = base.clone();
+        let fs = self.font_scale.clamp(0.80, 1.40);
+        let is = self.icon_scale.clamp(0.80, 1.50);
+        let cs = self.context_menu_scale.clamp(0.75, 1.35);
+
+        if (fs - 1.0).abs() > 0.005 {
+            out.typography.size_xs   = (out.typography.size_xs * fs).clamp(8.5, 18.0);
+            out.typography.size_sm   = (out.typography.size_sm * fs).clamp(9.5, 20.0);
+            out.typography.size_base = (out.typography.size_base * fs).clamp(10.5, 22.0);
+            out.typography.size_lg   = (out.typography.size_lg * fs).clamp(12.0, 26.0);
+            out.typography.size_xl   = (out.typography.size_xl * fs).clamp(14.0, 32.0);
+            out.typography.size_2xl  = (out.typography.size_2xl * fs).clamp(16.0, 38.0);
+        }
+        if (is - 1.0).abs() > 0.005 {
+            out.icons.size_sm = (out.icons.size_sm * is).clamp(10.0, 24.0);
+            out.icons.size_md = (out.icons.size_md * is).clamp(12.0, 28.0);
+            out.icons.size_lg = (out.icons.size_lg * is).clamp(14.0, 36.0);
+        }
+        if (cs - 1.0).abs() > 0.005 {
+            out.context_menu.item_height = (out.context_menu.item_height * cs).clamp(19.0, 42.0);
+        }
+        out
     }
 }
 
@@ -1206,6 +1258,15 @@ pub struct SearchState {
     pub case_sensitive: bool,
     pub search_in_path: bool,
     pub type_filter: crate::backend::fs_ops::SearchTypeFilter,
+    pub generation: u64,
+    pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub started_at: Option<Instant>,
+    pub last_match_at: Option<Instant>,
+    pub finished_at: Option<Instant>,
+    pub matched_count: usize,
+    pub scanned_count: usize,
+    pub estimated_total: usize,
+    pub visual_progress: f32,
 }
 
 impl SearchState {
@@ -1224,7 +1285,38 @@ impl SearchState {
             case_sensitive: false,
             search_in_path: false,
             type_filter: crate::backend::fs_ops::SearchTypeFilter::All,
+            generation: 0,
+            cancel_token: None,
+            started_at: None,
+            last_match_at: None,
+            finished_at: None,
+            matched_count: 0,
+            scanned_count: 0,
+            estimated_total: 0,
+            visual_progress: 0.0,
         }
+    }
+
+    pub fn cancel_bg_search(&mut self) {
+        if let Some(tok) = self.cancel_token.take() {
+            tok.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn begin_bg_search(&mut self) -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel_bg_search();
+        self.generation = self.generation.wrapping_add(1);
+        let tok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancel_token = Some(tok.clone());
+        let now = Instant::now();
+        self.started_at = Some(now);
+        self.last_match_at = None;
+        self.finished_at = None;
+        self.matched_count = 0;
+        self.scanned_count = 0;
+        self.estimated_total = 200;
+        self.visual_progress = 0.05;
+        (self.generation, tok)
     }
 
     pub fn options(&self) -> crate::backend::fs_ops::SearchOptions {
@@ -1249,6 +1341,8 @@ impl SearchState {
     }
 
     pub fn clear(&mut self) {
+        self.cancel_bg_search();
+        self.generation = self.generation.wrapping_add(1);
         self.active = false;
         self.query.clear();
         self.is_focused = false;
@@ -1258,6 +1352,13 @@ impl SearchState {
         self.filters_open = false;
         self.quick_filter_bar = false;
         self.type_filter = crate::backend::fs_ops::SearchTypeFilter::All;
+        self.started_at = None;
+        self.last_match_at = None;
+        self.finished_at = None;
+        self.matched_count = 0;
+        self.scanned_count = 0;
+        self.estimated_total = 0;
+        self.visual_progress = 0.0;
     }
 }
 
@@ -2674,6 +2775,7 @@ impl AppState {
         }
 
         // ── Yeni tab'a geç ────────────────────────────────────────────────
+        self.search.cancel_bg_search();
         self.tabs.switch_to(idx);
         self.tab_just_switched = true;
 
@@ -2758,6 +2860,7 @@ impl AppState {
         }
 
         // 2. Yeni tab'ı ekle ve ona geç
+        self.search.cancel_bg_search();
         self.tabs.new_tab(path.clone());
         let new_idx = self.tabs.active_idx;
         self.tabs.switch_to(new_idx);

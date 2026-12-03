@@ -1826,18 +1826,52 @@ pub fn search_files(
     search_files_with_options(root, query, SearchOptions::default(), max_results)
 }
 
+#[derive(Debug, Clone)]
+pub struct SearchStreamUpdate {
+    pub results: Vec<FileEntry>,
+    pub scanned: usize,
+    pub estimated_total: usize,
+    pub done: bool,
+}
+
 pub fn search_files_with_options(
     root: String,
     query: String,
     opts: SearchOptions,
     max_results: Option<usize>,
 ) -> Vec<FileEntry> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut final_res = Vec::new();
+    search_files_streaming(root, query, opts, max_results, &cancel, |upd| {
+        if upd.done {
+            final_res = upd.results;
+        }
+    });
+    final_res
+}
+
+pub fn search_files_streaming<F>(
+    root: String,
+    query: String,
+    opts: SearchOptions,
+    max_results: Option<usize>,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_update: F,
+) where
+    F: FnMut(SearchStreamUpdate),
+{
     let limit = max_results.unwrap_or(500).max(1);
     let q_raw = query.trim();
     let q_cmp = if opts.case_sensitive { q_raw.to_string() } else { q_raw.to_lowercase() };
     let match_all = q_cmp.is_empty() || q_cmp == "*";
     if match_all && opts.type_filter == SearchTypeFilter::All {
-        return Vec::new();
+        on_update(SearchStreamUpdate {
+            results: Vec::new(),
+            scanned: 0,
+            estimated_total: 1,
+            done: true,
+        });
+        return;
     }
 
     let root_in_trash = is_trash_path_str(&root) || root.starts_with("trash:");
@@ -1855,8 +1889,34 @@ pub fn search_files_with_options(
     let max_depth = if opts.recursive { opts.max_depth.max(1) } else { 1 };
     let scan_budget = (limit * 10).max(2000);
 
+    // İlk düzey öğe sayısından hızlı yaklaşık toplam tahmini
+    let top_hint = std::fs::read_dir(&actual_root)
+        .map(|rd| rd.count())
+        .unwrap_or(16)
+        .max(12);
+    let mut estimated_total = if opts.recursive { top_hint.saturating_mul(22).max(160) } else { top_hint };
+
     // (priority_score, depth, is_dir_rank, lowercase_name, path)
     let mut ranked: Vec<(u8, usize, u8, String, std::path::PathBuf)> = Vec::new();
+    let mut scanned: usize = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut last_emitted_len: usize = 0;
+    let mut first_batch_sent = false;
+
+    let build_snapshot = |items: &[(u8, usize, u8, String, std::path::PathBuf)]| -> Vec<FileEntry> {
+        let mut sorted = items.to_vec();
+        sorted.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        sorted
+            .into_iter()
+            .take(limit)
+            .filter_map(|(_, _, _, _, p)| build_entry(&p))
+            .collect()
+    };
 
     let walker = WalkDir::new(&actual_root)
         .max_depth(max_depth)
@@ -1874,7 +1934,6 @@ pub fn search_files_with_options(
             if !opts.include_hidden && !root_in_hidden && name.starts_with('.') {
                 return false;
             }
-            // Skip heavy noisy build/vcs subtrees unless specifically inside or hidden included
             if e.file_type().is_dir() && !opts.include_hidden && matches!(name.as_ref(), "node_modules" | "__pycache__") {
                 return false;
             }
@@ -1882,9 +1941,17 @@ pub fn search_files_with_options(
         });
 
     for entry in walker.filter_map(|e| e.ok()) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if entry.depth() == 0 {
             continue;
         }
+        scanned += 1;
+        if scanned >= estimated_total.saturating_sub(24) {
+            estimated_total = (scanned as f64 * 1.45).ceil() as usize + 40;
+        }
+
         let path = entry.path();
         let name = entry.file_name().to_string_lossy();
         let is_dir = entry.file_type().is_dir();
@@ -1902,6 +1969,15 @@ pub fn search_files_with_options(
         };
 
         if !opts.type_filter.matches(is_dir, &ext_lower) {
+            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                last_emit = std::time::Instant::now();
+                on_update(SearchStreamUpdate {
+                    results: Vec::new(),
+                    scanned,
+                    estimated_total,
+                    done: false,
+                });
+            }
             continue;
         }
 
@@ -1924,6 +2000,15 @@ pub fn search_files_with_options(
         } else if opts.search_in_path && rel_path_cmp.contains(&q_cmp) {
             3
         } else {
+            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                last_emit = std::time::Instant::now();
+                on_update(SearchStreamUpdate {
+                    results: Vec::new(),
+                    scanned,
+                    estimated_total,
+                    done: false,
+                });
+            }
             continue;
         };
 
@@ -1935,23 +2020,38 @@ pub fn search_files_with_options(
             path.to_path_buf(),
         ));
 
+        let should_flush_first = !first_batch_sent && ranked.len() >= 16;
+        let should_flush_more = ranked.len() > last_emitted_len
+            && (ranked.len() - last_emitted_len >= 40
+                || last_emit.elapsed() >= std::time::Duration::from_millis(150));
+
+        if should_flush_first || should_flush_more {
+            first_batch_sent = true;
+            last_emitted_len = ranked.len();
+            last_emit = std::time::Instant::now();
+            on_update(SearchStreamUpdate {
+                results: build_snapshot(&ranked),
+                scanned,
+                estimated_total,
+                done: false,
+            });
+        }
+
         if ranked.len() >= scan_budget {
             break;
         }
     }
 
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
 
-    ranked
-        .into_iter()
-        .take(limit)
-        .filter_map(|(_, _, _, _, p)| build_entry(&p))
-        .collect()
+    on_update(SearchStreamUpdate {
+        results: build_snapshot(&ranked),
+        scanned,
+        estimated_total: scanned.max(1),
+        done: true,
+    });
 }
 
 // ---- Bookmark CRUD ----
@@ -2237,6 +2337,62 @@ mod tests {
         assert!(Path::new(&f3).exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_search_files_streaming_and_cancellation() {
+        use std::sync::atomic::AtomicBool;
+        let tmp_root = "/tmp/arch_exp_stream_search_test";
+        let sub = format!("{}/nested", tmp_root);
+        let _ = fs::remove_dir_all(tmp_root);
+        fs::create_dir_all(&sub).unwrap();
+        for i in 0..25 {
+            let dir = if i % 2 == 0 { tmp_root } else { &sub };
+            fs::write(format!("{}/lordblue_item_{:02}.txt", dir, i), "x").unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut updates: Vec<SearchStreamUpdate> = Vec::new();
+        let opts = SearchOptions {
+            recursive: true,
+            ..Default::default()
+        };
+        search_files_streaming(
+            tmp_root.to_string(),
+            "lordblue".to_string(),
+            opts.clone(),
+            None,
+            &cancel,
+            |u| updates.push(u),
+        );
+
+        assert!(updates.len() >= 2, "expected incremental streaming update(s) before done, got {}", updates.len());
+        let first_partial = &updates[0];
+        assert!(!first_partial.done, "first streaming update should arrive before full completion");
+        assert!(!first_partial.results.is_empty());
+
+        let last = updates.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.results.len(), 25);
+        assert!(last.scanned >= 25);
+
+        // Cancellation test
+        let cancel_now = AtomicBool::new(true);
+        let mut cancelled_updates = Vec::new();
+        search_files_streaming(
+            tmp_root.to_string(),
+            "lordblue".to_string(),
+            opts,
+            None,
+            &cancel_now,
+            |u| cancelled_updates.push(u),
+        );
+        assert!(
+            cancelled_updates.last().map(|u| u.results.len()).unwrap_or(0) < 25,
+            "cancelled walk should not complete all items"
+        );
+
+        let _ = fs::remove_dir_all(tmp_root);
     }
 }
 

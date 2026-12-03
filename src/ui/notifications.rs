@@ -25,11 +25,17 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 
     for (i, notif) in state.notify.items.iter().enumerate() {
         let has_prog = notif.progress.is_some();
-        let msg_len = notif.message.chars().count();
-        let extra_lines = if msg_len > 34 { (msg_len - 34) / 28 + 1 } else { 0 };
-        let text_extra_h = extra_lines as f32 * 16.0;
-        let base_h = if has_prog { 64.0_f32 } else { 48.0_f32 };
-        let cur_toast_h = base_h + text_extra_h;
+        let msg_w = (toast_w - sp.md * 2.0 - 52.0).max(120.0);
+        let mut measure_job = egui::text::LayoutJob::simple(
+            notif.message.clone(),
+            FontId::new(t.typography.size_sm, FontFamily::Proportional),
+            c.text_primary(),
+            msg_w,
+        );
+        measure_job.wrap.break_anywhere = false;
+        let measured_h = ctx.fonts(|f| f.layout_job(measure_job)).size().y.max(18.0);
+        let base_h = if has_prog { 44.0_f32 } else { 28.0_f32 };
+        let cur_toast_h = (base_h + measured_h).max(if has_prog { 62.0 } else { 46.0 });
 
         let y = current_bottom - cur_toast_h;
         current_bottom = y - gap;
@@ -92,18 +98,26 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 
                             ui.add_space(sp.xs);
 
-                            // Mesaj metni (kapatma butonu için sağdan 24px güvenli alan bırakarak wrap)
-                            let msg_w = toast_w - sp.md * 2.0 - 52.0;
-                            ui.add_sized(
-                                [msg_w, 0.0],
-                                egui::Label::new(
-                                    RichText::new(&notif.message)
-                                        .color(Color32::from_rgba_unmultiplied(
-                                            c.text_primary().r(), c.text_primary().g(), c.text_primary().b(),
-                                            (255.0 * alpha) as u8
-                                        ))
-                                        .font(FontId::new(t.typography.size_sm, FontFamily::Proportional))
-                                ).wrap()
+                            // Mesaj metni: sola yaslı akış kullan (ui.add_sized horizontal_justify açıp harf/kelime arasını bozar)
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(msg_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_max_width(msg_w);
+                                    let mut job = egui::text::LayoutJob::simple(
+                                        notif.message.clone(),
+                                        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                                        Color32::from_rgba_unmultiplied(
+                                            c.text_primary().r(),
+                                            c.text_primary().g(),
+                                            c.text_primary().b(),
+                                            (255.0 * alpha) as u8,
+                                        ),
+                                        msg_w,
+                                    );
+                                    job.wrap.break_anywhere = false;
+                                    ui.add(egui::Label::new(job));
+                                },
                             );
                         });
 

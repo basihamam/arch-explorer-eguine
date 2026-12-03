@@ -1229,11 +1229,12 @@ fn render_single_physical_disk_card(
             );
             resp.clone().on_hover_text(tip);
             resp.context_menu(|ui| {
-                if ui.button("➕ Yeni Bölüm Oluştur…").clicked() {
+                ui.set_min_width(210.0 * (t.context_menu.item_height / 28.0).clamp(0.75, 1.35));
+                if storage_ctx_item(ui, t, "➕ Yeni Bölüm Oluştur…", t.colors.text_primary(), true).clicked() {
                     open_create_partition_modal(state, disk);
                     ui.close_menu();
                 }
-                if disk.removable && ui.button("💿 Bu USB Sürücüye ISO Yaz…").clicked() {
+                if disk.removable && storage_ctx_item(ui, t, "💿 Bu USB Sürücüye ISO Yaz…", t.colors.text_primary(), true).clicked() {
                     open_iso_writer_modal(state, String::new(), disk.device.clone());
                     ui.close_menu();
                 }
@@ -1331,6 +1332,32 @@ fn render_single_physical_disk_card(
     }
 }
 
+fn storage_ctx_item(ui: &mut Ui, t: &AexTheme, label: &str, text_col: Color32, enabled: bool) -> Response {
+    let c = &t.colors;
+    let s = &t.shape;
+    let cm_scale = (t.context_menu.item_height / 28.0).clamp(0.75, 1.35);
+    let h = (21.5 * cm_scale).clamp(16.0, 32.0);
+    let w = ui.available_width().max(160.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    if ui.is_rect_visible(rect) {
+        if enabled && resp.hovered() {
+            ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), c.bg_surface1());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fg = if enabled { text_col } else { c.text_disabled() };
+        let font_sz = (t.typography.size_xs * cm_scale).clamp(9.0, 14.5);
+        ui.painter().text(
+            Pos2::new(rect.min.x + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(font_sz, FontFamily::Proportional),
+            fg,
+        );
+    }
+    resp
+}
+
 fn render_partition_context_menu(
     ui: &mut Ui,
     t: &AexTheme,
@@ -1340,13 +1367,17 @@ fn render_partition_context_menu(
     part: &PartitionInfo,
 ) {
     let ctx = ui.ctx().clone();
+    let cm_scale = (t.context_menu.item_height / 28.0).clamp(0.75, 1.35);
+    ui.set_min_width((225.0 * cm_scale).clamp(170.0, 320.0));
+    let fg = t.colors.text_primary();
+
     if part.is_mounted() {
-        if ui.button("📂 Klasörde Aç").clicked() {
+        if storage_ctx_item(ui, t, "📂 Klasörde Aç", fg, true).clicked() {
             state.panels.close_modal_or_canvas();
             state.navigate(part.mount_point.clone());
             ui.close_menu();
         }
-        if !part.is_system && ui.button("⏏ Güvenli Ayır (Unmount)").clicked() {
+        if !part.is_system && storage_ctx_item(ui, t, "⏏ Güvenli Ayır (Unmount)", fg, true).clicked() {
             let dev_path = part.device.clone();
             let tx2 = tx.clone();
             std::thread::spawn(move || {
@@ -1360,14 +1391,14 @@ fn render_partition_context_menu(
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("📊 Bu Bölümü Analiz Et (Treemap)").clicked() {
+        if storage_ctx_item(ui, t, "📊 Bu Bölümü Analiz Et (Treemap)", fg, true).clicked() {
             state.storage_view.scope_path = part.mount_point.clone();
             state.storage_view.scope_edit_buf = part.mount_point.clone();
             state.storage_view.tab = StorageTab::Tree;
             start_tree_scan(state, ctx.clone(), tx, part.mount_point.clone());
             ui.close_menu();
         }
-        if ui.button("📑 Bu Bölümde Yinelenenleri Bul").clicked() {
+        if storage_ctx_item(ui, t, "📑 Bu Bölümde Yinelenenleri Bul", fg, true).clicked() {
             state.storage_view.scope_path = part.mount_point.clone();
             state.storage_view.scope_edit_buf = part.mount_point.clone();
             state.storage_view.tab = StorageTab::Duplicates;
@@ -1375,7 +1406,7 @@ fn render_partition_context_menu(
             ui.close_menu();
         }
     } else if !part.is_swap {
-        if ui.button("⏏ Doğrudan Bağla ve Aç").clicked() {
+        if storage_ctx_item(ui, t, "⏏ Doğrudan Bağla ve Aç", fg, true).clicked() {
             let dev = part.to_block_device();
             crate::ui::sidebar::trigger_direct_mount_and_open(state, &dev, tx);
             state.storage_view.disks_loaded_once = false;
@@ -1390,21 +1421,21 @@ fn render_partition_context_menu(
         } else {
             "⚡ Açılışta Otomatik Bağla (fstab · nofail)"
         };
-        if ui.button(lbl).clicked() {
+        if storage_ctx_item(ui, t, lbl, if is_auto { t.colors.accent() } else { fg }, true).clicked() {
             spawn_fstab_toggle(state, ctx.clone(), tx, part, !is_auto);
             ui.close_menu();
         }
     }
 
     if part.fs_type.eq_ignore_ascii_case("btrfs") && part.is_mounted() {
-        if ui.button("🌿 Btrfs Alt Birimler & Snapshotlar…").clicked() {
+        if storage_ctx_item(ui, t, "🌿 Btrfs Alt Birimler & Snapshotlar…", fg, true).clicked() {
             open_btrfs_manager(state, ctx.clone(), tx, part);
             ui.close_menu();
         }
     }
 
     ui.separator();
-    if ui.button("🩺 Dosya Sistemi Denetle (Salt-Okunur)").clicked() {
+    if storage_ctx_item(ui, t, "🩺 Dosya Sistemi Denetle (Salt-Okunur)", fg, true).clicked() {
         let d = part.device.clone();
         let fs = part.fs_type.clone();
         let mp = part.mount_point.clone();
@@ -1413,7 +1444,7 @@ fn render_partition_context_menu(
         });
         ui.close_menu();
     }
-    if ui.add_enabled(!part.is_system, Button::new("🛠 Onar (ntfsfix -d / fsck -p)")).clicked() {
+    if storage_ctx_item(ui, t, "🛠 Onar (ntfsfix -d / fsck -p)", fg, !part.is_system).clicked() {
         let d = part.device.clone();
         let fs = part.fs_type.clone();
         let mp = part.mount_point.clone();
@@ -1422,11 +1453,11 @@ fn render_partition_context_menu(
         });
         ui.close_menu();
     }
-    if ui.button("❤ SMART Sağlık & Sıcaklık Testi").clicked() {
+    if storage_ctx_item(ui, t, "❤ SMART Sağlık & Sıcaklık Testi", fg, true).clicked() {
         spawn_smart_probe(state, ctx.clone(), tx, disk.device.clone());
         ui.close_menu();
     }
-    if ui.button("🛡 Veri Kurtarma Araçları (TestDisk / PhotoRec)").clicked() {
+    if storage_ctx_item(ui, t, "🛡 Veri Kurtarma Araçları (TestDisk / PhotoRec)", fg, true).clicked() {
         let d = part.device.clone();
         let fs = part.fs_type.clone();
         let mp = part.mount_point.clone();
@@ -1436,13 +1467,13 @@ fn render_partition_context_menu(
         ui.close_menu();
     }
 
-    if disk.removable && ui.button("💿 Bu USB Sürücüye ISO Yaz…").clicked() {
+    if disk.removable && storage_ctx_item(ui, t, "💿 Bu USB Sürücüye ISO Yaz…", fg, true).clicked() {
         open_iso_writer_modal(state, String::new(), disk.device.clone());
         ui.close_menu();
     }
 
     let bdev = part.to_block_device();
-    if bdev.can_rename_label() && ui.button("✏ Bölüm Adını Değiştir (Rename)").clicked() {
+    if bdev.can_rename_label() && storage_ctx_item(ui, t, "✏ Bölüm Adını Değiştir (Rename)", fg, true).clicked() {
         state.disk_rename_dialog = Some(crate::state::DiskRenameDialogState {
             device: bdev.device.clone(),
             fs_type: bdev.fs_type.clone(),
@@ -1456,7 +1487,7 @@ fn render_partition_context_menu(
         });
         ui.close_menu();
     }
-    if ui.button("ℹ Özellikler (Properties)").clicked() {
+    if storage_ctx_item(ui, t, "ℹ Özellikler (Properties)", fg, true).clicked() {
         state.disk_properties_dialog = Some(bdev);
         ui.close_menu();
     }
@@ -1464,11 +1495,7 @@ fn render_partition_context_menu(
     ui.separator();
     let resize_fs_ok = matches!(part.fs_type.to_lowercase().as_str(), "ext4" | "ext3" | "ext2" | "ntfs" | "btrfs");
     let resize_enabled = !part.is_system && !part.is_swap && resize_fs_ok;
-    if ui
-        .add_enabled(
-            resize_enabled,
-            Button::new(RichText::new("↔ Bölümü Yeniden Boyutlandır…").color(if resize_enabled { t.colors.text_primary() } else { t.colors.text_disabled() })),
-        )
+    if storage_ctx_item(ui, t, "↔ Bölümü Yeniden Boyutlandır…", fg, resize_enabled)
         .on_disabled_hover_text("Sistem dışı ext4/ntfs/btrfs bölümlerde kullanılabilir.")
         .clicked()
     {
@@ -1477,11 +1504,7 @@ fn render_partition_context_menu(
     }
 
     let fmt_enabled = !part.is_system && !part.is_swap;
-    let fmt_btn = ui.add_enabled(
-        fmt_enabled,
-        Button::new(RichText::new("⚠ Bölümü Biçimlendir (Format)…").color(if fmt_enabled { t.colors.danger() } else { t.colors.text_disabled() })),
-    );
-    if fmt_btn.clicked() {
+    if storage_ctx_item(ui, t, "⚠ Bölümü Biçimlendir (Format)…", t.colors.danger(), fmt_enabled).clicked() {
         open_format_modal(state, part);
         ui.close_menu();
     }

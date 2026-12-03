@@ -25,7 +25,7 @@ pub fn render_bottom_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppSt
         c.bg_mantle()
     };
 
-    egui::TopBottomPanel::bottom(format!("app_status_bar_{}", window_tag))
+    let panel_resp = egui::TopBottomPanel::bottom(format!("app_status_bar_{}", window_tag))
         .exact_height(h)
         .resizable(false)
         .frame(egui::Frame {
@@ -37,6 +37,108 @@ pub fn render_bottom_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppSt
         .show(ctx, |ui| {
             render_content(ui, t, state);
         });
+
+    if let Some((prog, fade)) = compute_search_bar_progress(state) {
+        let p_rect = panel_resp.response.rect;
+        let fill_w = (p_rect.width() * prog.clamp(0.0, 1.0)).max(6.0);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new(format!("statusbar_search_bar_{}", window_tag)),
+        ));
+        let bar_col = Color32::from_rgba_unmultiplied(
+            c.accent().r(),
+            c.accent().g(),
+            c.accent().b(),
+            (235.0 * fade) as u8,
+        );
+        let glow_col = Color32::from_rgba_unmultiplied(
+            c.accent().r(),
+            c.accent().g(),
+            c.accent().b(),
+            (65.0 * fade) as u8,
+        );
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(p_rect.left(), p_rect.top()),
+            Vec2::new(fill_w, 2.5),
+        );
+        let glow_rect = Rect::from_min_size(
+            Pos2::new(p_rect.left(), p_rect.top()),
+            Vec2::new(fill_w, 5.0),
+        );
+        painter.rect_filled(glow_rect, Rounding::same(1.5), glow_col);
+        painter.rect_filled(bar_rect, Rounding::same(1.25), bar_col);
+        // Parlak ön uç (Windows Explorer arama barı gibi ilerleyen yumuşak başlık)
+        let tip_w = fill_w.min(34.0);
+        let tip_rect = Rect::from_min_size(
+            Pos2::new((bar_rect.right() - tip_w).max(p_rect.left()), p_rect.top()),
+            Vec2::new(tip_w, 2.5),
+        );
+        let tip_col = Color32::from_rgba_unmultiplied(255, 255, 255, (145.0 * fade) as u8);
+        painter.rect_filled(tip_rect, Rounding::same(1.25), tip_col);
+        ctx.request_repaint();
+    }
+}
+
+pub fn compute_search_bar_progress(state: &mut AppState) -> Option<(f32, f32)> {
+    if !state.search.active {
+        return None;
+    }
+
+    if state.dir.is_loading {
+        let elapsed = state
+            .search
+            .started_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+
+        let target = if state.perf_settings.fake_search_progress {
+            // Windows Explorer tarzı "Yalancı Bar":
+            // İlk saniyeler hızlı başlar, yeni eşleşmelerle hızlanır, eşleşme gelmezse asimptotik yavaşlar (~0.94)
+            let time_curve = if elapsed < 1.5 {
+                (elapsed / 1.5) * 0.36
+            } else {
+                0.36 + 0.50 * (1.0 - (-(elapsed - 1.5) / 6.0).exp())
+            };
+            let hits = state.search.matched_count as f32;
+            let hit_boost = (hits / (hits + 28.0)) * 0.42;
+            let recent_boost = state
+                .search
+                .last_match_at
+                .map(|lm| {
+                    let s = lm.elapsed().as_secs_f32();
+                    if s < 0.4 { (0.4 - s) * 0.14 } else { 0.0 }
+                })
+                .unwrap_or(0.0);
+            (time_curve + hit_boost + recent_boost).clamp(0.05, 0.94)
+        } else {
+            // Gerçek sistem dosya tarama oranına göre ilerleme
+            let est = state.search.estimated_total.max(state.search.scanned_count.max(1)) as f32;
+            (state.search.scanned_count as f32 / est).clamp(0.04, 0.96)
+        };
+
+        let next = state.search.visual_progress.max(0.04)
+            + (target - state.search.visual_progress.max(0.04)) * 0.24;
+        state.search.visual_progress = next.max(state.search.visual_progress).min(0.97);
+        return Some((state.search.visual_progress, 1.0));
+    }
+
+    if let Some(fin) = state.search.finished_at {
+        let fin_secs = fin.elapsed().as_secs_f32();
+        if fin_secs < 0.72 {
+            let p = state.search.visual_progress + (1.0 - state.search.visual_progress) * 0.35;
+            state.search.visual_progress = p.clamp(0.0, 1.0);
+            let fade = if fin_secs < 0.24 {
+                1.0
+            } else {
+                (1.0 - (fin_secs - 0.24) / 0.48).clamp(0.0, 1.0)
+            };
+            return Some((state.search.visual_progress, fade));
+        }
+        state.search.finished_at = None;
+        state.search.visual_progress = 0.0;
+    }
+
+    None
 }
 
 fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
@@ -248,6 +350,54 @@ fn render_content(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_search_progress_fake_vs_real_modes() {
+        let mut st = AppState::new();
+        assert!(compute_search_bar_progress(&mut st).is_none());
+
+        // 1. Yalancı (Windows tarzı) mod açık: eşleşme geldikçe ileri atlar, < 0.96 sınırında kalır
+        st.search.active = true;
+        st.dir.is_loading = true;
+        st.perf_settings.fake_search_progress = true;
+        st.search.started_at = Some(Instant::now() - Duration::from_millis(600));
+        st.search.matched_count = 0;
+        let (p_initial, fade0) = compute_search_bar_progress(&mut st).expect("fake progress active");
+        assert_eq!(fade0, 1.0);
+        assert!(p_initial > 0.0 && p_initial < 0.96);
+
+        st.search.matched_count = 120;
+        st.search.last_match_at = Some(Instant::now());
+        for _ in 0..8 {
+            let _ = compute_search_bar_progress(&mut st);
+        }
+        let (p_boosted, _) = compute_search_bar_progress(&mut st).unwrap();
+        assert!(p_boosted > p_initial && p_boosted <= 0.97, "p_boosted={} p_initial={}", p_boosted, p_initial);
+
+        // 2. Gerçek tarama oranı modu (fake_search_progress = false)
+        st.perf_settings.fake_search_progress = false;
+        st.search.visual_progress = 0.0;
+        st.search.scanned_count = 500;
+        st.search.estimated_total = 1000;
+        for _ in 0..25 {
+            let _ = compute_search_bar_progress(&mut st);
+        }
+        let (p_half, _) = compute_search_bar_progress(&mut st).unwrap();
+        assert!((p_half - 0.5).abs() < 0.05, "expected ~0.50 real scan progress, got {}", p_half);
+
+        // 3. Arama bitince 1.0'a yaklaşır ve yumuşak söner
+        st.dir.is_loading = false;
+        st.search.finished_at = Some(Instant::now());
+        let (p_fin, fade_fin) = compute_search_bar_progress(&mut st).expect("completion fade");
+        assert!(p_fin > p_half);
+        assert_eq!(fade_fin, 1.0);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -521,12 +521,12 @@ fn render_quick_filter_strip(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 };
                 let stroke_col = if active { c.accent() } else { Color32::TRANSPARENT };
                 let text_col = if active { c.accent() } else { c.text_secondary() };
-                let chip = ui.add(
-                    egui::Button::new(RichText::new(f.label()).size(11.0).color(text_col))
+                    let chip = ui.add(
+                    egui::Button::new(RichText::new(f.label()).size(10.5).color(text_col))
                         .fill(bg)
                         .stroke(Stroke::new(if active { 1.0_f32 } else { 0.0_f32 }, stroke_col))
                         .rounding(Rounding::same(s.radius_sm))
-                        .min_size(Vec2::new(0.0, 19.0)),
+                        .min_size(Vec2::new(0.0, 18.0)),
                 );
                 if chip.clicked() {
                     let next = if active && f != SearchTypeFilter::All { SearchTypeFilter::All } else { f };
@@ -666,6 +666,7 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
             });
 
             if state.drag.dragging && root_pointer_over {
+                state.drag.target_dir = Some(root_target.clone());
                 ui.painter().rect_filled(root_rect.shrink(1.0), Rounding::same(s.radius_sm),
                     Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 40));
                 ui.painter().rect_stroke(root_rect.shrink(1.0), Rounding::same(s.radius_sm), Stroke::new(1.5, c.accent()));
@@ -824,6 +825,7 @@ fn breadcrumb(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) -> (R
 
                 // Drag & Drop — breadcrumb segmentine bırak
                 if state.drag.dragging && seg_pointer_over {
+                    state.drag.target_dir = Some(nav_path.clone());
                     ui.painter().rect_filled(seg_rect.shrink(1.0), Rounding::same(s.radius_sm),
                         Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 40));
                     ui.painter().rect_stroke(seg_rect.shrink(1.0), Rounding::same(s.radius_sm),
@@ -1181,10 +1183,10 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
     }
 
     if state.search.filters_open {
-        let popup_w = 312.0_f32;
+        let popup_w = 274.0_f32;
         let screen = ui.ctx().screen_rect();
         let px = (anchor_rect.right() - popup_w).clamp(8.0, (screen.right() - popup_w - 8.0).max(8.0));
-        let py = (anchor_rect.bottom() + 6.0).clamp(8.0, (screen.bottom() - 280.0).max(8.0));
+        let py = (anchor_rect.bottom() + 6.0).clamp(8.0, (screen.bottom() - 265.0).max(8.0));
         let popup_pos = Pos2::new(px, py);
 
         let popup_fill = if t.effects.glass_panels {
@@ -1205,9 +1207,9 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
             .show(ui.ctx(), |ui| {
                 egui::Frame {
                     fill: popup_fill,
-                    rounding: Rounding::same(s.radius_md.max(8.0)),
-                    stroke: Stroke::new(1.1_f32, c.accent_dim()),
-                    inner_margin: Margin::same(sp.md),
+                    rounding: Rounding::same(s.radius_md.max(7.0)),
+                    stroke: Stroke::new(1.0_f32, c.accent_dim()),
+                    inner_margin: Margin::same(sp.sm + 2.0),
                     shadow: egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
                         blur: 18.0,
@@ -1216,27 +1218,29 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                     },
                     ..Default::default()
                 }.show(ui, |ui| {
-                    ui.set_width(popup_w - sp.md * 2.0);
+                    ui.set_width(popup_w - (sp.sm + 2.0) * 2.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(super::icon(t, "search")).color(c.accent()).size(13.0));
-                        ui.add_space(3.0);
-                        ui.label(RichText::new("Arama Seçenekleri").color(c.text_primary()).size(t.typography.size_sm).strong());
+                        ui.label(RichText::new(super::icon(t, "search")).color(c.accent()).size(11.5));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Arama Seçenekleri").color(c.text_primary()).size((t.typography.size_xs * 1.02).clamp(10.5, 13.0)).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
                             if ui.add(
-                                egui::Button::new(RichText::new("✕").color(c.text_hint()).size(11.0))
+                                egui::Button::new(RichText::new("✕").color(c.text_hint()).size(10.0))
                                     .fill(c.bg_surface0())
                                     .stroke(Stroke::new(1.0_f32, c.border()))
-                                    .rounding(Rounding::same(s.radius_sm)),
+                                    .rounding(Rounding::same(s.radius_sm))
+                                    .min_size(Vec2::new(18.0, 18.0)),
                             ).clicked() {
                                 close_popup = true;
                             }
                             if state.search.has_custom_filters() {
                                 if ui.add(
-                                    egui::Button::new(RichText::new("Sıfırla").color(c.accent()).size(t.typography.size_xs).strong())
+                                    egui::Button::new(RichText::new("Sıfırla").color(c.accent()).size(10.5).strong())
                                         .fill(Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 24))
                                         .stroke(Stroke::new(1.0_f32, c.accent_dim()))
-                                        .rounding(Rounding::same(s.radius_sm)),
+                                        .rounding(Rounding::same(s.radius_sm))
+                                        .min_size(Vec2::new(0.0, 18.0)),
                                 ).clicked() {
                                     state.search.include_hidden = false;
                                     state.search.include_trash = false;
@@ -1250,22 +1254,23 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                         });
                     });
 
-                    ui.add_space(sp.sm);
-                    ui.label(RichText::new("DOSYA TÜRÜ").color(c.text_hint()).size(10.0).strong());
-                    ui.add_space(4.0);
+                    ui.add_space(sp.xs + 2.0);
+                    ui.label(RichText::new("DOSYA TÜRÜ").color(c.text_hint()).size(9.5).strong());
+                    ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         for &f in crate::backend::fs_ops::SearchTypeFilter::all_filters() {
                             let active = state.search.type_filter == f;
                             let chip = ui.add(
                                 egui::Button::new(
                                     RichText::new(f.label())
                                         .color(if active { Color32::WHITE } else { c.text_secondary() })
-                                        .size(t.typography.size_xs),
+                                        .size(10.5),
                                 )
                                 .fill(if active { c.accent() } else { c.bg_surface0() })
                                 .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
-                                .rounding(Rounding::same(s.radius_md)),
+                                .rounding(Rounding::same(s.radius_sm))
+                                .min_size(Vec2::new(0.0, 19.0)),
                             );
                             if chip.clicked() {
                                 state.set_dir_type_filter(f);
@@ -1274,31 +1279,31 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
                         }
                     });
 
-                    ui.add_space(sp.sm);
-                    ui.label(RichText::new("KAPSAM & EŞLEŞTİRME").color(c.text_hint()).size(10.0).strong());
-                    ui.add_space(4.0);
+                    ui.add_space(sp.xs + 2.0);
+                    ui.label(RichText::new("KAPSAM & EŞLEŞTİRME").color(c.text_hint()).size(9.5).strong());
+                    ui.add_space(3.0);
 
                     egui::Frame {
                         fill: c.bg_surface0(),
                         rounding: Rounding::same(s.radius_sm),
                         stroke: Stroke::new(1.0_f32, c.border()),
-                        inner_margin: Margin::same(sp.sm),
+                        inner_margin: Margin::symmetric(sp.sm, 6.0),
                         ..Default::default()
                     }.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
-                        if ui.checkbox(&mut state.search.recursive, RichText::new("Alt klasörlerde ara (Özyinelemeli)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        if crisp_search_checkbox(ui, t, &mut state.search.recursive, "Alt klasörlerde ara (Özyinelemeli)") {
                             trigger_now = true;
                         }
-                        if ui.checkbox(&mut state.search.search_in_path, RichText::new("Klasör yolunda da eşleştir").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        if crisp_search_checkbox(ui, t, &mut state.search.search_in_path, "Klasör yolunda da eşleştir") {
                             trigger_now = true;
                         }
-                        if ui.checkbox(&mut state.search.case_sensitive, RichText::new("Büyük/küçük harf duyarlı").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        if crisp_search_checkbox(ui, t, &mut state.search.case_sensitive, "Büyük/küçük harf duyarlı") {
                             trigger_now = true;
                         }
-                        if ui.checkbox(&mut state.search.include_hidden, RichText::new("Gizli klasör ve dosyaları dahil et (.cache, .git)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        if crisp_search_checkbox(ui, t, &mut state.search.include_hidden, "Gizli öğeleri dahil et (.cache, .git)") {
                             trigger_now = true;
                         }
-                        if ui.checkbox(&mut state.search.include_trash, RichText::new("Çöp Kutusu (.trashinfo) dahil et").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                        if crisp_search_checkbox(ui, t, &mut state.search.include_trash, "Çöp Kutusu (.trashinfo) dahil et") {
                             trigger_now = true;
                         }
                     });
@@ -1344,6 +1349,61 @@ fn search_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, width: f32) {
             });
         }
     }
+}
+
+fn crisp_search_checkbox(ui: &mut Ui, t: &AexTheme, checked: &mut bool, label: &str) -> bool {
+    let c = &t.colors;
+    let row_h = 20.0_f32;
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            Rounding::same(3.0),
+            Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 150),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let box_rect = Rect::from_center_size(Pos2::new(rect.min.x + 9.0, rect.center().y), Vec2::splat(13.5));
+    let box_fill = if *checked {
+        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 230)
+    } else if resp.hovered() {
+        c.bg_surface1()
+    } else {
+        c.bg_crust()
+    };
+    let box_stroke = if *checked {
+        Stroke::new(1.3_f32, c.accent())
+    } else if resp.hovered() {
+        Stroke::new(1.2_f32, c.accent_dim())
+    } else {
+        Stroke::new(1.2_f32, c.text_hint())
+    };
+    ui.painter().rect_filled(box_rect, Rounding::same(3.5), box_fill);
+    ui.painter().rect_stroke(box_rect, Rounding::same(3.5), box_stroke);
+    if *checked {
+        ui.painter().text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            "✓",
+            FontId::new(10.5, FontFamily::Proportional),
+            Color32::WHITE,
+        );
+    }
+    let lbl_col = if *checked { c.text_primary() } else { c.text_secondary() };
+    let font_sz = (t.typography.size_xs * 0.94).clamp(9.5, 12.0);
+    ui.painter().text(
+        Pos2::new(box_rect.right() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(font_sz, FontFamily::Proportional),
+        lbl_col,
+    );
+    if resp.clicked() {
+        *checked = !*checked;
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

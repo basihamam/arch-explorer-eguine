@@ -68,8 +68,11 @@ pub enum BackendMsg {
     ChecksumDone { md5: String, sha256: String, path: String },
     // Du cache — klasör boyutu hesaplandı
     DuSizeDone { path: String, size: u64 },
-    // Recursive search sonucu
-    SearchDone(Vec<crate::backend::fs_ops::FileEntry>),
+    // Aşamalı & iptal edilebilir arama sonucu akışı
+    SearchUpdate {
+        gen: u64,
+        update: crate::backend::fs_ops::SearchStreamUpdate,
+    },
     // Undo sonucu
     UndoDone { message: String, success: bool, restored_paths: Vec<String> },
     // Archive işlemi
@@ -167,9 +170,14 @@ impl ArchExplorer {
             log::warn!("Kur: sudo pacman -S ttf-jetbrains-mono-nerd");
         }
 
-        // egui style'ı hemen uygula
+        let state = AppState::new();
+        let scaled_init_theme = state.perf_settings.apply_scales_to_theme(&theme.active);
+        let zf = state.perf_settings.ui_scale.clamp(0.75, 1.50);
+        if (zf - 1.0).abs() > 0.005 {
+            cc.egui_ctx.set_zoom_factor(zf);
+        }
         cc.egui_ctx
-            .set_style(crate::theme::egui_bridge::aex_to_egui_style(&theme.active));
+            .set_style(crate::theme::egui_bridge::aex_to_egui_style(&scaled_init_theme));
 
         // Async channel
         let (tx, rx) = channel::<BackendMsg>();
@@ -183,7 +191,7 @@ impl ArchExplorer {
 
         let mut app = Self {
             theme,
-            state: AppState::new(),
+            state,
             tx, rx, runtime,
             egui_ctx: cc.egui_ctx.clone(),
             _watcher: None,
@@ -497,7 +505,32 @@ impl ArchExplorer {
         }
     }
 
-    fn process_search_debounce(state: &mut AppState, tx: &Sender<BackendMsg>) {
+    fn apply_search_update(
+        state: &mut AppState,
+        gen: u64,
+        update: crate::backend::fs_ops::SearchStreamUpdate,
+    ) {
+        if gen != state.search.generation || !state.search.active {
+            return;
+        }
+        state.search.scanned_count = update.scanned;
+        state.search.estimated_total = update.estimated_total.max(update.scanned.max(1));
+        if !update.results.is_empty() || update.done {
+            let new_len = update.results.len();
+            if new_len > state.search.matched_count {
+                state.search.last_match_at = Some(std::time::Instant::now());
+            }
+            state.search.matched_count = new_len;
+            state.dir.entries = std::sync::Arc::new(update.results);
+        }
+        if update.done {
+            state.dir.is_loading = false;
+            state.search.cancel_token = None;
+            state.search.finished_at = Some(std::time::Instant::now());
+        }
+    }
+
+    fn process_search_debounce(state: &mut AppState, tx: &Sender<BackendMsg>, ctx: &egui::Context) {
         if let Some(t) = state.pending_search_changed {
             if t.elapsed() > std::time::Duration::from_millis(280) {
                 state.pending_search_changed = None;
@@ -509,19 +542,34 @@ impl ArchExplorer {
                     && !opts.include_trash
                     && !state.nav.current_path.starts_with("adb://");
                 if is_local_only {
+                    state.search.cancel_bg_search();
                     state.search.query = q;
                     state.dir.is_loading = false;
+                    state.search.started_at = None;
+                    state.search.finished_at = None;
                 } else if !q.trim().is_empty() || opts.type_filter != crate::backend::fs_ops::SearchTypeFilter::All {
                     let tx = tx.clone();
                     let dir = state.nav.current_path.clone();
                     let query = q.clone();
+                    let (gen, cancel) = state.search.begin_bg_search();
+                    let ctx_bg = ctx.clone();
                     state.dir.is_loading = true;
                     std::thread::spawn(move || {
-                        let results = crate::backend::fs_ops::search_files_with_options(dir, query, opts, Some(500));
-                        tx.send(BackendMsg::SearchDone(results)).ok();
+                        crate::backend::fs_ops::search_files_streaming(
+                            dir,
+                            query,
+                            opts,
+                            Some(500),
+                            &cancel,
+                            |update| {
+                                tx.send(BackendMsg::SearchUpdate { gen, update }).ok();
+                                ctx_bg.request_repaint();
+                            },
+                        );
                     });
                     state.search.query = q;
                 } else {
+                    state.search.cancel_bg_search();
                     state.search.query.clear();
                     state.needs_reload = true;
                 }
@@ -1397,9 +1445,8 @@ impl ArchExplorer {
                 BackendMsg::DuSizeDone { path, size } => {
                     self.state.du_sizes.insert(path, size);
                 }
-                BackendMsg::SearchDone(results) => {
-                    self.state.dir.entries = std::sync::Arc::new(results);
-                    self.state.dir.is_loading = false;
+                BackendMsg::SearchUpdate { gen, update } => {
+                    Self::apply_search_update(&mut self.state, gen, update);
                 }
                 BackendMsg::UndoDone { message, success, restored_paths } => {
                     if success {
@@ -1726,9 +1773,8 @@ impl ArchExplorer {
             BackendMsg::DuSizeDone { path, size } => {
                 sw.state.du_sizes.insert(path, size);
             }
-            BackendMsg::SearchDone(results) => {
-                sw.state.dir.entries = std::sync::Arc::new(results);
-                sw.state.dir.is_loading = false;
+            BackendMsg::SearchUpdate { gen, update } => {
+                Self::apply_search_update(&mut sw.state, gen, update);
             }
             BackendMsg::UndoDone { message, success, restored_paths } => {
                 if success {
@@ -1973,7 +2019,7 @@ impl eframe::App for ArchExplorer {
         }
 
         // 3b. Search debounce — 280ms sonra tetikle
-        Self::process_search_debounce(&mut self.state, &self.tx);
+        Self::process_search_debounce(&mut self.state, &self.tx, ctx);
 
         // 3c. Checksum request
         if let Some(path) = self.state.pending_checksum_request.take() {
@@ -2087,7 +2133,7 @@ impl eframe::App for ArchExplorer {
             }
 
             // D. Search debounce
-            Self::process_search_debounce(&mut sw.state, &sw.tx);
+            Self::process_search_debounce(&mut sw.state, &sw.tx, ctx);
 
             // E. Checksum request
             if let Some(path) = sw.state.pending_checksum_request.take() {
@@ -2926,8 +2972,21 @@ impl ArchExplorer {
         runtime: &tokio::runtime::Runtime,
         window_tag: &str,
     ) {
-        // theme_engine.active klonlanarak borçlanma (borrow) çakışması önlendi
-        let theme = theme_engine.active.clone();
+        // theme_engine.active + kullanıcı yazı/ikon/menü ölçekleri klonlanarak uygulanır
+        let desired_zoom = state.perf_settings.ui_scale.clamp(0.75, 1.50);
+        if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(desired_zoom);
+        }
+        let theme = state.perf_settings.apply_scales_to_theme(&theme_engine.active);
+        let scale_sig = (
+            (state.perf_settings.font_scale * 100.0).round() as i32,
+            (state.perf_settings.icon_scale * 100.0).round() as i32,
+        );
+        let prev_sig: Option<(i32, i32)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
+        if prev_sig != Some(scale_sig) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("applied_scale_sig"), scale_sig));
+            ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&theme));
+        }
         let t = &theme;
 
         ctx.data_mut(|d| {
@@ -3551,7 +3610,9 @@ impl ArchExplorer {
             let is_internal_drag = state.drag.dragging || is_from_self;
 
             // Target directory calculation
-            let target_dir = if let Some(target) = state.drag.target_dir.take() {
+            let explicit_target_dir = state.drag.target_dir.take();
+            let mut dropped_on_other_pane = false;
+            let target_dir = if let Some(target) = explicit_target_dir.clone() {
                 target
             } else if state.dual_pane {
                 let screen_w = ctx.screen_rect().width();
@@ -3573,6 +3634,7 @@ impl ArchExplorer {
                 let left_active = state.active_pane == crate::state::PaneId::Left;
                 if ptr_x > mid_x {
                     if left_active {
+                        dropped_on_other_pane = true;
                         state.other_pane_path().unwrap_or_else(|| state.active_context_path())
                     } else {
                         state.active_context_path()
@@ -3581,12 +3643,18 @@ impl ArchExplorer {
                     if left_active {
                         state.active_context_path()
                     } else {
+                        dropped_on_other_pane = true;
                         state.other_pane_path().unwrap_or_else(|| state.active_context_path())
                     }
                 }
             } else {
                 state.active_context_path()
             };
+
+            let search_blank_drop_blocked = is_internal_drag
+                && state.search.active
+                && explicit_target_dir.is_none()
+                && !dropped_on_other_pane;
 
             let pointer_pos = ctx.pointer_interact_pos()
                 .or_else(|| ctx.pointer_latest_pos())
@@ -3655,7 +3723,9 @@ impl ArchExplorer {
                     }
                 }).collect();
 
-                if effective_sources.is_empty() {
+                if search_blank_drop_blocked {
+                    log::info!("Search active: blank-area internal drop ignored (only folder/bookmark/breadcrumb/tab/other-pane drops execute)");
+                } else if effective_sources.is_empty() {
                     log::info!("Drag dropped back to source directory, no-op");
                 } else {
                     let is_copy = if is_internal_drag { copy_mode } else { true };
@@ -3939,6 +4009,7 @@ pub(crate) fn render_inactive_pane(
             pane_tag,
             &state.list_columns,
             state.perf_settings.animate_grid_gifs,
+            state.perf_settings.sticky_list_headers,
         );
     }
 }

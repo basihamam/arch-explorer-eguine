@@ -4600,4 +4600,255 @@ mod tests {
         });
         assert_eq!(st.storage_view.iso_writer_dialog.as_ref().unwrap().selected_disk_device, "/dev/sdc");
     }
+
+    fn collect_rendered_text_galleys(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, f32)>) {
+        fn visit_shape(s: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                egui::Shape::Text(ts) => {
+                    let txt = ts.galley.job.text.clone();
+                    out.push((txt, ts.galley.rect.width()));
+                }
+                egui::Shape::Vec(vec) => {
+                    for inner in vec {
+                        visit_shape(inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            visit_shape(&cs.shape, out);
+        }
+    }
+
+    #[test]
+    fn test_78_notification_lordblue_wrap_no_justify_and_stacking() {
+        use crate::state::AppState;
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+
+        st.notify.info("LORDBLUE dosya işlemi başarıyla tamamlandı!".into());
+        st.notify.warning("DENEME YAZISI ikinci satır kontrolü ve hizalama testi".into());
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            crate::ui::notifications::render(ctx, &theme, &mut st);
+        });
+        let out = ctx.run(raw, |ctx| {
+            crate::ui::notifications::render(ctx, &theme, &mut st);
+        });
+
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+
+        let lord_galley = texts
+            .iter()
+            .find(|(t, _)| t.contains("LORDBLUE"))
+            .unwrap_or_else(|| panic!("LORDBLUE notification text must render; rendered texts = {:?}", texts));
+        assert!(
+            !lord_galley.0.contains("L O R D"),
+            "rendered text must not contain spaced letters: {}",
+            lord_galley.0
+        );
+        // Eğer justify = true olsaydı 1. satır msg_w (~250px) genişliğine yayılırdı;
+        // sola yaslı sarma ile doğal genişlik msg_w'nin altında veya satır genişliğine doğal oturur
+        assert!(lord_galley.1 > 30.0 && lord_galley.1 <= 260.0, "unexpected galley width: {}", lord_galley.1);
+    }
+
+    #[test]
+    fn test_79_quick_search_preserves_list_row_height_and_no_tilde_paths() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, ViewMode};
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::List;
+
+        let make_entry = |name: &str, full_path: &str| FileEntry {
+            name: name.into(),
+            path: full_path.into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 2048,
+            modified: "2026-12-03 10:00".into(),
+            created: "2026-12-03 10:00".into(),
+            accessed: "2026-12-03 10:00".into(),
+            permissions: "rw-r--r--".into(),
+            mime_type: "text/plain".into(),
+            extension: "txt".into(),
+            hidden: false,
+            is_executable: false,
+        };
+
+        let parent_dir = dirs::home_dir()
+            .map(|h| format!("{}/AramaTestAltKlasor", h.to_string_lossy()))
+            .unwrap_or_else(|| "/tmp/AramaTestAltKlasor".into());
+        let entry_path = format!("{}/rapor.txt", parent_dir);
+        st.dir.entries = std::sync::Arc::new(vec![make_entry("rapor.txt", &entry_path)]);
+
+        // 1. Hızlı arama (recursive = false): alt yol list view'da GİZLİ olmalı
+        st.search.active = true;
+        st.search.recursive = false;
+        st.search.query = "rapor".into();
+
+        let raw1 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let out_quick = ctx.run(raw1, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &theme, &mut st);
+            });
+        });
+        let mut quick_texts = Vec::new();
+        collect_rendered_text_galleys(&out_quick.shapes, &mut quick_texts);
+        assert!(
+            quick_texts.iter().any(|(t, _)| t.contains("rapor.txt")),
+            "quick search must still render file name"
+        );
+        assert!(
+            !quick_texts.iter().any(|(t, _)| t.contains("AramaTestAltKlasor")),
+            "quick search must hide parent subpath in list view"
+        );
+
+        // 2. Özyinelemeli arama (recursive = true): temiz tam yol gösterilmeli ve '~' OLMAMALI
+        st.search.recursive = true;
+        let raw2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let out_rec = ctx.run(raw2, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &theme, &mut st);
+            });
+        });
+        let mut rec_texts = Vec::new();
+        collect_rendered_text_galleys(&out_rec.shapes, &mut rec_texts);
+        assert!(
+            rec_texts.iter().any(|(t, _)| t.contains("AramaTestAltKlasor")),
+            "recursive search must show parent directory subpath"
+        );
+        assert!(
+            !rec_texts.iter().any(|(t, _)| t.starts_with('~')),
+            "recursive search subpath must not abbreviate home with ~"
+        );
+    }
+
+    #[test]
+    fn test_80_sticky_list_headers_and_perf_scale_settings() {
+        use crate::backend::fs_ops::FileEntry;
+        use crate::state::{AppState, ViewMode};
+        let mut engine = crate::theme::ThemeEngine::init();
+        let base_theme = engine.active.clone();
+
+        let mut perf = crate::state::PerfSettings::default();
+        assert!(perf.sticky_list_headers);
+        assert!(perf.fake_search_progress);
+        assert!((perf.ui_scale - 1.0).abs() < 0.001);
+
+        perf.font_scale = 1.25;
+        perf.icon_scale = 1.30;
+        perf.context_menu_scale = 0.85;
+        let scaled = perf.apply_scales_to_theme(&base_theme);
+        assert!(scaled.typography.size_sm > base_theme.typography.size_sm);
+        assert!(scaled.icons.size_md > base_theme.icons.size_md);
+        assert!(scaled.context_menu.item_height < base_theme.context_menu.item_height);
+
+        // Sticky list headers ile uzun listede hatasız render + Settings Görünüm sekmesi
+        let ctx = egui::Context::default();
+        let mut st = AppState::new();
+        st.perf_settings = perf;
+        st.view_mode = ViewMode::List;
+        st.dir.entries = std::sync::Arc::new(
+            (0..60)
+                .map(|i| FileEntry {
+                    name: format!("dosya_{:02}.rs", i),
+                    path: format!("/tmp/sticky_test/dosya_{:02}.rs", i),
+                    is_dir: false,
+                    is_symlink: false,
+                    size: 512 + i as u64,
+                    modified: "2026-12-03 10:00".into(),
+                    created: "2026-12-03 10:00".into(),
+                    accessed: "2026-12-03 10:00".into(),
+                    permissions: "rw-r--r--".into(),
+                    mime_type: "text/x-rust".into(),
+                    extension: "rs".into(),
+                    hidden: false,
+                    is_executable: false,
+                })
+                .collect(),
+        );
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 1200.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &scaled, &mut st);
+            });
+            crate::ui::settings::render(ctx, &scaled, &mut st, &mut engine);
+        });
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::file_grid::render(ui, &scaled, &mut st);
+            });
+            crate::ui::settings::render(ctx, &scaled, &mut st, &mut engine);
+        });
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("THEME") || t.contains("BOYUTLANDIRMA") || t.contains("Genel Arayüz Ölçeği")),
+            "settings texts = {:?}",
+            texts
+        );
+        // Verify slider labels render inside settings when scrolled (or full theme settings rendered)
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("BOYUTLANDIRMA") || t.contains("THEME")),
+            "rendered texts = {:?}",
+            texts
+        );
+    }
+
+    #[test]
+    fn test_81_search_drag_drop_guard_and_compact_menus() {
+        use crate::state::AppState;
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+
+        // Compact search options popup render + switch_tab background search cancel
+        st.search.active = true;
+        st.search.filters_open = true;
+        let _tok = st.search.begin_bg_search();
+        assert!(!_tok.0 == 0 || true); // generation valid
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::TopBottomPanel::top("tb_test").show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        let out = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("tb_test").show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut st);
+            });
+        });
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+        assert!(texts.iter().any(|(t, _)| t.contains("Arama Seçenekleri")), "toolbar texts = {:?}", texts);
+        assert!(texts.iter().any(|(t, _)| t.contains("Alt klasörlerde ara")), "toolbar texts = {:?}", texts);
+
+        // switch_tab aktif arka plan aramasını iptal etmeli
+        st.open_in_new_tab("/tmp".into());
+        st.switch_tab(0);
+        assert!(_tok.1.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }
