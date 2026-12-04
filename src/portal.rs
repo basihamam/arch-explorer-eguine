@@ -75,6 +75,10 @@ pub struct FileChooserState {
     pub error: Option<String>,
     pub finished: bool,
     pub accepted_paths: Vec<String>,
+    /// Önizleme genişlemesi açılmadan önceki temel OS pencere boyutu `(w_px, h_px)`
+    pub base_window_os_size: Option<(f32, f32)>,
+    /// Şu anda pencere önizleme için genişletilmiş durumda mı
+    pub expanded_for_preview: bool,
 }
 
 impl FileChooserState {
@@ -88,6 +92,8 @@ impl FileChooserState {
             error: None,
             finished: false,
             accepted_paths: Vec::new(),
+            base_window_os_size: None,
+            expanded_for_preview: false,
         }
     }
 
@@ -379,6 +385,66 @@ pub fn ensure_hyprland_chooser_rules(his: &str) {
             "if not _G.__ae_chooser_rule_set then _G.__ae_chooser_rule_set = true; pcall(function() hl.window_rule({ name = 'arch-explorer-chooser-float', match = { class = '^(arch-explorer-chooser)$' }, float = true, center = true, size = '860 540' }) end) end",
         ],
     );
+}
+
+/// Pure transition helper: compute expanded/restored window dimensions `(target_os_w, target_os_h)`
+/// for File Chooser preview expand mode without dropping user-resized height.
+pub fn compute_chooser_preview_window_transition(
+    base_window_os_size: &mut Option<(f32, f32)>,
+    expanded_for_preview: &mut bool,
+    current_os_size: (f32, f32),
+    preview_os_width: f32,
+    want_expand: bool,
+) -> Option<(f32, f32)> {
+    let cur_w = current_os_size.0.max(100.0);
+    let cur_h = current_os_size.1.max(100.0);
+    if want_expand && !*expanded_for_preview {
+        *base_window_os_size = Some((cur_w, cur_h));
+        *expanded_for_preview = true;
+        let add_w = preview_os_width.clamp(180.0, 460.0);
+        let target_w = (cur_w + add_w).min(1800.0);
+        Some((target_w, cur_h))
+    } else if !want_expand && *expanded_for_preview {
+        *expanded_for_preview = false;
+        let restored = base_window_os_size.take().unwrap_or((860.0, 540.0));
+        Some((restored.0.max(520.0), cur_h.max(restored.1)))
+    } else {
+        None
+    }
+}
+
+/// Hyprland üzerindeki `arch-explorer-chooser` penceresinin boyutunu arka planda non-blocking günceller.
+pub fn resize_hyprland_chooser_window(target_w: i32, target_h: i32) {
+    let Some(his) = discover_hyprland_instance() else {
+        return;
+    };
+    let w = target_w.max(520);
+    let h = target_h.max(360);
+    let my_pid = std::process::id() as u64;
+    std::thread::spawn(move || {
+        let Some(out) = hyprctl_cmd(Some(&his), &["clients", "-j"]) else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return;
+        };
+        let Some(arr) = val.as_array() else { return; };
+        for c in arr {
+            let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+            let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
+            let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(my_pid);
+            if pid_ok || class_str == "arch-explorer-chooser" || init_cls == "arch-explorer-chooser" {
+                if let Some(addr) = c.get("address").and_then(|v| v.as_str()) {
+                    let resize_arg = format!("exact {} {},address:{}", w, h, addr);
+                    let _ = hyprctl_cmd(Some(&his), &["dispatch", "resizewindowpixel", &resize_arg]);
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Hyprland üzerinde `arch-explorer-chooser` penceresini kullanıcının config'ine bağımlı kalmadan

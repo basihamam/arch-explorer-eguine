@@ -135,6 +135,9 @@ pub struct ArchExplorer {
 
     tx: Sender<BackendMsg>,
     rx: Receiver<BackendMsg>,
+    /// Dedicated single-instance IPC receiver; kept across root-window promotion so
+    /// closing Window #1 while subwindows exist never drops subsequent CLI opens.
+    ipc_rx: Receiver<BackendMsg>,
     runtime: tokio::runtime::Runtime,
     egui_ctx: egui::Context,
 
@@ -167,7 +170,7 @@ impl ArchExplorer {
     ) -> Self {
         let is_chooser = chooser_spec.is_some();
         // Tema motoru başlat
-        let theme = ThemeEngine::init();
+        let mut theme = ThemeEngine::init();
 
         // egui_extras image loaders — SVG, gif, webp vs. için şart
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -192,7 +195,12 @@ impl ArchExplorer {
             let cur_p = state.nav.current_path.clone();
             state.apply_dir_view_settings(&cur_p);
         }
-        let scaled_init_theme = state.perf_settings.apply_scales_to_theme(&theme.active);
+        let init_base_theme = if is_chooser {
+            theme.resolve_chooser_theme(&state.perf_settings.chooser_theme_id)
+        } else {
+            theme.active.clone()
+        };
+        let scaled_init_theme = state.perf_settings.apply_scales_to_theme(&init_base_theme);
         let zf = state.perf_settings.effective_ui_scale(is_chooser);
         if (zf - 1.0).abs() > 0.005 {
             cc.egui_ctx.set_zoom_factor(zf);
@@ -200,8 +208,9 @@ impl ArchExplorer {
         cc.egui_ctx
             .set_style(crate::theme::egui_bridge::aex_to_egui_style(&scaled_init_theme));
 
-        // Async channel
+        // Async channel & dedicated IPC channel (preserved if root window promotes a subwindow)
         let (tx, rx) = channel::<BackendMsg>();
+        let (ipc_tx, ipc_rx) = channel::<BackendMsg>();
 
         // Tokio runtime (mounts.rs için)
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -213,7 +222,7 @@ impl ArchExplorer {
         let mut app = Self {
             theme,
             state,
-            tx, rx, runtime,
+            tx, rx, ipc_rx, runtime,
             egui_ctx: cc.egui_ctx.clone(),
             _watcher: None,
             watched_paths: std::collections::HashSet::new(),
@@ -241,7 +250,7 @@ impl ArchExplorer {
         // Single-instance IPC Listener: Başka süreçlerden gelen açma komutlarını karşıla
         // (Dosya seçici pencereleri ana pencere soketini devralmaz.)
         if !is_chooser {
-            let ipc_tx = app.tx.clone();
+            let ipc_tx = ipc_tx;
             let egui_ctx = app.egui_ctx.clone();
             std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
@@ -1234,7 +1243,36 @@ impl ArchExplorer {
 
     // ── Process incoming backend messages ────────────────────────────────────
 
+    fn handle_ipc_open_path(&mut self, path: String, new_window: bool) {
+        let opt_path = if path.is_empty() || path == "__NO_PATH__" {
+            None
+        } else {
+            Some(path)
+        };
+        if new_window {
+            self.open_new_window(opt_path);
+        } else if let Some(p) = opt_path {
+            self.state.open_in_new_tab(p);
+            self.state.notify.info("Mevcut oturumda yeni sekme açıldı".into());
+        } else {
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn drain_ipc_messages(&mut self) {
+        let mut pending = Vec::new();
+        while let Ok(msg) = self.ipc_rx.try_recv() {
+            pending.push(msg);
+        }
+        for msg in pending {
+            if let BackendMsg::IpcOpenPath { path, new_window } = msg {
+                self.handle_ipc_open_path(path, new_window);
+            }
+        }
+    }
+
     fn process_messages(&mut self) {
+        self.drain_ipc_messages();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 BackendMsg::DirectoryLoaded(listing) => {
@@ -2880,13 +2918,15 @@ impl ArchExplorer {
                 state.duplicate_selected();
             }
 
-            // F2 — tek öğede inline rename, 2+ öğede Bulk Rename
+            // F2 — tek öğede inline rename (zaten rename açıksa kullanıcının yazdığını silme), 2+ öğede Bulk Rename
             if i.key_pressed(Key::F2) && !term_typing && !search_focused && !any_dialog_open {
-                let sel = state.selected_paths();
-                if sel.len() == 1 {
-                    state.start_rename(&sel[0]);
-                } else if sel.len() >= 2 {
-                    state.panels.open_bulk_rename();
+                if state.rename_target.is_none() {
+                    let sel = state.selected_paths();
+                    if sel.len() == 1 {
+                        state.start_rename(&sel[0]);
+                    } else if sel.len() >= 2 {
+                        state.panels.open_bulk_rename();
+                    }
                 }
             }
 
@@ -2949,6 +2989,8 @@ impl ArchExplorer {
                 {
                     state.search.quick_filter_bar = false;
                     state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
+                } else if state.file_chooser.is_some() && crate::ui::file_chooser::is_filter_popup_open(ctx) {
+                    crate::ui::file_chooser::close_filter_popup(ctx);
                 } else if state.file_chooser.is_some() {
                     crate::ui::file_chooser::cancel_chooser(ctx, state);
                 } else {
@@ -3045,23 +3087,65 @@ impl ArchExplorer {
     ) {
         let is_chooser = state.file_chooser.is_some();
 
-        // theme_engine.active + kullanıcı yazı/ikon/menü ölçekleri klonlanarak uygulanır
+        // theme_engine.active (veya Dosya Seçici için bağımsız chooser_theme_id) + ölçekler uygulanır
         let desired_zoom = state.perf_settings.effective_ui_scale(is_chooser);
         if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(desired_zoom);
         }
-        let theme = state.perf_settings.apply_scales_to_theme(&theme_engine.active);
+        let base_theme = if is_chooser {
+            theme_engine.resolve_chooser_theme(&state.perf_settings.chooser_theme_id)
+        } else {
+            theme_engine.active.clone()
+        };
+        let effective_theme_key = if is_chooser && !state.perf_settings.chooser_theme_id.trim().is_empty() {
+            state.perf_settings.chooser_theme_id.clone()
+        } else {
+            theme_engine.active_id.clone()
+        };
+        let theme = state.perf_settings.apply_scales_to_theme(&base_theme);
         let scale_sig = (
             (state.perf_settings.font_scale * 100.0).round() as i32,
             (state.perf_settings.icon_scale * 100.0).round() as i32,
             is_chooser,
+            effective_theme_key,
         );
-        let prev_sig: Option<(i32, i32, bool)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
-        if prev_sig != Some(scale_sig) {
+        let prev_sig: Option<(i32, i32, bool, String)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
+        if prev_sig != Some(scale_sig.clone()) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("applied_scale_sig"), scale_sig));
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&theme));
         }
         let t = &theme;
+
+        // Deneysel: File Chooser önizleme açıldığında pencereyi dışa doğru genişlet, kapanınca geri al
+        if is_chooser {
+            let want_expand = state.perf_settings.chooser_expand_window_on_preview
+                && t.layout.preview_visible
+                && state.panels.is_preview_open();
+            let screen_sz = ctx.screen_rect().size();
+            if screen_sz.x >= 200.0 && screen_sz.y >= 160.0 {
+                let cur_zf = ctx.zoom_factor().max(0.5);
+                let cur_os_sz = (screen_sz.x * cur_zf, screen_sz.y * cur_zf);
+                let prev_pts = state.preview_width.unwrap_or(280.0).clamp(200.0, 420.0);
+                let prev_os_w = prev_pts * cur_zf;
+                if let Some(ref mut fc) = state.file_chooser {
+                    if let Some((new_os_w, new_os_h)) = crate::portal::compute_chooser_preview_window_transition(
+                        &mut fc.base_window_os_size,
+                        &mut fc.expanded_for_preview,
+                        cur_os_sz,
+                        prev_os_w,
+                        want_expand,
+                    ) {
+                        let new_pts_w = (new_os_w / cur_zf).round();
+                        let new_pts_h = (new_os_h / cur_zf).round();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(new_pts_w, new_pts_h)));
+                        crate::portal::resize_hyprland_chooser_window(
+                            new_os_w.round() as i32,
+                            new_os_h.round() as i32,
+                        );
+                    }
+                }
+            }
+        }
 
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("perf_animate_grid_gifs"), state.perf_settings.animate_grid_gifs);

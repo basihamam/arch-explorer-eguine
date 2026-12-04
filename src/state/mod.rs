@@ -388,6 +388,12 @@ pub struct PerfSettings {
     /// Dosya Seçici yer imlerinde temel XDG klasörlerini (Desktop, Downloads, Pictures, Videos...) göster
     #[serde(default = "default_true")]
     pub chooser_show_standard_places: bool,
+    /// Dosya Seçici için bağımsız tema ID'si (boş ise ana uygulamanın aktif teması paylaşılır)
+    #[serde(default)]
+    pub chooser_theme_id: String,
+    /// Deneysel: Dosya Seçici'de önizleme açıldığında pencere genişliğini dışa doğru büyüt, kapanınca eski boyutuna döndür
+    #[serde(default = "default_true")]
+    pub chooser_expand_window_on_preview: bool,
 }
 
 impl Default for PerfSettings {
@@ -413,6 +419,8 @@ impl Default for PerfSettings {
             chooser_ui_scale: default_chooser_ui_scale(),
             chooser_sidebar_width: default_chooser_sidebar_width(),
             chooser_show_standard_places: true,
+            chooser_theme_id: String::new(),
+            chooser_expand_window_on_preview: true,
         }
     }
 }
@@ -460,6 +468,7 @@ impl PerfSettings {
         self.chooser_ui_scale = default_chooser_ui_scale();
         self.chooser_sidebar_width = default_chooser_sidebar_width();
         self.chooser_show_standard_places = true;
+        self.chooser_expand_window_on_preview = true;
     }
 
     pub fn apply_scales_to_theme(&self, base: &crate::theme::types::AexTheme) -> crate::theme::types::AexTheme {
@@ -2075,7 +2084,8 @@ pub struct AppState {
     // Inline rename state
     pub rename_target: Option<String>,  // rename edilen dosyanın path'i
     pub rename_buf:    String,          // text input buffer
-    pub rename_just_started: bool,      // focus & select-all for first frame
+    pub rename_just_started: bool,      // focus & stem-select for first frame
+    pub rename_seq:    u64,             // unique widget salt per rename session
 
     // Async backend'den gelen sonuçlar — apply_pending'de işlenir
     pub pending_listing: Option<DirectoryListing>,
@@ -2415,6 +2425,7 @@ impl AppState {
             rename_target: None,
             rename_buf: String::new(),
             rename_just_started: false,
+            rename_seq: 0,
 
             pending_listing:        None,
             pending_error:          None,
@@ -3703,6 +3714,20 @@ impl AppState {
         Some(target_path)
     }
 
+    pub fn rename_initial_selection_chars(name: &str, is_dir: bool) -> usize {
+        let total_chars = name.chars().count();
+        if is_dir {
+            return total_chars;
+        }
+        if let Some(dot_byte) = name.rfind('.') {
+            let char_before_dot = name[..dot_byte].chars().count();
+            if char_before_dot > 0 {
+                return char_before_dot;
+            }
+        }
+        total_chars
+    }
+
     pub fn start_rename(&mut self, path: &str) {
         let name = std::path::Path::new(path)
             .file_name()
@@ -3711,6 +3736,7 @@ impl AppState {
         self.rename_target = Some(path.to_string());
         self.rename_buf    = name;
         self.rename_just_started = true;
+        self.rename_seq = self.rename_seq.wrapping_add(1);
     }
 
     pub fn cancel_rename(&mut self) {
@@ -3721,32 +3747,71 @@ impl AppState {
 
     pub fn commit_rename(&mut self) {
         if let Some(ref old_path) = self.rename_target.clone() {
-            let parent = std::path::Path::new(old_path)
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let new_name = self.rename_buf.trim();
-            let new_path = format!("{}/{}", parent, new_name);
-            if new_path != *old_path && !new_name.is_empty() {
-                if old_path.starts_with("adb://") {
+            let new_name = self.rename_buf.trim().to_string();
+            if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
+                if !new_name.is_empty() {
+                    self.notify.error("Geçersiz dosya/klasör adı".into());
+                }
+                self.cancel_rename();
+                return;
+            }
+            let new_path = if old_path.starts_with("adb://") {
+                let parent = std::path::Path::new(old_path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                format!("{}/{}", parent.trim_end_matches('/'), new_name)
+            } else {
+                std::path::Path::new(old_path)
+                    .parent()
+                    .map(|p| p.join(&new_name).to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("/{}", new_name))
+            };
+            if new_path != *old_path {
+                let ok = if old_path.starts_with("adb://") {
                     if let (Some((serial, old_dev_p)), Some((_, new_dev_p))) = (
                         crate::backend::adb::parse_adb_path(old_path),
                         crate::backend::adb::parse_adb_path(&new_path),
                     ) {
                         if let Err(e) = crate::backend::adb::adb_rename(&serial, &old_dev_p, &new_dev_p) {
                             self.notify.error(format!("ADB yeniden adlandırma hatası: {}", e));
+                            false
                         } else {
-                            self.refresh();
+                            true
                         }
+                    } else {
+                        false
                     }
                 } else if let Err(_e) = crate::backend::clipboard::tracked_rename(old_path.clone(), new_path.clone()) {
-                    // Try fallback fs_ops
-                    if let Err(e2) = crate::backend::fs_ops::rename_item(old_path.clone(), new_path) {
+                    if let Err(e2) = crate::backend::fs_ops::rename_item(old_path.clone(), new_path.clone()) {
                         self.notify.error(format!("Yeniden adlandırma hatası: {}", e2));
+                        false
                     } else {
-                        self.refresh();
+                        true
                     }
                 } else {
+                    true
+                };
+
+                if ok {
+                    for entry in std::sync::Arc::make_mut(&mut self.dir.entries) {
+                        if entry.path == *old_path {
+                            entry.path = new_path.clone();
+                            entry.name = new_name.clone();
+                            if !entry.is_dir {
+                                entry.extension = std::path::Path::new(&new_name)
+                                    .extension()
+                                    .map(|e| e.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                            }
+                            break;
+                        }
+                    }
+                    self.dir.last_entries_ptr = 0;
+                    self.selection.select_only(new_path.clone());
+                    if self.active_preview_path.as_deref() == Some(old_path.as_str()) {
+                        self.active_preview_path = Some(new_path);
+                    }
                     self.refresh();
                 }
             }
@@ -4370,6 +4435,7 @@ pub struct PaneSnapshot {
     pub rename_target: Option<String>,
     pub rename_buf:    String,
     pub rename_just_started: bool,
+    pub rename_seq:    u64,
     pub pending_listing: Option<DirectoryListing>,
     pub pending_error:   Option<String>,
     pub du_sizes: std::collections::HashMap<String, u64>,
@@ -4400,6 +4466,7 @@ impl PaneSnapshot {
             rename_target: state.rename_target.clone(),
             rename_buf:    state.rename_buf.clone(),
             rename_just_started: state.rename_just_started,
+            rename_seq:    state.rename_seq,
             pending_listing: state.pending_listing.clone(),
             pending_error:   state.pending_error.clone(),
             du_sizes:        state.du_sizes.clone(),
@@ -4566,6 +4633,7 @@ impl AppState {
         self.rename_target = snap.rename_target.clone();
         self.rename_buf    = snap.rename_buf.clone();
         self.rename_just_started = snap.rename_just_started;
+        self.rename_seq    = snap.rename_seq;
         self.pending_listing         = snap.pending_listing.clone();
         self.pending_error           = snap.pending_error.clone();
         self.du_sizes                = snap.du_sizes.clone();

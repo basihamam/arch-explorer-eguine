@@ -236,29 +236,47 @@ pub fn render(
                                 .show(ui, |ui| {
                                     for entry in entries {
                                         let is_sel = state.selection.is_selected(&entry.path);
+                                        let is_renaming = state.rename_target.as_deref() == Some(&entry.path);
                                         let row_w = ui.available_width().max(120.0);
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                                         if ui.is_rect_visible(rect) {
-                                            draw_column_row(ui, t, entry, rect, is_sel, resp.hovered(), true);
+                                            draw_column_row(ui, t, entry, rect, is_sel, resp.hovered(), !is_renaming, is_renaming);
                                         }
-                                        if !state.drag.dragging && resp.hovered() {
-                                            crate::ui::file_grid::attach_delayed_hover_tooltip(&resp, ui, t, entry, is_sel);
-                                        }
-
-                                        if resp.clicked() {
-                                            let mods = ui.input(|i| i.modifiers);
-                                            if mods.ctrl {
-                                                state.selection.toggle(entry.path.clone());
-                                            } else {
-                                                state.selection.select_only(entry.path.clone());
+                                        if is_renaming {
+                                            let te_rect = Rect::from_min_max(
+                                                Pos2::new(rect.min.x + 26.0, rect.min.y + 2.0),
+                                                Pos2::new((rect.max.x - 6.0).max(rect.min.x + 86.0), rect.max.y - 2.0),
+                                            );
+                                            crate::ui::file_grid::render_inline_rename_edit(
+                                                ui,
+                                                t,
+                                                state,
+                                                "col_rename",
+                                                pane_tag,
+                                                entry,
+                                                te_rect,
+                                                FontId::new(t.typography.size_xs, FontFamily::Proportional),
+                                            );
+                                        } else {
+                                            if !state.drag.dragging && resp.hovered() {
+                                                crate::ui::file_grid::attach_delayed_hover_tooltip(&resp, ui, t, entry, is_sel);
                                             }
-                                            state.active_preview_path = Some(entry.path.clone());
-                                        }
-                                        if resp.double_clicked() {
-                                            if entry.is_dir {
-                                                pending_nav = Some((entry.path.clone(), None));
-                                            } else {
-                                                let _ = crate::backend::open_with::open_file_smart(&entry.path);
+
+                                            if resp.clicked() {
+                                                let mods = ui.input(|i| i.modifiers);
+                                                if mods.ctrl {
+                                                    state.selection.toggle(entry.path.clone());
+                                                } else {
+                                                    state.selection.select_only(entry.path.clone());
+                                                }
+                                                state.active_preview_path = Some(entry.path.clone());
+                                            }
+                                            if resp.double_clicked() {
+                                                if entry.is_dir {
+                                                    pending_nav = Some((entry.path.clone(), None));
+                                                } else {
+                                                    let _ = crate::backend::open_with::open_file_smart(&entry.path);
+                                                }
                                             }
                                         }
                                         if resp.secondary_clicked() {
@@ -391,7 +409,7 @@ fn render_async_column(
                             let row_w = ui.available_width().max(110.0);
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                             if ui.is_rect_visible(rect) {
-                                draw_column_row(ui, t, entry, rect, is_hl, resp.hovered(), false);
+                                draw_column_row(ui, t, entry, rect, is_hl, resp.hovered(), false, false);
                             }
                             if resp.clicked() {
                                 if entry.is_dir {
@@ -541,6 +559,7 @@ fn draw_column_row(
     selected: bool,
     hovered: bool,
     show_tag: bool,
+    hide_name: bool,
 ) {
     let c = &t.colors;
     let s = &t.shape;
@@ -563,6 +582,10 @@ fn draw_column_row(
         FontId::new(14.0, FontFamily::Proportional),
         ico_col,
     );
+
+    if hide_name {
+        return;
+    }
 
     let right_reserve = if entry.is_dir { 18.0 } else { 52.0 };
     let max_chars = ((rect.width() - 34.0 - right_reserve) / 7.2).floor().max(6.0) as usize;

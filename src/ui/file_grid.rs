@@ -249,6 +249,78 @@ fn canvas_allows_pointer(
     true
 }
 
+/// Shared inline rename text box used uniformly across Grid, Masonry, List, Compact, and Columns views.
+/// Properly converts the extension dot boundary into UTF-8 character indices, pre-focuses on frame 0
+/// before `TextEdit` mounts, and only commits on Enter / post-focus click-away (Esc always cancels).
+pub(crate) fn render_inline_rename_edit(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    prefix: &str,
+    pane_tag: &str,
+    entry: &FileEntry,
+    raw_rect: Rect,
+    font: FontId,
+) {
+    let min_h = 20.0_f32;
+    let adj_h = raw_rect.height().max(min_h);
+    let cy = raw_rect.center().y;
+    let te_rect = Rect::from_min_max(
+        Pos2::new(raw_rect.min.x, cy - adj_h * 0.5),
+        Pos2::new(raw_rect.max.x.max(raw_rect.min.x + 60.0), cy + adj_h * 0.5),
+    );
+    let te_id = Id::new((prefix, state.rename_seq, pane_tag, &entry.path));
+    let just_started = state.rename_just_started;
+
+    if just_started {
+        ui.memory_mut(|m| m.request_focus(te_id));
+        ui.scroll_to_rect(te_rect.expand(4.0), None);
+        let select_len = AppState::rename_initial_selection_chars(&state.rename_buf, entry.is_dir);
+        let mut te_state = egui::text_edit::TextEditState::load(ui.ctx(), te_id).unwrap_or_default();
+        te_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(select_len),
+        )));
+        te_state.store(ui.ctx(), te_id);
+    }
+
+    let te_resp = ui.put(
+        te_rect,
+        egui::TextEdit::singleline(&mut state.rename_buf)
+            .id(te_id)
+            .font(font)
+            .desired_width(te_rect.width())
+            .frame(true),
+    );
+    ui.painter().rect_stroke(
+        te_rect,
+        Rounding::same(t.shape.radius_sm),
+        Stroke::new(1.0_f32, t.colors.accent()),
+    );
+
+    if just_started {
+        if !te_resp.has_focus() {
+            te_resp.request_focus();
+        }
+        let select_len = AppState::rename_initial_selection_chars(&state.rename_buf, entry.is_dir);
+        let mut te_state = egui::text_edit::TextEditState::load(ui.ctx(), te_id).unwrap_or_default();
+        te_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(select_len),
+        )));
+        te_state.store(ui.ctx(), te_id);
+        state.rename_just_started = false;
+    } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+        state.commit_rename();
+    } else if te_resp.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            state.cancel_rename();
+        } else {
+            state.commit_rename();
+        }
+    }
+}
+
 impl GridHitArea {
     #[inline]
     pub fn contains(&self, p: Pos2) -> bool {
@@ -1169,29 +1241,46 @@ fn masonry_grid_item(
         }
 
         let name_center_y = rect.min.y + thumb_h + 6.0 + label_h / 2.0;
-        let text_color = if is_sel {
-            c.accent()
-        } else {
-            Color32::from_rgba_unmultiplied(c.text_primary().r(), c.text_primary().g(), c.text_primary().b(), (255.0 * opacity) as u8)
-        };
-
-        let start_y = name_center_y - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
-        for (li, line) in name_lines.iter().enumerate() {
-            let ly = start_y + li as f32 * line_spacing;
-            let is_last = li + 1 == name_lines.len();
-            // Ara satırlarda ASLA ellipsis olmamalıdır! Yalnızca son satır kesilebilir.
-            let display_line = if is_last {
-                truncate_to_width(ui, line, &font_id, max_text_w)
-            } else {
-                line.clone()
-            };
-            painter.text(
-                Pos2::new(rect.center().x, ly),
-                Align2::CENTER_CENTER,
-                display_line,
-                font_id.clone(),
-                text_color,
+        if is_renaming {
+            let te_rect = Rect::from_center_size(
+                Pos2::new(rect.center().x, name_center_y),
+                Vec2::new(max_text_w, 20.0),
             );
+            render_inline_rename_edit(
+                ui,
+                t,
+                state,
+                "masonry_rename",
+                pane_tag,
+                entry,
+                te_rect,
+                font_id.clone(),
+            );
+        } else {
+            let text_color = if is_sel {
+                c.accent()
+            } else {
+                Color32::from_rgba_unmultiplied(c.text_primary().r(), c.text_primary().g(), c.text_primary().b(), (255.0 * opacity) as u8)
+            };
+
+            let start_y = name_center_y - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
+            for (li, line) in name_lines.iter().enumerate() {
+                let ly = start_y + li as f32 * line_spacing;
+                let is_last = li + 1 == name_lines.len();
+                // Ara satırlarda ASLA ellipsis olmamalıdır! Yalnızca son satır kesilebilir.
+                let display_line = if is_last {
+                    truncate_to_width(ui, line, &font_id, max_text_w)
+                } else {
+                    line.clone()
+                };
+                painter.text(
+                    Pos2::new(rect.center().x, ly),
+                    Align2::CENTER_CENTER,
+                    display_line,
+                    font_id.clone(),
+                    text_color,
+                );
+            }
         }
 
         if has_badge {
@@ -1208,7 +1297,7 @@ fn masonry_grid_item(
         .or_else(|| ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.press_origin()).or(i.pointer.latest_pos())));
     let clicked_on_item = interact_pos.map_or(false, |p| hit_area.contains(p));
 
-    if resp.clicked() {
+    if resp.clicked() && !is_renaming {
         if clicked_on_item {
             let is_ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let is_shift = ui.input(|i| i.modifiers.shift);
@@ -1509,43 +1598,16 @@ fn grid_item(
                 Pos2::new(rect.center().x, y_name),
                 Vec2::new(max_text_w, 20.0),
             );
-            let te_id = Id::new(format!("grid_rename_{}_{}", pane_tag, entry.path));
-            let te_resp = ui.put(
+            render_inline_rename_edit(
+                ui,
+                t,
+                state,
+                "grid_rename",
+                pane_tag,
+                entry,
                 te_rect,
-                egui::TextEdit::singleline(&mut state.rename_buf)
-                    .id(te_id)
-                    .font(FontId::new(t.typography.size_xs, FontFamily::Proportional))
-                    .desired_width(max_text_w)
-                    .frame(true),
+                FontId::new(t.typography.size_xs, FontFamily::Proportional),
             );
-            if state.rename_just_started {
-                te_resp.request_focus();
-                let char_len = state.rename_buf.chars().count();
-                let select_len = if entry.is_dir {
-                    char_len
-                } else if let Some(dot_idx) = state.rename_buf.rfind('.') {
-                    dot_idx
-                } else {
-                    char_len
-                };
-                let mut te_state = egui::text_edit::TextEditState::load(ui.ctx(), te_id).unwrap_or_default();
-                te_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(select_len),
-                )));
-                te_state.store(ui.ctx(), te_id);
-                state.rename_just_started = false;
-            }
-
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                state.commit_rename();
-            } else if te_resp.lost_focus() {
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    state.cancel_rename();
-                } else {
-                    state.commit_rename();
-                }
-            }
         } else {
             // Text color: when selected, text stands out clearly in the accent pill
             let text_color = if is_sel {
@@ -2037,48 +2099,22 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     let name_x = actual_name_x;
 
                     if is_renaming {
-                        let te_w = (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(100.0);
+                        let te_w = (rect.min.x + layout.name_x_end - actual_name_x - 12.0).max(120.0);
+                        let te_h = (row_h - 4.0).clamp(20.0, 28.0);
                         let te_rect = Rect::from_min_size(
-                            Pos2::new(actual_name_x, rect.min.y + 4.0),
-                            Vec2::new(te_w, row_h - 8.0),
+                            Pos2::new(actual_name_x, rect.center().y - te_h * 0.5),
+                            Vec2::new(te_w, te_h),
                         );
-                        let te_id = Id::new(format!("list_rename_{}_{}", pane_tag, entry.path));
-                        let te_resp = ui.put(
+                        render_inline_rename_edit(
+                            ui,
+                            t,
+                            state,
+                            "list_rename",
+                            pane_tag,
+                            entry,
                             te_rect,
-                            egui::TextEdit::singleline(&mut state.rename_buf)
-                                .id(te_id)
-                                .font(FontId::new(t.typography.size_base, FontFamily::Proportional))
-                                .desired_width(te_w)
-                                .frame(true),
+                            FontId::new(t.typography.size_base, FontFamily::Proportional),
                         );
-                        if state.rename_just_started {
-                            te_resp.request_focus();
-                            let char_len = state.rename_buf.chars().count();
-                            let select_len = if entry.is_dir {
-                                char_len
-                            } else if let Some(dot_idx) = state.rename_buf.rfind('.') {
-                                dot_idx
-                            } else {
-                                char_len
-                            };
-                            let mut te_state = egui::text_edit::TextEditState::load(ui.ctx(), te_id).unwrap_or_default();
-                            te_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(select_len),
-                            )));
-                            te_state.store(ui.ctx(), te_id);
-                            state.rename_just_started = false;
-                        }
-
-                        if ui.input(|i| i.key_pressed(Key::Enter)) {
-                            state.commit_rename();
-                        } else if te_resp.lost_focus() {
-                            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                state.cancel_rename();
-                            } else {
-                                state.commit_rename();
-                            }
-                        }
                     } else {
                         render_list_name_cell(
                             ui,
@@ -2871,27 +2907,16 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                     Pos2::new(name_left, rect.min.y + 2.0),
                                     Pos2::new(name_right, rect.max.y - 2.0),
                                 );
-                                let te_id = Id::new(format!("compact_rename_{}_{}", pane_tag, entry.path));
-                                let te_resp = ui.put(
+                                render_inline_rename_edit(
+                                    ui,
+                                    t,
+                                    state,
+                                    "compact_rename",
+                                    pane_tag,
+                                    entry,
                                     te_rect,
-                                    egui::TextEdit::singleline(&mut state.rename_buf)
-                                        .id(te_id)
-                                        .font(name_font)
-                                        .frame(true),
+                                    name_font,
                                 );
-                                if state.rename_just_started {
-                                    te_resp.request_focus();
-                                    state.rename_just_started = false;
-                                }
-                                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                    state.commit_rename();
-                                } else if te_resp.lost_focus() {
-                                    if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                        state.cancel_rename();
-                                    } else {
-                                        state.commit_rename();
-                                    }
-                                }
                             } else {
                                 let display_name = truncate_to_width(ui, &entry.name, &name_font, avail_name_w);
                                 let name_color = if is_sel { c.accent() } else { c.text_primary() };

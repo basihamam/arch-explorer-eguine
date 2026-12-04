@@ -408,6 +408,8 @@ pub struct ThemeEngine {
     pub available: Vec<ThemeMeta>,
     last_check: std::time::Instant,
     watch_files: Vec<(PathBuf, Option<SystemTime>)>,
+    chooser_cached_id: Option<String>,
+    chooser_cached_theme: Option<AexTheme>,
 }
 
 impl ThemeEngine {
@@ -428,7 +430,33 @@ impl ThemeEngine {
             available,
             last_check: std::time::Instant::now(),
             watch_files,
+            chooser_cached_id: None,
+            chooser_cached_theme: None,
         }
+    }
+
+    /// Dosya Seçici için bağımsız tema çözümlemesi (`theme_id` boşsa ana temayı döndürür).
+    pub fn resolve_chooser_theme(&mut self, theme_id: &str) -> AexTheme {
+        let clean = theme_id.trim();
+        if clean.is_empty() || clean == self.active_id {
+            return self.active.clone();
+        }
+        if self.chooser_cached_id.as_deref() == Some(clean) {
+            if let Some(ref th) = self.chooser_cached_theme {
+                return th.clone();
+            }
+        }
+        let loaded = load_theme_with_watches(clean)
+            .map(|(th, _)| th)
+            .unwrap_or_else(|| self.active.clone());
+        self.chooser_cached_id = Some(clean.to_string());
+        self.chooser_cached_theme = Some(loaded.clone());
+        loaded
+    }
+
+    pub fn invalidate_chooser_theme_cache(&mut self) {
+        self.chooser_cached_id = None;
+        self.chooser_cached_theme = None;
     }
 
     /// Tema değiştir
@@ -445,6 +473,7 @@ impl ThemeEngine {
         self.active = theme;
         self.active_id = id.to_string();
         self.watch_files = watch_files;
+        self.invalidate_chooser_theme_cache();
         save_theme_name(id);
 
         log::info!("Tema değiştirildi: {}", id);

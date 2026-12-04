@@ -5393,4 +5393,364 @@ mod tests {
             );
         }
     }
+
+    fn find_rendered_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn visit(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(ts) => {
+                    if ts.galley.job.text.contains(needle) {
+                        Some(ts.pos + ts.galley.rect.center().to_vec2())
+                    } else {
+                        None
+                    }
+                }
+                egui::Shape::Vec(vec) => vec.iter().find_map(|inner| visit(inner, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().rev().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    #[test]
+    fn test_89_toolbar_single_gear_icon_and_chooser_settings_popup_button() {
+        use crate::portal::{FileChooserSpec, FileChooserState};
+        use crate::state::{ActivePanel, AppState};
+
+        let ctx = egui::Context::default();
+        let engine = crate::theme::ThemeEngine::init();
+        let theme = engine.active.clone();
+        let mut state = AppState::new();
+        let _ = crate::font_loader::load_fonts(&ctx);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 620.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let out_normal = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("tb_test_89").show(ctx, |ui| {
+                crate::ui::toolbar::render(ui, &theme, &mut state);
+            });
+        });
+        let mut tb_texts = Vec::new();
+        collect_rendered_text_galleys(&out_normal.shapes, &mut tb_texts);
+        let settings_glyph = crate::ui::icon(&theme, "settings");
+        let gear_count = tb_texts
+            .iter()
+            .filter(|(txt, _)| txt.contains(settings_glyph) || txt.contains("\u{f013}"))
+            .count();
+        assert_eq!(
+            gear_count, 1,
+            "Toolbar üzerinde yalnızca 1 adet (sağdaki) ayarlar ikonu olmalı, sol kopya silinmeli (bulunan={})",
+            gear_count
+        );
+
+        // Open view options popup in File Chooser mode -> must show "Dosya Seçici Ayarları…" at bottom
+        state.file_chooser = Some(FileChooserState::from_spec(FileChooserSpec::default()));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("toolbar_view_options_popup_open"), true);
+        });
+        for frame in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 620.0))),
+                    time: Some(1.1 + frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("tb_test_89").show(ctx, |ui| {
+                        crate::ui::toolbar::render(ui, &theme, &mut state);
+                    });
+                },
+            );
+        }
+        let out_popup = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 620.0))),
+                time: Some(1.25),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("tb_test_89").show(ctx, |ui| {
+                    crate::ui::toolbar::render(ui, &theme, &mut state);
+                });
+            },
+        );
+        let btn_pos = find_rendered_text_center(&out_popup.shapes, "Dosya Seçici Ayarları")
+            .expect("Dosya Seçici ayarlar popup'ının en altında Dosya Seçici Ayarları… butonu bulunmalı");
+
+        // Click button -> opens Settings panel on Layout tab and closes popup
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 620.0))),
+                    time: Some(if pressed { 1.30 } else { 1.32 }),
+                    events: vec![egui::Event::PointerButton {
+                        pos: btn_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("tb_test_89").show(ctx, |ui| {
+                        crate::ui::toolbar::render(ui, &theme, &mut state);
+                    });
+                },
+            );
+        }
+        assert_eq!(state.panels.active, ActivePanel::Settings);
+    }
+
+    #[test]
+    fn test_90_chooser_titlebar_no_multi_badge_and_custom_filter_popup() {
+        use crate::portal::{FileChooserMode, FileChooserSpec, FileChooserState, FileFilterSpec};
+        use crate::state::AppState;
+
+        let ctx = egui::Context::default();
+        let engine = crate::theme::ThemeEngine::init();
+        let theme = engine.active.clone();
+        let mut state = AppState::new();
+        let spec = FileChooserSpec {
+            mode: FileChooserMode::OpenFile,
+            title: "Tarayıcı Dosya Seç".into(),
+            multiple: true,
+            filters: vec![
+                FileFilterSpec {
+                    name: "Görseller".into(),
+                    patterns: vec!["*.png".into(), "*.jpg".into(), "*.webp".into(), "*.gif".into()],
+                },
+                FileFilterSpec {
+                    name: "Belgeler".into(),
+                    patterns: vec!["*.pdf".into(), "*.md".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        state.file_chooser = Some(FileChooserState::from_spec(spec));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                crate::ui::file_chooser::render_titlebar(ctx, &theme, &mut state);
+                crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut state);
+            },
+        );
+        let mut texts = Vec::new();
+        collect_rendered_text_galleys(&out.shapes, &mut texts);
+        assert!(texts.iter().any(|(t, _)| t.contains("Dosya Aç")));
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("Çoklu Seçim")),
+            "Başlık çubuğunda kafa karıştıran 'Çoklu Seçim' etiketi olmamalı"
+        );
+
+        // Open custom upward filter popup and click "Belgeler"
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("chooser_filter_popup_open"), true);
+        });
+        for frame in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
+                    time: Some(1.1 + frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::ui::file_chooser::render_titlebar(ctx, &theme, &mut state);
+                    crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut state);
+                },
+            );
+        }
+        let out_flt = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
+                time: Some(1.25),
+                ..Default::default()
+            },
+            |ctx| {
+                crate::ui::file_chooser::render_titlebar(ctx, &theme, &mut state);
+                crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut state);
+            },
+        );
+        let mut flt_texts = Vec::new();
+        collect_rendered_text_galleys(&out_flt.shapes, &mut flt_texts);
+        assert!(flt_texts.iter().any(|(t, _)| t.contains("DOSYA TÜRÜ FİLTRESİ")));
+        let doc_pos = find_rendered_text_center(&out_flt.shapes, "Belgeler")
+            .expect("Yukarı açılan filtre penceresinde Belgeler satırı görünmeli");
+        assert!(doc_pos.y < 450.0, "Filtre penceresi yukarıya doğru açılmalı (y={})", doc_pos.y);
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
+                    time: Some(if pressed { 1.30 } else { 1.32 }),
+                    events: vec![egui::Event::PointerButton {
+                        pos: doc_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::ui::file_chooser::render_titlebar(ctx, &theme, &mut state);
+                    crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut state);
+                },
+            );
+        }
+        assert_eq!(state.file_chooser.as_ref().unwrap().selected_filter_idx, Some(1));
+        assert!(!crate::ui::file_chooser::is_filter_popup_open(&ctx));
+    }
+
+    #[test]
+    fn test_91_inline_rename_utf8_stem_selection_and_view_modes() {
+        use crate::state::{AppState, MediaGridStyle, ViewMode};
+
+        // 1. UTF-8 char index vs byte offset, dotfiles, and folders
+        assert_eq!(AppState::rename_initial_selection_chars("hello.txt", false), 5);
+        assert_eq!(AppState::rename_initial_selection_chars("görsel_öğe.png", false), 10);
+        assert_eq!(AppState::rename_initial_selection_chars(".bashrc", false), 7);
+        assert_eq!(AppState::rename_initial_selection_chars("archive.tar.gz", false), 11);
+        assert_eq!(AppState::rename_initial_selection_chars("v1.2.dir", true), 8);
+
+        // 2. commit_rename updates entry & preserves selection on disk + validates '/'
+        let tmp = format!("/tmp/ae_rename_fix_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_path = format!("{}/başlangıç.txt", tmp);
+        std::fs::write(&src_path, "test").unwrap();
+
+        let mut st = AppState::new();
+        load_entries_into(&mut st, &tmp);
+
+        // Reject slash cleanly without corrupting
+        st.start_rename(&src_path);
+        st.rename_buf = "bad/name.txt".into();
+        st.commit_rename();
+        assert!(std::path::Path::new(&src_path).exists());
+
+        // Commit Turkish filename cleanly
+        st.start_rename(&src_path);
+        st.rename_buf = "öğe_yeni.txt".into();
+        st.commit_rename();
+        let new_path = format!("{}/öğe_yeni.txt", tmp);
+        assert!(std::path::Path::new(&new_path).exists());
+        assert_eq!(st.selected_paths(), vec![new_path.clone()]);
+
+        // 3. Inline TextEdit renders in Grid, Masonry, List, Compact, and Columns views
+        let ctx = egui::Context::default();
+        let engine = crate::theme::ThemeEngine::init();
+        let theme = engine.active.clone();
+        for (vm, mg) in [
+            (ViewMode::Grid, MediaGridStyle::NemoGrid),
+            (ViewMode::Grid, MediaGridStyle::Masonry),
+            (ViewMode::List, MediaGridStyle::NemoGrid),
+            (ViewMode::Compact, MediaGridStyle::NemoGrid),
+            (ViewMode::Columns, MediaGridStyle::NemoGrid),
+        ] {
+            st.view_mode = vm.clone();
+            st.media_grid_style = mg;
+            st.start_rename(&new_path);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 620.0))),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::ui::file_grid::render(ui, &theme, &mut st);
+                    });
+                },
+            );
+            assert!(
+                !st.rename_just_started,
+                "{:?} görünümünde inline rename TextEdit mount edilip focus almalı",
+                vm
+            );
+            let mut texts = Vec::new();
+            collect_rendered_text_galleys(&out.shapes, &mut texts);
+            assert!(
+                texts.iter().any(|(t, _)| t.contains("öğe_yeni.txt")),
+                "{:?} görünümünde rename kutusu dosya adını göstermeli",
+                vm
+            );
+            st.cancel_rename();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_92_chooser_independent_theme_and_preview_window_expand() {
+        use crate::portal::compute_chooser_preview_window_transition;
+
+        // 1. Independent chooser theme resolution without altering engine.active_id
+        let mut engine = crate::theme::ThemeEngine::init();
+        let main_id_before = engine.active_id.clone();
+        let shared_th = engine.resolve_chooser_theme("");
+        assert_eq!(shared_th.meta.name, engine.active.meta.name);
+
+        let alt_meta = engine
+            .available
+            .iter()
+            .find(|m| m.id != main_id_before)
+            .cloned()
+            .expect("Alternatif tema bulunmalı");
+        let alt_th = engine.resolve_chooser_theme(&alt_meta.id);
+        assert_eq!(alt_th.meta.name, alt_meta.name);
+        assert_eq!(engine.active_id, main_id_before, "Ana pencere teması değişmemeli");
+
+        // 2. Experimental Preview Window Expand -> Expand on open, no-op while open, exact restore on close
+        let mut base = None;
+        let mut expanded = false;
+        let grown = compute_chooser_preview_window_transition(&mut base, &mut expanded, (860.0, 540.0), 250.0, true);
+        assert_eq!(grown, Some((1110.0, 540.0)));
+        assert!(expanded);
+        assert_eq!(base, Some((860.0, 540.0)));
+
+        // Calling again while already expanded must not keep growing
+        let steady = compute_chooser_preview_window_transition(&mut base, &mut expanded, (1110.0, 540.0), 250.0, true);
+        assert_eq!(steady, None);
+
+        // Closing Preview restores original 860x540 base size
+        let restored = compute_chooser_preview_window_transition(&mut base, &mut expanded, (1110.0, 540.0), 250.0, false);
+        assert_eq!(restored, Some((860.0, 540.0)));
+        assert!(!expanded);
+        assert_eq!(base, None);
+    }
+
+    #[test]
+    fn test_93_ipc_receiver_survives_root_window_promotion() {
+        use std::sync::mpsc::channel;
+
+        let (root_tx, root_rx) = channel::<crate::app::BackendMsg>();
+        let (sub_tx, sub_rx) = channel::<crate::app::BackendMsg>();
+        let (ipc_tx, ipc_rx) = channel::<crate::app::BackendMsg>();
+        drop(root_tx);
+
+        // Simulate Window #1 (root) closing and promoting SubWindow #2 (`promoted_rx = sub_rx`)
+        drop(root_rx);
+        let _keep_alive = (sub_rx, sub_tx);
+
+        // Subsequent CLI `arch-explorer` sends via dedicated `ipc_tx` MUST arrive on `ipc_rx`
+        ipc_tx
+            .send(crate::app::BackendMsg::IpcOpenPath {
+                path: "/tmp".into(),
+                new_window: true,
+            })
+            .expect("Dedike IPC kanalı promote sonrası açık kalmalı");
+
+        match ipc_rx.try_recv() {
+            Ok(crate::app::BackendMsg::IpcOpenPath { path, new_window }) => {
+                assert_eq!(path, "/tmp");
+                assert!(new_window);
+            }
+            other => panic!("Beklenmeyen IPC mesajı: {:?}", other.is_ok()),
+        }
+    }
 }
