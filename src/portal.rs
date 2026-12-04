@@ -589,15 +589,21 @@ impl ArchExplorerPortalBackend {
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl ArchExplorerPortalBackend {
+    #[zbus(property)]
+    async fn version(&self) -> u32 {
+        3
+    }
+
     async fn open_file(
         &self,
         #[zbus(connection)] conn: &zbus::Connection,
         handle: zbus::zvariant::ObjectPath<'_>,
-        _app_id: &str,
+        app_id: &str,
         _parent_window: &str,
         title: &str,
         options: HashMap<String, zbus::zvariant::OwnedValue>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        log::info!("Portal OpenFile requested (app_id={}, title={})", app_id, title);
         let spec = build_spec_from_portal_options(FileChooserMode::OpenFile, title, &options);
         Self::invoke_chooser(conn, handle, spec).await
     }
@@ -606,11 +612,12 @@ impl ArchExplorerPortalBackend {
         &self,
         #[zbus(connection)] conn: &zbus::Connection,
         handle: zbus::zvariant::ObjectPath<'_>,
-        _app_id: &str,
+        app_id: &str,
         _parent_window: &str,
         title: &str,
         options: HashMap<String, zbus::zvariant::OwnedValue>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        log::info!("Portal SaveFile requested (app_id={}, title={})", app_id, title);
         let spec = build_spec_from_portal_options(FileChooserMode::SaveFile, title, &options);
         Self::invoke_chooser(conn, handle, spec).await
     }
@@ -619,11 +626,12 @@ impl ArchExplorerPortalBackend {
         &self,
         #[zbus(connection)] conn: &zbus::Connection,
         handle: zbus::zvariant::ObjectPath<'_>,
-        _app_id: &str,
+        app_id: &str,
         _parent_window: &str,
         title: &str,
         options: HashMap<String, zbus::zvariant::OwnedValue>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        log::info!("Portal SaveFiles requested (app_id={}, title={})", app_id, title);
         let spec = build_spec_from_portal_options(FileChooserMode::SaveFiles, title, &options);
         Self::invoke_chooser(conn, handle, spec).await
     }

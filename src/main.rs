@@ -72,6 +72,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // ── Portal Hazır Kontrolü (--check-portal) ───────────────────────
+    if args.iter().any(|a| a == "--check-portal") {
+        println!("arch-explorer-portal-ready v{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // ── XDG Desktop Portal Dosya Seçici D-Bus Servisi (--xdg-portal) ──
     if args.iter().any(|a| a == "--xdg-portal") {
         env_logger::Builder::from_default_env()
