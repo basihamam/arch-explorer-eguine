@@ -166,7 +166,7 @@ pub fn render_bottom_bar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                 ui.add_space(4.0);
 
                 let has_filters = !fc_snapshot.spec.filters.is_empty();
-                let filter_w = if has_filters { 210.0_f32 } else { 0.0_f32 };
+                let filter_w = if has_filters { 216.0_f32 } else { 0.0_f32 };
                 let input_w = (ui.available_width() - filter_w - 16.0).max(160.0);
 
                 let te = ui.add_sized(
@@ -187,13 +187,40 @@ pub fn render_bottom_bar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
 
                 if has_filters {
                     ui.add_space(6.0);
-                    render_filter_dropdown_button(
-                        ui,
-                        t,
-                        &fc_snapshot.spec.filters,
-                        &mut new_filter_idx,
-                        filter_w - 8.0,
-                    );
+                    let cur_name = new_filter_idx
+                        .and_then(|i| fc_snapshot.spec.filters.get(i))
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("Tüm Dosyalar");
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+                        egui::ComboBox::from_id_salt("chooser_filter_combo")
+                            .width(210.0)
+                            .height(210.0)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .selected_text(RichText::new(truncate_chars(cur_name, 22)).size(t.typography.size_sm))
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(210.0);
+                                ui.set_max_width(276.0);
+                                ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
+                                ui.selectable_value(
+                                    &mut new_filter_idx,
+                                    None,
+                                    RichText::new("Tüm Dosyalar (*)").size(t.typography.size_sm),
+                                );
+                                for (idx, flt) in fc_snapshot.spec.filters.iter().enumerate() {
+                                    let (label, full_hint) = format_filter_combo_option(&flt.name, &flt.patterns);
+                                    let r = ui.selectable_value(
+                                        &mut new_filter_idx,
+                                        Some(idx),
+                                        RichText::new(label).size(t.typography.size_sm),
+                                    );
+                                    if !full_hint.is_empty() {
+                                        r.on_hover_text(full_hint);
+                                    }
+                                }
+                            });
+                    });
                 }
             });
 
@@ -437,31 +464,6 @@ pub fn cancel_chooser(ctx: &Context, state: &mut AppState) {
     ctx.send_viewport_cmd(ViewportCommand::Close);
 }
 
-const CHOOSER_FILTER_POPUP_OPEN_KEY: &str = "chooser_filter_popup_open";
-const CHOOSER_FILTER_POPUP_JUST_TOGGLED_KEY: &str = "chooser_filter_popup_just_toggled";
-
-pub fn is_filter_popup_open(ctx: &Context) -> bool {
-    ctx.data_mut(|d| d.get_temp::<bool>(Id::new(CHOOSER_FILTER_POPUP_OPEN_KEY)).unwrap_or(false))
-}
-
-pub fn close_filter_popup(ctx: &Context) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(CHOOSER_FILTER_POPUP_OPEN_KEY), false));
-}
-
-fn summarize_filter_patterns(patterns: &[String]) -> (String, String) {
-    if patterns.is_empty() {
-        return ("*".to_string(), "Tüm dosyalar".to_string());
-    }
-    let full = patterns.join(", ");
-    let compact = if patterns.len() <= 2 {
-        let joined = patterns.join(" ");
-        truncate_chars(&joined, 18)
-    } else {
-        format!("{} +{}", truncate_chars(&patterns[0], 9), patterns.len() - 1)
-    };
-    (compact, full)
-}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -471,250 +473,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_filter_option_row(
-    ui: &mut Ui,
-    t: &AexTheme,
-    label: &str,
-    badge: &str,
-    hover_full: &str,
-    active: bool,
-) -> bool {
-    let c = &t.colors;
-    let s = &t.shape;
-    let row_w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let fill = if active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 32)
-        } else if resp.hovered() {
-            c.bg_surface1()
-        } else {
-            Color32::TRANSPARENT
-        };
-        let stroke = if active {
-            Stroke::new(1.0_f32, c.accent())
-        } else {
-            Stroke::NONE
-        };
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), fill);
-        if stroke != Stroke::NONE {
-            ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), stroke);
-        }
-
-        let check_col = if active { c.accent() } else { Color32::TRANSPARENT };
-        ui.painter().text(
-            Pos2::new(rect.left() + 10.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::new(11.0, FontFamily::Proportional),
-            check_col,
-        );
-
-        let badge_w = if badge.is_empty() { 0.0 } else { (badge.chars().count() as f32 * 5.8 + 14.0).min(108.0) };
-        let label_max_chars = ((rect.width() - badge_w - 32.0) / 6.2).floor().max(8.0) as usize;
-        let lbl_col = if active { c.text_primary() } else { c.text_secondary() };
-        ui.painter().text(
-            Pos2::new(rect.left() + 24.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            truncate_chars(label, label_max_chars),
-            FontId::new(t.typography.size_xs, FontFamily::Proportional),
-            lbl_col,
-        );
-
-        if !badge.is_empty() {
-            let b_rect = Rect::from_min_max(
-                Pos2::new((rect.right() - badge_w - 4.0).max(rect.left() + 80.0), rect.center().y - 8.5),
-                Pos2::new(rect.right() - 4.0, rect.center().y + 8.5),
-            );
-            ui.painter().rect_filled(
-                b_rect,
-                Rounding::same(s.radius_sm),
-                if active {
-                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 24)
-                } else {
-                    c.bg_surface0()
-                },
-            );
-            ui.painter().text(
-                b_rect.center(),
-                Align2::CENTER_CENTER,
-                badge,
-                FontId::new(9.5, FontFamily::Monospace),
-                if active { c.accent() } else { c.text_hint() },
-            );
-        }
+/// ComboBox satırlarını hem ne çok uzun ne çok küçük olmayacak dengeli uzunlukta biçimlendirir;
+/// tüm uzantı listesi hover tooltip olarak döner.
+pub fn format_filter_combo_option(name: &str, patterns: &[String]) -> (String, String) {
+    let clean_name = truncate_chars(name.trim(), 18);
+    if patterns.is_empty() {
+        return (clean_name, String::new());
     }
-
-    if !hover_full.is_empty() && hover_full != label {
-        resp.on_hover_text(format!("{}\n{}", label, hover_full)).clicked()
+    let full = format!("{} ({})", name.trim(), patterns.join(", "));
+    let summary = if patterns.len() <= 2 {
+        patterns.join(", ")
     } else {
-        resp.clicked()
-    }
-}
-
-fn render_filter_dropdown_button(
-    ui: &mut Ui,
-    t: &AexTheme,
-    filters: &[crate::portal::FileFilterSpec],
-    selected_idx: &mut Option<usize>,
-    btn_w: f32,
-) {
-    let c = &t.colors;
-    let s = &t.shape;
-    let open_id = Id::new(CHOOSER_FILTER_POPUP_OPEN_KEY);
-    let toggled_id = Id::new(CHOOSER_FILTER_POPUP_JUST_TOGGLED_KEY);
-
-    let mut is_open: bool = ui.ctx().data_mut(|d| d.get_temp(open_id).unwrap_or(false));
-    let cur_flt = selected_idx.and_then(|i| filters.get(i));
-    let cur_name = cur_flt.map(|f| f.name.as_str()).unwrap_or("Tüm Dosyalar");
-    let (_, cur_full) = cur_flt
-        .map(|f| summarize_filter_patterns(&f.patterns))
-        .unwrap_or_else(|| ("*".into(), "Tüm dosyalar (*)".into()));
-
-    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(btn_w.max(120.0), 26.0), Sense::click());
-    if ui.is_rect_visible(btn_rect) {
-        let fill = if is_open || btn_resp.hovered() {
-            c.bg_surface2()
-        } else {
-            c.bg_surface1()
-        };
-        let border = if is_open { c.accent() } else { c.border() };
-        ui.painter().rect_filled(btn_rect, Rounding::same(s.radius_sm), fill);
-        ui.painter().rect_stroke(btn_rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, border));
-
-        ui.painter().text(
-            Pos2::new(btn_rect.left() + 9.0, btn_rect.center().y),
-            Align2::LEFT_CENTER,
-            "\u{f0b0}",
-            FontId::new(10.5, FontFamily::Monospace),
-            if is_open { c.accent() } else { c.text_hint() },
-        );
-
-        let max_chars = ((btn_rect.width() - 46.0) / 6.2).floor().max(8.0) as usize;
-        ui.painter().text(
-            Pos2::new(btn_rect.left() + 26.0, btn_rect.center().y),
-            Align2::LEFT_CENTER,
-            truncate_chars(cur_name, max_chars),
-            FontId::new(t.typography.size_xs, FontFamily::Proportional),
-            c.text_primary(),
-        );
-
-        ui.painter().text(
-            Pos2::new(btn_rect.right() - 10.0, btn_rect.center().y),
-            Align2::CENTER_CENTER,
-            if is_open { "▴" } else { "▾" },
-            FontId::new(11.0, FontFamily::Proportional),
-            if is_open { c.accent() } else { c.text_hint() },
-        );
-    }
-
-    let clicked = btn_resp
-        .on_hover_text(format!("Filtre: {} ({})", cur_name, cur_full))
-        .clicked();
-    if clicked {
-        is_open = !is_open;
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(open_id, is_open);
-            d.insert_temp(toggled_id, true);
-        });
-    }
-
-    if !is_open {
-        return;
-    }
-
-    let screen = ui.ctx().screen_rect();
-    let popup_w = 276.0_f32.clamp(btn_w, (screen.width() - 16.0).max(btn_w));
-    let popup_x = (btn_rect.right() - popup_w).clamp(8.0, (screen.width() - popup_w - 8.0).max(8.0));
-    let anchor_y = (btn_rect.top() - 6.0).max(76.0);
-    let max_scroll_h = (anchor_y - 44.0).clamp(96.0, 230.0);
-
-    let mut close_now = false;
-    let mut popup_outer_rect = Rect::NOTHING;
-
-    egui::Area::new(Id::new("chooser_filter_popup_area"))
-        .pivot(Align2::LEFT_BOTTOM)
-        .fixed_pos(Pos2::new(popup_x, anchor_y))
-        .order(Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            let frame_resp = egui::Frame {
-                fill: c.bg_mantle(),
-                rounding: Rounding::same(s.radius_md),
-                stroke: Stroke::new(1.0_f32, c.accent_dim()),
-                shadow: epaint::Shadow {
-                    offset: Vec2::new(0.0, 4.0),
-                    blur: 14.0,
-                    spread: 0.0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 100),
-                },
-                inner_margin: Margin::same(7.0),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.set_width(popup_w - 14.0);
-                ui.label(
-                    RichText::new("DOSYA TÜRÜ FİLTRESİ")
-                        .size(9.5)
-                        .color(c.text_hint())
-                        .strong(),
-                );
-                ui.add_space(3.0);
-                ui.painter().hline(
-                    ui.cursor().left()..=ui.cursor().right(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0_f32, c.border()),
-                );
-                ui.add_space(4.0);
-
-                ScrollArea::vertical()
-                    .id_salt("chooser_filter_popup_scroll")
-                    .max_height(max_scroll_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if render_filter_option_row(
-                            ui,
-                            t,
-                            "Tüm Dosyalar",
-                            "*",
-                            "Tüm dosyalar (*)",
-                            selected_idx.is_none(),
-                        ) {
-                            *selected_idx = None;
-                            close_now = true;
-                        }
-                        for (idx, flt) in filters.iter().enumerate() {
-                            let (badge, full) = summarize_filter_patterns(&flt.patterns);
-                            if render_filter_option_row(
-                                ui,
-                                t,
-                                &flt.name,
-                                &badge,
-                                &full,
-                                *selected_idx == Some(idx),
-                            ) {
-                                *selected_idx = Some(idx);
-                                close_now = true;
-                            }
-                        }
-                    });
-            });
-            popup_outer_rect = frame_resp.response.rect;
-        });
-
-    let just_toggled: bool = ui.ctx().data_mut(|d| d.get_temp(toggled_id).unwrap_or(false));
-    ui.ctx().data_mut(|d| d.remove::<bool>(toggled_id));
-
-    if !just_toggled && ui.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked()) {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) {
-            if !popup_outer_rect.contains(pos) && !btn_rect.contains(pos) {
-                close_now = true;
-            }
-        }
-    }
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        close_now = true;
-    }
-    if close_now {
-        close_filter_popup(ui.ctx());
-    }
+        format!("{}, {}, +{}", patterns[0], patterns[1], patterns.len() - 2)
+    };
+    let short = truncate_chars(&format!("{} ({})", clean_name, summary), 34);
+    (short, full)
 }

@@ -5549,15 +5549,33 @@ mod tests {
             "Başlık çubuğunda kafa karıştıran 'Çoklu Seçim' etiketi olmamalı"
         );
 
-        // Open custom upward filter popup and click "Belgeler"
-        ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("chooser_filter_popup_open"), true);
-        });
-        for frame in 0..2 {
+        // Click restored balanced ComboBox and pick "Belgeler"
+        let (concise, full) = crate::ui::file_chooser::format_filter_combo_option(
+            "Görseller",
+            &[
+                "*.png".into(),
+                "*.jpg".into(),
+                "*.jpeg".into(),
+                "*.webp".into(),
+                "*.gif".into(),
+            ],
+        );
+        assert!(concise.chars().count() <= 34 && concise.contains("+3"), "Uzun kalıp listesi kısaltılmalı: {}", concise);
+        assert!(full.contains("*.webp"));
+
+        let combo_pos = find_rendered_text_center(&out.shapes, "Görseller")
+            .expect("Alt çubukta ComboBox filtre düğmesi görünmeli");
+        for pressed in [true, false] {
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
-                    time: Some(1.1 + frame as f64 * 0.05),
+                    time: Some(if pressed { 1.10 } else { 1.12 }),
+                    events: vec![egui::Event::PointerButton {
+                        pos: combo_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
                     ..Default::default()
                 },
                 |ctx| {
@@ -5569,7 +5587,7 @@ mod tests {
         let out_flt = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 540.0))),
-                time: Some(1.25),
+                time: Some(1.20),
                 ..Default::default()
             },
             |ctx| {
@@ -5577,12 +5595,8 @@ mod tests {
                 crate::ui::file_chooser::render_bottom_bar(ctx, &theme, &mut state);
             },
         );
-        let mut flt_texts = Vec::new();
-        collect_rendered_text_galleys(&out_flt.shapes, &mut flt_texts);
-        assert!(flt_texts.iter().any(|(t, _)| t.contains("DOSYA TÜRÜ FİLTRESİ")));
         let doc_pos = find_rendered_text_center(&out_flt.shapes, "Belgeler")
-            .expect("Yukarı açılan filtre penceresinde Belgeler satırı görünmeli");
-        assert!(doc_pos.y < 450.0, "Filtre penceresi yukarıya doğru açılmalı (y={})", doc_pos.y);
+            .expect("Açılan ComboBox listesinde Belgeler seçeneği görünmeli");
 
         for pressed in [true, false] {
             let _ = ctx.run(
@@ -5604,7 +5618,6 @@ mod tests {
             );
         }
         assert_eq!(state.file_chooser.as_ref().unwrap().selected_filter_idx, Some(1));
-        assert!(!crate::ui::file_chooser::is_filter_popup_open(&ctx));
     }
 
     #[test]
@@ -5752,5 +5765,35 @@ mod tests {
             }
             other => panic!("Beklenmeyen IPC mesajı: {:?}", other.is_ok()),
         }
+    }
+
+    #[test]
+    fn test_94_hyprland_lua_resize_and_client_lookup() {
+        use crate::portal::{build_hyprland_resize_lua, find_chooser_window_in_clients};
+
+        let clients: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"address": "0x1111", "pid": 100, "class": "arch-explorer-chooser", "floating": true},
+                {"address": "0x2222", "pid": 4242, "class": "arch-explorer-chooser", "floating": false}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_chooser_window_in_clients(&clients, 4242),
+            Some(("0x2222".to_string(), false)),
+            "Birden fazla seçici penceresinde tam PID eşleşmesi öncelikli olmalı"
+        );
+        assert_eq!(
+            find_chooser_window_in_clients(&clients, 9999),
+            Some(("0x1111".to_string(), true)),
+            "PID yoksa app_id yedek eşleşmesi çalışmalı"
+        );
+
+        let lua = build_hyprland_resize_lua("0x2222", 1106, 540);
+        assert!(lua.contains("hl.window.resize"));
+        assert!(lua.contains("hl.dsp.window.resize"));
+        assert!(lua.contains("hl.dsp.window.float"));
+        assert!(lua.contains("address:0x2222"));
+        assert!(lua.contains("x = 1106, y = 540"));
     }
 }

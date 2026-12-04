@@ -361,12 +361,12 @@ fn unsafe_uid_fallback() -> u32 {
 }
 
 pub fn ensure_hyprland_chooser_rules(his: &str) {
-    // Hyprland 0.53+ (.conf)
+    // Hyprland 0.53+ (.conf) — yalnizca float + center (kalici size kurali preview buyumesini kilitlemesin)
     let _ = hyprctl_cmd(
         Some(his),
         &[
             "--batch",
-            "keyword windowrule float on, match:class ^(arch-explorer-chooser)$ ; keyword windowrule center on, match:class ^(arch-explorer-chooser)$ ; keyword windowrule size 860 540, match:class ^(arch-explorer-chooser)$",
+            "keyword windowrule float on, match:class ^(arch-explorer-chooser)$ ; keyword windowrule center on, match:class ^(arch-explorer-chooser)$",
         ],
     );
     // Hyprland <= 0.52 (.conf) fallback
@@ -374,17 +374,90 @@ pub fn ensure_hyprland_chooser_rules(his: &str) {
         Some(his),
         &[
             "--batch",
-            "keyword windowrulev2 float, class:^(arch-explorer-chooser)$ ; keyword windowrulev2 center, class:^(arch-explorer-chooser)$ ; keyword windowrulev2 size 860 540, class:^(arch-explorer-chooser)$",
+            "keyword windowrulev2 float, class:^(arch-explorer-chooser)$ ; keyword windowrulev2 center, class:^(arch-explorer-chooser)$",
         ],
     );
-    // Hyprland 0.53+ Lua config provider fallback
+    // Hyprland 0.55+/0.57 Lua config API
     let _ = hyprctl_cmd(
         Some(his),
         &[
             "eval",
-            "if not _G.__ae_chooser_rule_set then _G.__ae_chooser_rule_set = true; pcall(function() hl.window_rule({ name = 'arch-explorer-chooser-float', match = { class = '^(arch-explorer-chooser)$' }, float = true, center = true, size = '860 540' }) end) end",
+            "if not _G.__ae_chooser_rule_v2 then _G.__ae_chooser_rule_v2 = true; pcall(function() hl.window_rule({ name = 'arch-explorer-chooser-float', match = { class = '^(arch-explorer-chooser)$' }, float = true, center = true }) end) end",
         ],
     );
+}
+
+/// Hyprland 0.57.2 Lua `eval` betiği üretir (float + `hl.window.resize` + `hl.dsp.window.resize` fallback).
+pub fn build_hyprland_resize_lua(addr: &str, w: i32, h: i32) -> String {
+    let addr_sel = if addr.starts_with("address:") {
+        addr.to_string()
+    } else {
+        format!("address:{}", addr)
+    };
+    format!(
+        "pcall(function() hl.dispatch(hl.dsp.window.float({{ action = 'float', window = '{0}' }})) end); \
+         local ok = pcall(function() hl.window.resize({{ x = {1}, y = {2}, relative = false, window = '{0}' }}) end); \
+         if not ok then local ok2 = pcall(function() hl.dispatch(hl.dsp.window.resize({{ x = {1}, y = {2}, relative = false, window = '{0}' }})) end); if not ok2 then error('resize failed') end end",
+        addr_sel, w, h
+    )
+}
+
+/// `hyprctl clients -j` çıktısından Dosya Seçici penceresini öncelikle PID, yoksa app_id ile bulur.
+pub fn find_chooser_window_in_clients(arr: &[serde_json::Value], my_pid: u64) -> Option<(String, bool)> {
+    let mut class_fallback: Option<(String, bool)> = None;
+    for c in arr {
+        let addr = match c.get("address").and_then(|v| v.as_str()) {
+            Some(a) if !a.is_empty() => a.to_string(),
+            _ => continue,
+        };
+        let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+        if c.get("pid").and_then(|v| v.as_u64()) == Some(my_pid) {
+            return Some((addr, floating));
+        }
+        if class_fallback.is_none() {
+            let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+            let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
+            if class_str == "arch-explorer-chooser" || init_cls == "arch-explorer-chooser" {
+                class_fallback = Some((addr, floating));
+            }
+        }
+    }
+    class_fallback
+}
+
+fn apply_hyprland_window_resize(his: &str, addr: &str, floating: bool, w: i32, h: i32) {
+    let addr_sel = if addr.starts_with("address:") {
+        addr.to_string()
+    } else {
+        format!("address:{}", addr)
+    };
+    if !floating {
+        let float_lua = format!(
+            "pcall(function() hl.dispatch(hl.dsp.window.float({{ action = 'float', window = '{}' }})) end)",
+            addr_sel
+        );
+        let _ = hyprctl_cmd(Some(his), &["eval", &float_lua]);
+        let _ = hyprctl_cmd(Some(his), &["dispatch", "setfloating", &addr_sel]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let resize_lua = build_hyprland_resize_lua(addr, w, h);
+    let eval_out = hyprctl_cmd(Some(his), &["eval", &resize_lua]);
+    let eval_ok = eval_out
+        .as_ref()
+        .map(|o| {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let err = String::from_utf8_lossy(&o.stderr);
+            o.status.success()
+                && !txt.contains("error")
+                && !txt.contains("Invalid")
+                && !err.contains("error")
+        })
+        .unwrap_or(false);
+    if !eval_ok {
+        let resize_arg = format!("exact {} {},{}", w, h, addr_sel);
+        let _ = hyprctl_cmd(Some(his), &["dispatch", "resizewindowpixel", &resize_arg]);
+    }
 }
 
 /// Pure transition helper: compute expanded/restored window dimensions `(target_os_w, target_os_h)`
@@ -432,17 +505,8 @@ pub fn resize_hyprland_chooser_window(target_w: i32, target_h: i32) {
             return;
         };
         let Some(arr) = val.as_array() else { return; };
-        for c in arr {
-            let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
-            let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
-            let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(my_pid);
-            if pid_ok || class_str == "arch-explorer-chooser" || init_cls == "arch-explorer-chooser" {
-                if let Some(addr) = c.get("address").and_then(|v| v.as_str()) {
-                    let resize_arg = format!("exact {} {},address:{}", w, h, addr);
-                    let _ = hyprctl_cmd(Some(&his), &["dispatch", "resizewindowpixel", &resize_arg]);
-                    return;
-                }
-            }
+        if let Some((addr, floating)) = find_chooser_window_in_clients(arr, my_pid) {
+            apply_hyprland_window_resize(&his, &addr, floating, w, h);
         }
     });
 }
@@ -456,7 +520,6 @@ pub fn spawn_hyprland_float_watcher() {
     ensure_hyprland_chooser_rules(&his);
     let my_pid = std::process::id() as u64;
     std::thread::spawn(move || {
-        let mut adjusted_once = false;
         for _ in 0..80 {
             std::thread::sleep(std::time::Duration::from_millis(50));
             let Some(out) = hyprctl_cmd(Some(&his), &["clients", "-j"]) else {
@@ -469,30 +532,19 @@ pub fn spawn_hyprland_float_watcher() {
                 continue;
             };
             let Some(arr) = val.as_array() else { continue; };
-            for c in arr {
-                let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
-                let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
-                let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(my_pid);
-                if class_str == "arch-explorer-chooser" || init_cls == "arch-explorer-chooser" || pid_ok {
-                    let Some(addr) = c.get("address").and_then(|v| v.as_str()) else { continue; };
-                    let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if !floating {
-                        let addr_sel = format!("address:{}", addr);
-                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "setfloating", &addr_sel]);
-                        let lua_dsp = format!("hl.dsp.window.float({{ action = 'float', window = '{}' }})", addr_sel);
-                        let _ = hyprctl_cmd(Some(&his), &["dispatch", &lua_dsp]);
-                        adjusted_once = false;
-                    } else if !adjusted_once {
-                        let addr_sel = format!("address:{}", addr);
-                        let resize_arg = format!("exact 860 540,{}", addr_sel);
-                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "focuswindow", &addr_sel]);
-                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "resizewindowpixel", &resize_arg]);
-                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "centerwindow", "1"]);
-                        adjusted_once = true;
-                        return;
-                    } else {
-                        return;
-                    }
+            if let Some((addr, floating)) = find_chooser_window_in_clients(arr, my_pid) {
+                let addr_sel = format!("address:{}", addr);
+                if !floating {
+                    let float_lua = format!(
+                        "pcall(function() hl.dispatch(hl.dsp.window.float({{ action = 'float', window = '{}' }})) end)",
+                        addr_sel
+                    );
+                    let _ = hyprctl_cmd(Some(&his), &["eval", &float_lua]);
+                    let _ = hyprctl_cmd(Some(&his), &["dispatch", "setfloating", &addr_sel]);
+                } else {
+                    apply_hyprland_window_resize(&his, &addr, true, 860, 540);
+                    let _ = hyprctl_cmd(Some(&his), &["dispatch", "centerwindow", "1"]);
+                    return;
                 }
             }
         }

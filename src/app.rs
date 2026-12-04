@@ -2989,10 +2989,12 @@ impl ArchExplorer {
                 {
                     state.search.quick_filter_bar = false;
                     state.set_dir_type_filter(crate::backend::fs_ops::SearchTypeFilter::All);
-                } else if state.file_chooser.is_some() && crate::ui::file_chooser::is_filter_popup_open(ctx) {
-                    crate::ui::file_chooser::close_filter_popup(ctx);
                 } else if state.file_chooser.is_some() {
-                    crate::ui::file_chooser::cancel_chooser(ctx, state);
+                    if ctx.memory(|m| m.any_popup_open()) {
+                        ctx.memory_mut(|m| m.close_popup());
+                    } else {
+                        crate::ui::file_chooser::cancel_chooser(ctx, state);
+                    }
                 } else {
                     state.selection.clear();
                 }
@@ -3142,6 +3144,7 @@ impl ArchExplorer {
                             new_os_w.round() as i32,
                             new_os_h.round() as i32,
                         );
+                        ctx.request_repaint();
                     }
                 }
             }
