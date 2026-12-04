@@ -52,9 +52,15 @@ pub fn render(
             ui.add_space(sp.sm);
 
             // ── Bookmarks / Windows Quick Access ──────────────────────────
-            if t.sidebar.show_bookmarks && !state.sidebar.bookmarks.is_empty() {
+            let effective_bookmarks: Vec<crate::backend::fs_ops::Bookmark> =
+                if state.file_chooser.is_some() && state.perf_settings.chooser_show_standard_places {
+                    crate::backend::fs_ops::merge_bookmarks_with_standard_places(&state.sidebar.bookmarks)
+                } else {
+                    state.sidebar.bookmarks.clone()
+                };
+            if t.sidebar.show_bookmarks && !effective_bookmarks.is_empty() {
                 if state.perf_settings.windows_style_bookmarks {
-                    render_windows_quick_access(ui, t, state, tx);
+                    render_windows_quick_access(ui, t, state, &effective_bookmarks, tx);
                 } else {
                     ui.horizontal(|ui| {
                         ui.add_space(t.spacing.md);
@@ -72,8 +78,7 @@ pub fn render(
                     });
                     ui.add_space(sp.xs);
 
-                    let bms = state.sidebar.bookmarks.clone();
-                    for bm in &bms {
+                    for bm in &effective_bookmarks {
                         bookmark_item(ui, t, state, bm, tx);
                     }
 
@@ -504,7 +509,13 @@ fn load_cached_quick_subdirs(state: &mut AppState, parent_path: &str) -> Vec<cra
     dirs
 }
 
-fn render_windows_quick_access(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<BackendMsg>) {
+fn render_windows_quick_access(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    bms: &[crate::backend::fs_ops::Bookmark],
+    tx: &Sender<BackendMsg>,
+) {
     let c = &t.colors;
     let sp = &t.spacing;
     let s = &t.shape;
@@ -568,8 +579,7 @@ fn render_windows_quick_access(ui: &mut Ui, t: &AexTheme, state: &mut AppState, 
 
     if state.sidebar.quick_access_expanded {
         ui.add_space(2.0);
-        let bms = state.sidebar.bookmarks.clone();
-        for bm in &bms {
+        for bm in bms {
             let can_expand = !crate::state::is_virtual_location(&bm.path)
                 && !bm.path.starts_with("adb://")
                 && !bm.path.starts_with("trash:")

@@ -189,9 +189,11 @@ impl ArchExplorer {
         if let Some(spec) = chooser_spec {
             state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
             state.panels.close_preview();
+            let cur_p = state.nav.current_path.clone();
+            state.apply_dir_view_settings(&cur_p);
         }
         let scaled_init_theme = state.perf_settings.apply_scales_to_theme(&theme.active);
-        let zf = state.perf_settings.ui_scale.clamp(0.75, 1.50);
+        let zf = state.perf_settings.effective_ui_scale(is_chooser);
         if (zf - 1.0).abs() > 0.005 {
             cc.egui_ctx.set_zoom_factor(zf);
         }
@@ -3041,8 +3043,10 @@ impl ArchExplorer {
         runtime: &tokio::runtime::Runtime,
         window_tag: &str,
     ) {
+        let is_chooser = state.file_chooser.is_some();
+
         // theme_engine.active + kullanıcı yazı/ikon/menü ölçekleri klonlanarak uygulanır
-        let desired_zoom = state.perf_settings.ui_scale.clamp(0.75, 1.50);
+        let desired_zoom = state.perf_settings.effective_ui_scale(is_chooser);
         if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(desired_zoom);
         }
@@ -3050,8 +3054,9 @@ impl ArchExplorer {
         let scale_sig = (
             (state.perf_settings.font_scale * 100.0).round() as i32,
             (state.perf_settings.icon_scale * 100.0).round() as i32,
+            is_chooser,
         );
-        let prev_sig: Option<(i32, i32)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
+        let prev_sig: Option<(i32, i32, bool)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
         if prev_sig != Some(scale_sig) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("applied_scale_sig"), scale_sig));
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&theme));
@@ -3067,8 +3072,6 @@ impl ArchExplorer {
             state.drag.target_dir = None;
             state.drag.copy_mode = ctx.input(|i| i.modifiers.ctrl);
         }
-
-        let is_chooser = state.file_chooser.is_some();
 
         // ── Custom Titlebar ──────────────────────────────────────────────
         if is_chooser {
@@ -3090,9 +3093,15 @@ impl ArchExplorer {
         }
 
         // ── Ana layout: sidebar | content | preview ──────────────────────
-        let sidebar_resp = egui::SidePanel::left(format!("sidebar_{}", window_tag))
+        let sidebar_id = if is_chooser {
+            format!("sidebar_chooser_{}", window_tag)
+        } else {
+            format!("sidebar_{}", window_tag)
+        };
+        let sidebar_default_w = state.perf_settings.effective_sidebar_width(is_chooser, t.layout.sidebar_width);
+        let sidebar_resp = egui::SidePanel::left(sidebar_id)
             .width_range(120.0..=380.0)
-            .default_width(t.layout.sidebar_width)
+            .default_width(sidebar_default_w)
             .resizable(true)
             .show_separator_line(false)
             .show(ctx, |ui| {

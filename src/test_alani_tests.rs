@@ -5309,4 +5309,88 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t.contains("Dosya Farklı Kaydet")));
         assert!(texts.iter().any(|(t, _)| t.contains("Kaydet")));
     }
+
+    #[test]
+    fn test_88_settings_chooser_profile_and_standard_places_render() {
+        use crate::backend::fs_ops::Bookmark;
+        use crate::portal::{FileChooserSpec, FileChooserState};
+        use crate::state::AppState;
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let mut engine = crate::theme::ThemeEngine::init();
+        let theme = engine.active.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = channel();
+
+        let mut st = AppState::new();
+        st.panels.open_settings();
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("settings_tab"), crate::ui::settings::SettingsTab::Layout);
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            crate::ui::settings::render(ctx, &theme, &mut st, &mut engine);
+        });
+        let out_settings = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+                time: Some(1.05),
+                ..Default::default()
+            },
+            |ctx| {
+                crate::ui::settings::render(ctx, &theme, &mut st, &mut engine);
+            },
+        );
+        let mut st_texts = Vec::new();
+        collect_rendered_text_galleys(&out_settings.shapes, &mut st_texts);
+        assert!(
+            st_texts.iter().any(|(t, _)| t.contains("DOSYA SEÇİCİ")),
+            "Layout sekmesinde DOSYA SEÇİCİ ayar bölümü çizilmeli"
+        );
+        assert!(
+            st_texts.iter().any(|(t, _)| t.contains("Ortak Ayarlar")),
+            "Layout sekmesinde Ortak Ayarlar / Özel Profil seçimi çizilmeli"
+        );
+
+        // Also check chooser sidebar merges standard places even when user has only 1 bookmark
+        let custom_dir = format!("/tmp/ae_std_place_{}", std::process::id());
+        let _ = std::fs::create_dir_all(&custom_dir);
+        let mut ch_st = AppState::new();
+        ch_st.sidebar.bookmarks = vec![Bookmark {
+            name: "TekÖzel".into(),
+            path: custom_dir.clone(),
+            icon: "folder".into(),
+            pinned: true,
+            order: 0,
+            color: String::new(),
+        }];
+        ch_st.file_chooser = Some(FileChooserState::from_spec(FileChooserSpec::default()));
+        let out_sb = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("ch_std_places").show(ctx, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut ch_st, &tx, &rt);
+                });
+            },
+        );
+        let _ = std::fs::remove_dir_all(&custom_dir);
+        let mut sb_texts = Vec::new();
+        collect_rendered_text_galleys(&out_sb.shapes, &mut sb_texts);
+        assert!(sb_texts.iter().any(|(t, _)| t.contains("TekÖzel")));
+        if let Some(h) = dirs::home_dir().filter(|p| p.is_dir()) {
+            let _ = h;
+            assert!(
+                sb_texts.iter().any(|(t, _)| t.contains("Home")),
+                "Dosya Seçici kenar çubuğunda temel yollar (Home/Pictures/Videos...) otomatik görünmeli"
+            );
+        }
+    }
 }

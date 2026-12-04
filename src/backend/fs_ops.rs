@@ -2229,6 +2229,63 @@ pub fn remove_bookmark(path: String) -> Result<(), String> {
     save_bookmarks(&bm)
 }
 
+/// Kullanıcının sistemindeki temel klasörleri (Home, Desktop, Downloads, Documents, Pictures, Music, Videos) döndürür.
+pub fn standard_place_bookmarks() -> Vec<Bookmark> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
+    let specs: [(&str, Option<PathBuf>, &str, &str); 7] = [
+        ("Home", Some(home.clone()), "", "home"),
+        ("Desktop", dirs::desktop_dir(), "Desktop", "desktop"),
+        ("Downloads", dirs::download_dir(), "Downloads", "download"),
+        ("Documents", dirs::document_dir(), "Documents", "document"),
+        ("Pictures", dirs::picture_dir(), "Pictures", "image"),
+        ("Music", dirs::audio_dir(), "Music", "music"),
+        ("Videos", dirs::video_dir(), "Videos", "video"),
+    ];
+
+    let mut out = Vec::new();
+    for (idx, (label, xdg_opt, fallback_sub, icon)) in specs.into_iter().enumerate() {
+        let dir = xdg_opt
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| if fallback_sub.is_empty() { home.clone() } else { home.join(fallback_sub) });
+        if dir.is_dir() {
+            out.push(Bookmark {
+                name: label.to_string(),
+                path: dir.to_string_lossy().to_string(),
+                icon: icon.to_string(),
+                pinned: idx == 0,
+                order: idx as i32,
+                color: String::new(),
+            });
+        }
+    }
+    out
+}
+
+/// Mevcut yer imi listesini temel klasörlerle (Desktop, Downloads, Pictures, Videos...) yinelenmeden birleştirir.
+pub fn merge_bookmarks_with_standard_places(base: &[Bookmark]) -> Vec<Bookmark> {
+    let norm = |p: &str| {
+        let trimmed = p.trim_end_matches('/');
+        if trimmed.is_empty() { "/".to_string() } else { trimmed.to_string() }
+    };
+    let mut merged: Vec<Bookmark> = base.to_vec();
+    let mut seen: std::collections::HashSet<String> = merged.iter().map(|b| norm(&b.path)).collect();
+    for place in standard_place_bookmarks() {
+        let key = norm(&place.path);
+        if seen.insert(key) {
+            merged.push(place);
+        }
+    }
+    merged
+}
+
+/// Temel klasörleri kalıcı bookmarks.json dosyasına ekler.
+pub fn ensure_standard_places_in_bookmarks() -> Result<Vec<Bookmark>, String> {
+    let cur = get_bookmarks();
+    let merged = merge_bookmarks_with_standard_places(&cur);
+    save_bookmarks(&merged)?;
+    Ok(merged)
+}
+
 fn save_bookmarks(bm: &[Bookmark]) -> Result<(), String> {
     let path = bookmarks_path();
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -2456,6 +2513,36 @@ mod tests {
         assert_eq!(last.results.len(), 560, "recursive search must not cap at 500 results");
 
         let _ = fs::remove_dir_all(tmp_root);
+    }
+
+    #[test]
+    fn test_merge_bookmarks_with_standard_places_dedup() {
+        let custom = vec![Bookmark {
+            name: "ÖzelKlasör".into(),
+            path: "/tmp".into(),
+            icon: "folder".into(),
+            pinned: true,
+            order: 0,
+            color: String::new(),
+        }];
+        let merged = merge_bookmarks_with_standard_places(&custom);
+        assert_eq!(merged[0].name, "ÖzelKlasör");
+
+        // Repeating merge keeps entries deduplicated
+        let merged_again = merge_bookmarks_with_standard_places(&merged);
+        assert_eq!(merged.len(), merged_again.len());
+
+        // If home exists on this machine, it is included once
+        if let Some(home) = dirs::home_dir() {
+            if home.is_dir() {
+                let home_str = home.to_string_lossy().to_string();
+                let count = merged_again
+                    .iter()
+                    .filter(|b| b.path.trim_end_matches('/') == home_str.trim_end_matches('/'))
+                    .count();
+                assert_eq!(count, 1);
+            }
+        }
     }
 }
 

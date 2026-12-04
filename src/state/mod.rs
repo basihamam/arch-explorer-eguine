@@ -323,6 +323,10 @@ pub fn save_list_columns_to_disk(cfg: &ListViewColumns) {
 
 fn default_true() -> bool { true }
 fn default_one() -> f32 { 1.0 }
+fn default_chooser_view_mode() -> String { "grid".to_string() }
+fn default_chooser_view_scale() -> f32 { 0.72 }
+fn default_chooser_ui_scale() -> f32 { 0.88 }
+fn default_chooser_sidebar_width() -> f32 { 168.0 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -366,6 +370,24 @@ pub struct PerfSettings {
     /// Windows Explorer tarzı Hızlı Erişim / ağaç yapılı yer imleri görünümü
     #[serde(default)]
     pub windows_style_bookmarks: bool,
+    /// Dosya Seçici (File Chooser) penceresinin ana pencere görünüm ve ölçek ayarlarını paylaşıp paylaşmayacağı
+    #[serde(default)]
+    pub chooser_share_main_settings: bool,
+    /// Dosya Seçici bağımsız görünüm modu ("grid", "list", "compact", "columns")
+    #[serde(default = "default_chooser_view_mode")]
+    pub chooser_view_mode: String,
+    /// Dosya Seçici bağımsız öğe ölçeği (varsayılan 0.72 — kompakt dosya öğeleri)
+    #[serde(default = "default_chooser_view_scale")]
+    pub chooser_view_scale: f32,
+    /// Dosya Seçici bağımsız arayüz yakınlaştırma ölçeği (varsayılan 0.88)
+    #[serde(default = "default_chooser_ui_scale")]
+    pub chooser_ui_scale: f32,
+    /// Dosya Seçici kenar çubuğu varsayılan genişliği (px)
+    #[serde(default = "default_chooser_sidebar_width")]
+    pub chooser_sidebar_width: f32,
+    /// Dosya Seçici yer imlerinde temel XDG klasörlerini (Desktop, Downloads, Pictures, Videos...) göster
+    #[serde(default = "default_true")]
+    pub chooser_show_standard_places: bool,
 }
 
 impl Default for PerfSettings {
@@ -385,11 +407,61 @@ impl Default for PerfSettings {
             icon_scale: 1.0,
             context_menu_scale: 1.0,
             windows_style_bookmarks: false,
+            chooser_share_main_settings: false,
+            chooser_view_mode: default_chooser_view_mode(),
+            chooser_view_scale: default_chooser_view_scale(),
+            chooser_ui_scale: default_chooser_ui_scale(),
+            chooser_sidebar_width: default_chooser_sidebar_width(),
+            chooser_show_standard_places: true,
         }
     }
 }
 
 impl PerfSettings {
+    pub fn parse_view_mode_str(s: &str) -> ViewMode {
+        match s.trim().to_lowercase().as_str() {
+            "list" => ViewMode::List,
+            "compact" => ViewMode::Compact,
+            "columns" => ViewMode::Columns,
+            _ => ViewMode::Grid,
+        }
+    }
+
+    pub fn view_mode_to_str(mode: &ViewMode) -> &'static str {
+        match mode {
+            ViewMode::List => "list",
+            ViewMode::Grid => "grid",
+            ViewMode::Compact => "compact",
+            ViewMode::Columns => "columns",
+        }
+    }
+
+    pub fn effective_ui_scale(&self, is_chooser: bool) -> f32 {
+        let raw = if is_chooser && !self.chooser_share_main_settings {
+            self.chooser_ui_scale
+        } else {
+            self.ui_scale
+        };
+        raw.clamp(0.70, 1.50)
+    }
+
+    pub fn effective_sidebar_width(&self, is_chooser: bool, theme_w: f32) -> f32 {
+        if is_chooser && !self.chooser_share_main_settings {
+            self.chooser_sidebar_width.clamp(120.0, 280.0)
+        } else {
+            theme_w
+        }
+    }
+
+    pub fn reset_chooser_compact_defaults(&mut self) {
+        self.chooser_share_main_settings = false;
+        self.chooser_view_mode = default_chooser_view_mode();
+        self.chooser_view_scale = default_chooser_view_scale();
+        self.chooser_ui_scale = default_chooser_ui_scale();
+        self.chooser_sidebar_width = default_chooser_sidebar_width();
+        self.chooser_show_standard_places = true;
+    }
+
     pub fn apply_scales_to_theme(&self, base: &crate::theme::types::AexTheme) -> crate::theme::types::AexTheme {
         let mut out = base.clone();
         let fs = self.font_scale.clamp(0.80, 1.40);
@@ -2634,31 +2706,38 @@ impl AppState {
         }
     }
 
+    pub fn is_independent_chooser(&self) -> bool {
+        self.file_chooser.is_some() && !self.perf_settings.chooser_share_main_settings
+    }
+
     pub fn apply_dir_view_settings(&mut self, path: &str) {
         let path_clean = path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
 
-        if let Some(saved_mode) = self.dir_view_modes.get(key) {
-            let mode = match saved_mode.as_str() {
-                "list" => ViewMode::List,
-                "grid" => ViewMode::Grid,
-                "compact" => ViewMode::Compact,
-                "columns" => ViewMode::Columns,
-                _ => ViewMode::Grid,
-            };
+        if self.is_independent_chooser() {
+            let mode = PerfSettings::parse_view_mode_str(&self.perf_settings.chooser_view_mode);
+            let scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
             self.view_mode = mode.clone();
+            self.view_scale = scale;
             self.tabs.active_mut().view_mode = Some(mode);
+            self.tabs.active_mut().view_scale = Some(scale);
         } else {
-            self.tabs.active_mut().view_mode = None;
-        }
+            if let Some(saved_mode) = self.dir_view_modes.get(key) {
+                let mode = PerfSettings::parse_view_mode_str(saved_mode);
+                self.view_mode = mode.clone();
+                self.tabs.active_mut().view_mode = Some(mode);
+            } else {
+                self.tabs.active_mut().view_mode = None;
+            }
 
-        if let Some(&saved_scale) = self.dir_view_scales.get(key) {
-            self.view_scale = saved_scale;
-            self.tabs.active_mut().view_scale = Some(saved_scale);
-        } else {
-            let default_scale = crate::theme::load_saved_view_scale().unwrap_or(1.0);
-            self.view_scale = default_scale;
-            self.tabs.active_mut().view_scale = None;
+            if let Some(&saved_scale) = self.dir_view_scales.get(key) {
+                self.view_scale = saved_scale;
+                self.tabs.active_mut().view_scale = Some(saved_scale);
+            } else {
+                let default_scale = crate::theme::load_saved_view_scale().unwrap_or(1.0);
+                self.view_scale = default_scale;
+                self.tabs.active_mut().view_scale = None;
+            }
         }
 
         if let Some(&(saved_sort, saved_asc)) = self.dir_sorts.get(key) {
@@ -3422,12 +3501,12 @@ impl AppState {
     pub fn set_view_mode_for_current_dir(&mut self, mode: ViewMode) {
         self.view_mode = mode.clone();
         self.tabs.active_mut().view_mode = Some(mode.clone());
-        let mode_str = match mode {
-            ViewMode::List => "list",
-            ViewMode::Grid => "grid",
-            ViewMode::Compact => "compact",
-            ViewMode::Columns => "columns",
-        };
+        let mode_str = PerfSettings::view_mode_to_str(&mode);
+        if self.is_independent_chooser() {
+            self.perf_settings.chooser_view_mode = mode_str.to_string();
+            self.save_perf_settings();
+            return;
+        }
         let path_clean = self.nav.current_path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
         self.dir_view_modes.insert(key.to_string(), mode_str.to_string());
@@ -3444,6 +3523,11 @@ impl AppState {
         let clamped = scale.clamp(0.4, 3.0);
         self.view_scale = clamped;
         self.tabs.active_mut().view_scale = Some(clamped);
+        if self.is_independent_chooser() {
+            self.perf_settings.chooser_view_scale = clamped.clamp(0.45, 2.0);
+            self.save_perf_settings();
+            return;
+        }
         let path_clean = self.nav.current_path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
         self.dir_view_scales.insert(key.to_string(), clamped);
@@ -4846,6 +4930,43 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_chooser_profile_shared_vs_independent() {
+        let mut state = AppState::new();
+        state.perf_settings = PerfSettings::default();
+        assert!(!state.perf_settings.chooser_share_main_settings);
+        assert!((state.perf_settings.chooser_view_scale - 0.72).abs() < 0.001);
+        assert!((state.perf_settings.chooser_ui_scale - 0.88).abs() < 0.001);
+        assert!((state.perf_settings.chooser_sidebar_width - 168.0).abs() < 0.1);
+
+        state.perf_settings.ui_scale = 1.20;
+        state.nav.current_path = "/tmp".into();
+        state.dir_view_modes.insert("/tmp".into(), "grid".into());
+        state.dir_view_scales.insert("/tmp".into(), 1.65);
+
+        // Main window keeps main scales
+        state.apply_dir_view_settings("/tmp");
+        assert!(!state.is_independent_chooser());
+        assert!((state.perf_settings.effective_ui_scale(false) - 1.20).abs() < 0.001);
+        assert!((state.view_scale - 1.65).abs() < 0.001);
+
+        // Independent File Chooser keeps compact 0.88 UI & 0.72 item scale
+        let spec = crate::portal::FileChooserSpec::default();
+        state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
+        assert!(state.is_independent_chooser());
+        state.apply_dir_view_settings("/tmp");
+        assert!((state.perf_settings.effective_ui_scale(true) - 0.88).abs() < 0.001);
+        assert!((state.view_scale - 0.72).abs() < 0.001);
+        assert_eq!(state.view_mode, ViewMode::Grid);
+
+        // Switching to shared profile makes chooser adopt main window scales & view modes
+        state.perf_settings.chooser_share_main_settings = true;
+        assert!(!state.is_independent_chooser());
+        state.apply_dir_view_settings("/tmp");
+        assert!((state.perf_settings.effective_ui_scale(true) - 1.20).abs() < 0.001);
+        assert!((state.view_scale - 1.65).abs() < 0.001);
     }
 }
 

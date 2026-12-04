@@ -129,7 +129,7 @@ fn main() -> eframe::Result<()> {
         crate::portal::spawn_hyprland_float_watcher();
         (
             spec.title.clone(),
-            [940.0_f32, 620.0_f32],
+            [860.0_f32, 540.0_f32],
             "arch-explorer-chooser",
             false,
         )

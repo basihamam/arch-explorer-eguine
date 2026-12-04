@@ -280,19 +280,120 @@ pub fn parse_file_chooser_cli(args: &[String]) -> Option<FileChooserSpec> {
     Some(spec)
 }
 
-/// Hyprland üzerinde `arch-explorer-chooser` penceresini kullanıcının config'ine bağımlı kalmadan
-/// otomatik float + center moduna geçirir.
-pub fn spawn_hyprland_float_watcher() {
-    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
-        return;
+fn hyprctl_cmd(his: Option<&str>, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new("hyprctl");
+    if let Some(sig) = his {
+        if !sig.is_empty() {
+            cmd.args(["--instance", sig]);
+        }
     }
-    std::thread::spawn(|| {
-        for _ in 0..25 {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            let Ok(out) = std::process::Command::new("hyprctl")
-                .args(["clients", "-j"])
-                .output()
-            else {
+    cmd.args(args).output().ok()
+}
+
+pub fn discover_hyprland_instance() -> Option<String> {
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let trimmed = sig.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let uid = unsafe_uid_fallback();
+            PathBuf::from(format!("/run/user/{}", uid))
+        });
+    let hypr_dir = runtime_dir.join("hypr");
+    if let Ok(entries) = std::fs::read_dir(&hypr_dir) {
+        let mut best: Option<(std::time::SystemTime, String)> = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join(".socket.sock").exists() {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let name = entry.file_name().to_string_lossy().to_string();
+                if best.as_ref().map_or(true, |(t, _)| mtime > *t) {
+                    best = Some((mtime, name));
+                }
+            }
+        }
+        if let Some((_, name)) = best {
+            return Some(name);
+        }
+    }
+    if let Some(out) = hyprctl_cmd(None, &["instances", "-j"]) {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(inst) = val
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.get("instance"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !inst.is_empty() {
+                        return Some(inst.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unsafe_uid_fallback() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u32>().ok())
+        })
+        .unwrap_or(1000)
+}
+
+pub fn ensure_hyprland_chooser_rules(his: &str) {
+    // Hyprland 0.53+ (.conf)
+    let _ = hyprctl_cmd(
+        Some(his),
+        &[
+            "--batch",
+            "keyword windowrule float on, match:class ^(arch-explorer-chooser)$ ; keyword windowrule center on, match:class ^(arch-explorer-chooser)$ ; keyword windowrule size 860 540, match:class ^(arch-explorer-chooser)$",
+        ],
+    );
+    // Hyprland <= 0.52 (.conf) fallback
+    let _ = hyprctl_cmd(
+        Some(his),
+        &[
+            "--batch",
+            "keyword windowrulev2 float, class:^(arch-explorer-chooser)$ ; keyword windowrulev2 center, class:^(arch-explorer-chooser)$ ; keyword windowrulev2 size 860 540, class:^(arch-explorer-chooser)$",
+        ],
+    );
+    // Hyprland 0.53+ Lua config provider fallback
+    let _ = hyprctl_cmd(
+        Some(his),
+        &[
+            "eval",
+            "if not _G.__ae_chooser_rule_set then _G.__ae_chooser_rule_set = true; pcall(function() hl.window_rule({ name = 'arch-explorer-chooser-float', match = { class = '^(arch-explorer-chooser)$' }, float = true, center = true, size = '860 540' }) end) end",
+        ],
+    );
+}
+
+/// Hyprland üzerinde `arch-explorer-chooser` penceresini kullanıcının config'ine bağımlı kalmadan
+/// otomatik float + center + kompakt boyut moduna geçirir.
+pub fn spawn_hyprland_float_watcher() {
+    let Some(his) = discover_hyprland_instance() else {
+        return;
+    };
+    ensure_hyprland_chooser_rules(&his);
+    let my_pid = std::process::id() as u64;
+    std::thread::spawn(move || {
+        let mut adjusted_once = false;
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Some(out) = hyprctl_cmd(Some(&his), &["clients", "-j"]) else {
                 return;
             };
             if !out.status.success() {
@@ -302,30 +403,31 @@ pub fn spawn_hyprland_float_watcher() {
                 continue;
             };
             let Some(arr) = val.as_array() else { continue; };
-            let mut found = false;
             for c in arr {
                 let class_str = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
-                let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(std::process::id() as u64);
-                if class_str == "arch-explorer-chooser" || pid_ok {
-                    if let Some(addr) = c.get("address").and_then(|v| v.as_str()) {
-                        let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if !floating {
-                            let _ = std::process::Command::new("hyprctl")
-                                .args(["dispatch", "setfloating", &format!("address:{}", addr)])
-                                .output();
-                            let _ = std::process::Command::new("hyprctl")
-                                .args(["dispatch", "resizewindowpixel", "exact 940 620,", &format!("address:{}", addr)])
-                                .output();
-                            let _ = std::process::Command::new("hyprctl")
-                                .args(["dispatch", "centerwindow", "1"])
-                                .output();
-                        }
-                        found = true;
+                let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
+                let pid_ok = c.get("pid").and_then(|v| v.as_u64()) == Some(my_pid);
+                if class_str == "arch-explorer-chooser" || init_cls == "arch-explorer-chooser" || pid_ok {
+                    let Some(addr) = c.get("address").and_then(|v| v.as_str()) else { continue; };
+                    let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !floating {
+                        let addr_sel = format!("address:{}", addr);
+                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "setfloating", &addr_sel]);
+                        let lua_dsp = format!("hl.dsp.window.float({{ action = 'float', window = '{}' }})", addr_sel);
+                        let _ = hyprctl_cmd(Some(&his), &["dispatch", &lua_dsp]);
+                        adjusted_once = false;
+                    } else if !adjusted_once {
+                        let addr_sel = format!("address:{}", addr);
+                        let resize_arg = format!("exact 860 540,{}", addr_sel);
+                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "focuswindow", &addr_sel]);
+                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "resizewindowpixel", &resize_arg]);
+                        let _ = hyprctl_cmd(Some(&his), &["dispatch", "centerwindow", "1"]);
+                        adjusted_once = true;
+                        return;
+                    } else {
+                        return;
                     }
                 }
-            }
-            if found {
-                break;
             }
         }
     });
@@ -521,6 +623,10 @@ impl ArchExplorerPortalBackend {
         };
         let handle_owned = handle.to_owned();
         let _ = conn.object_server().at(&handle_owned, req_iface).await;
+
+        if let Some(his) = discover_hyprland_instance() {
+            ensure_hyprland_chooser_rules(&his);
+        }
 
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("arch-explorer"));
         let spawn_res = std::process::Command::new(exe)

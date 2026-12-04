@@ -6,7 +6,7 @@ use crate::state::AppState;
 use super::icon;
 
 #[derive(Clone, PartialEq)]
-enum SettingsTab { Appearance, Layout, Behavior, Keybinds, About }
+pub enum SettingsTab { Appearance, Layout, Behavior, Keybinds, About }
 
 pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
     let c  = &t.colors;
@@ -325,26 +325,36 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
     section(ui, t, "BOYUTLANDIRMA & ÖLÇEKLEME");
     ui.add_space(sp.xs);
     {
+        let target_id = Id::new("settings_scale_profile_target");
+        let mut edit_chooser: bool = ui.ctx().data_mut(|d| d.get_temp(target_id).unwrap_or(false));
+        render_profile_scope_bar(ui, t, state, &mut edit_chooser);
+        ui.ctx().data_mut(|d| d.insert_temp(target_id, edit_chooser));
+        ui.add_space(sp.xs);
+
         let mut scale_changed = false;
         let mut save_scale_after = false;
 
-        let sliders: [(&str, &mut f32, std::ops::RangeInclusive<f32>); 4] = [
-            ("Genel Arayüz Ölçeği", &mut state.perf_settings.ui_scale, 0.75..=1.50),
-            ("Yazı Boyutu Çarpanı", &mut state.perf_settings.font_scale, 0.80..=1.40),
-            ("İkon & Simge Boyutu", &mut state.perf_settings.icon_scale, 0.80..=1.50),
-            ("Sağ Tık Menüsü Boyutu", &mut state.perf_settings.context_menu_scale, 0.75..=1.35),
-        ];
-        for (lbl, val, range) in sliders {
+        if edit_chooser {
+            if state.perf_settings.chooser_share_main_settings {
+                ui.label(
+                    RichText::new("Ortak mod açık: Aşağıdaki bir ayarı değiştirirseniz Dosya Seçici özel profile geçer.")
+                        .color(c.text_hint())
+                        .size(t.typography.size_xs)
+                        .italics(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.set_min_width(180.0);
-                ui.label(RichText::new(lbl).color(c.text_secondary()).size(t.typography.size_sm));
+                ui.label(RichText::new("Seçici Pencere Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+                let mut ui_sc = state.perf_settings.chooser_ui_scale;
                 let r = ui.add(
-                    egui::Slider::new(val, range)
-                        .step_by(0.05)
+                    egui::Slider::new(&mut ui_sc, 0.70..=1.35)
+                        .step_by(0.02)
                         .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
                 );
                 if r.changed() {
-                    scale_changed = true;
+                    state.perf_settings.chooser_ui_scale = ui_sc;
+                    state.perf_settings.chooser_share_main_settings = false;
                     if !r.dragged() {
                         save_scale_after = true;
                     }
@@ -353,45 +363,105 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
                     save_scale_after = true;
                 }
             });
-        }
-
-        ui.horizontal(|ui| {
-            ui.set_min_width(180.0);
-            ui.label(RichText::new("Dosya Görünüm Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
-            let mut vs = state.view_scale;
-            let r = ui.add(
-                egui::Slider::new(&mut vs, 0.60..=2.00)
-                    .step_by(0.05)
-                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-            );
-            if r.changed() {
-                state.set_view_scale_for_current_dir(vs);
+            ui.horizontal(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(RichText::new("Seçici Öğe Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+                let mut vs = state.perf_settings.chooser_view_scale;
+                let r = ui.add(
+                    egui::Slider::new(&mut vs, 0.50..=1.50)
+                        .step_by(0.02)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                if r.changed() {
+                    state.perf_settings.chooser_view_scale = vs;
+                    state.perf_settings.chooser_share_main_settings = false;
+                    if !r.dragged() {
+                        save_scale_after = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    save_scale_after = true;
+                }
+            });
+            ui.add_space(sp.xs);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Kompakt Varsayılana Döndür (%88 / %72)").size(t.typography.size_xs).color(c.text_secondary()))
+                        .fill(c.bg_surface0())
+                        .stroke(Stroke::new(1.0_f32, c.border()))
+                        .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                state.perf_settings.reset_chooser_compact_defaults();
+                save_scale_after = true;
             }
-        });
+        } else {
+            let sliders: [(&str, &mut f32, std::ops::RangeInclusive<f32>); 4] = [
+                ("Genel Arayüz Ölçeği", &mut state.perf_settings.ui_scale, 0.75..=1.50),
+                ("Yazı Boyutu Çarpanı", &mut state.perf_settings.font_scale, 0.80..=1.40),
+                ("İkon & Simge Boyutu", &mut state.perf_settings.icon_scale, 0.80..=1.50),
+                ("Sağ Tık Menüsü Boyutu", &mut state.perf_settings.context_menu_scale, 0.75..=1.35),
+            ];
+            for (lbl, val, range) in sliders {
+                ui.horizontal(|ui| {
+                    ui.set_min_width(180.0);
+                    ui.label(RichText::new(lbl).color(c.text_secondary()).size(t.typography.size_sm));
+                    let r = ui.add(
+                        egui::Slider::new(val, range)
+                            .step_by(0.05)
+                            .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                    );
+                    if r.changed() {
+                        scale_changed = true;
+                        if !r.dragged() {
+                            save_scale_after = true;
+                        }
+                    }
+                    if r.drag_stopped() {
+                        save_scale_after = true;
+                    }
+                });
+            }
 
-        ui.add_space(sp.xs);
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Ölçekleri %100'e Sıfırla").size(t.typography.size_xs).color(c.text_secondary()))
-                    .fill(c.bg_surface0())
-                    .stroke(Stroke::new(1.0_f32, c.border()))
-                    .rounding(Rounding::same(s.radius_sm)),
-            )
-            .clicked()
-        {
-            state.perf_settings.ui_scale = 1.0;
-            state.perf_settings.font_scale = 1.0;
-            state.perf_settings.icon_scale = 1.0;
-            state.perf_settings.context_menu_scale = 1.0;
-            state.set_view_scale_for_current_dir(1.0);
-            ui.ctx().set_zoom_factor(1.0);
-            scale_changed = true;
-            save_scale_after = true;
+            ui.horizontal(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(RichText::new("Dosya Görünüm Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+                let mut vs = state.view_scale;
+                let r = ui.add(
+                    egui::Slider::new(&mut vs, 0.60..=2.00)
+                        .step_by(0.05)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                if r.changed() {
+                    state.set_view_scale_for_current_dir(vs);
+                }
+            });
+
+            ui.add_space(sp.xs);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Ölçekleri %100'e Sıfırla").size(t.typography.size_xs).color(c.text_secondary()))
+                        .fill(c.bg_surface0())
+                        .stroke(Stroke::new(1.0_f32, c.border()))
+                        .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                state.perf_settings.ui_scale = 1.0;
+                state.perf_settings.font_scale = 1.0;
+                state.perf_settings.icon_scale = 1.0;
+                state.perf_settings.context_menu_scale = 1.0;
+                state.set_view_scale_for_current_dir(1.0);
+                ui.ctx().set_zoom_factor(1.0);
+                scale_changed = true;
+                save_scale_after = true;
+            }
         }
 
         if scale_changed {
             let scaled = state.perf_settings.apply_scales_to_theme(&engine.active);
-            ui.ctx().set_zoom_factor(state.perf_settings.ui_scale.clamp(0.75, 1.50));
+            ui.ctx().set_zoom_factor(state.perf_settings.effective_ui_scale(state.file_chooser.is_some()));
             ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&scaled));
             ui.ctx().request_repaint();
         }
@@ -588,9 +658,53 @@ fn theme_card(ui: &mut Ui, t: &AexTheme, meta: &ThemeMeta, is_active: bool, mut 
 
 // ── Layout Tab ────────────────────────────────────────────────────────────────
 
+fn render_profile_scope_bar(ui: &mut Ui, t: &AexTheme, state: &mut AppState, edit_chooser: &mut bool) {
+    let c = &t.colors;
+    let s = &t.shape;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Hedef:").color(c.text_hint()).size(t.typography.size_xs));
+        for (lbl, is_ch) in [("Ana Pencere", false), ("Dosya Seçici", true)] {
+            let active = *edit_chooser == is_ch;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lbl)
+                            .color(if active { c.bg_base() } else { c.text_secondary() })
+                            .size(t.typography.size_xs)
+                            .strong(),
+                    )
+                    .fill(if active { c.accent() } else { c.bg_surface0() })
+                    .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
+                    .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                *edit_chooser = is_ch;
+            }
+        }
+        ui.add_space(6.0);
+        let mut share = state.perf_settings.chooser_share_main_settings;
+        if ui
+            .checkbox(
+                &mut share,
+                RichText::new("Ana Pencereyle Aynı Ayarları Paylaş")
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs),
+            )
+            .changed()
+        {
+            state.perf_settings.chooser_share_main_settings = share;
+            state.save_perf_settings();
+        }
+    });
+}
+
 fn tab_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
     let c  = &t.colors;
     let sp = &t.spacing;
+
+    render_chooser_layout_card(ui, t, state);
+    ui.add_space(sp.md);
 
     section(ui, t, "PANELS");
     ui.add_space(sp.sm);
@@ -689,6 +803,181 @@ fn tab_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Them
     if cols_changed {
         state.save_list_columns();
     }
+}
+
+fn render_chooser_layout_card(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+
+    section(ui, t, "DOSYA SEÇİCİ (FILE CHOOSER)");
+    ui.add_space(sp.xs);
+    egui::Frame {
+        fill: c.bg_surface0(),
+        rounding: Rounding::same(t.shape.radius_md),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        inner_margin: Margin::same(10.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        let mut save_after = false;
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .radio(
+                    state.perf_settings.chooser_share_main_settings,
+                    RichText::new("Ortak Ayarlar (Ana Pencereyle Aynı)").color(c.text_secondary()).size(t.typography.size_sm),
+                )
+                .clicked()
+            {
+                state.perf_settings.chooser_share_main_settings = true;
+                save_after = true;
+            }
+            ui.add_space(sp.sm);
+            if ui
+                .radio(
+                    !state.perf_settings.chooser_share_main_settings,
+                    RichText::new("Dosya Seçiciye Özel Profil").color(c.text_secondary()).size(t.typography.size_sm),
+                )
+                .clicked()
+            {
+                state.perf_settings.chooser_share_main_settings = false;
+                save_after = true;
+            }
+        });
+
+        if state.perf_settings.chooser_share_main_settings {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Ortak mod aktif: Seçici ana pencere ayarlarını paylaşır. Aşağıdan bir değeri değiştirirseniz otomatik özel moda geçer.")
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs)
+                    .italics(),
+            );
+        }
+
+        ui.add_space(sp.xs);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Görünüm Modu:").color(c.text_secondary()).size(t.typography.size_sm));
+            for (lbl, mode_key) in [("Izgara", "grid"), ("Liste", "list"), ("Kompakt", "compact"), ("Sütunlar", "columns")] {
+                let active = state.perf_settings.chooser_view_mode.eq_ignore_ascii_case(mode_key);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(lbl)
+                                .color(if active { c.bg_base() } else { c.text_secondary() })
+                                .size(t.typography.size_xs),
+                        )
+                        .fill(if active { c.accent() } else { c.bg_surface1() })
+                        .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                    )
+                    .clicked()
+                {
+                    state.perf_settings.chooser_view_mode = mode_key.to_string();
+                    state.perf_settings.chooser_share_main_settings = false;
+                    save_after = true;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seçici Öğe Ölçeği:").color(c.text_secondary()).size(t.typography.size_sm));
+            let r = ui.add(
+                egui::Slider::new(&mut state.perf_settings.chooser_view_scale, 0.50..=1.50)
+                    .step_by(0.02)
+                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+            );
+            if r.changed() {
+                state.perf_settings.chooser_share_main_settings = false;
+                if !r.dragged() {
+                    save_after = true;
+                }
+            }
+            if r.drag_stopped() {
+                save_after = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seçici Pencere Ölçeği:").color(c.text_secondary()).size(t.typography.size_sm));
+            let r = ui.add(
+                egui::Slider::new(&mut state.perf_settings.chooser_ui_scale, 0.70..=1.35)
+                    .step_by(0.02)
+                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+            );
+            if r.changed() {
+                state.perf_settings.chooser_share_main_settings = false;
+                if !r.dragged() {
+                    save_after = true;
+                }
+            }
+            if r.drag_stopped() {
+                save_after = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Kenar Çubuğu Genişliği:").color(c.text_secondary()).size(t.typography.size_sm));
+            let r = ui.add(
+                egui::Slider::new(&mut state.perf_settings.chooser_sidebar_width, 120.0..=260.0)
+                    .step_by(4.0)
+                    .custom_formatter(|n, _| format!("{:.0} px", n)),
+            );
+            if r.changed() {
+                state.perf_settings.chooser_share_main_settings = false;
+                if !r.dragged() {
+                    save_after = true;
+                }
+            }
+            if r.drag_stopped() {
+                save_after = true;
+            }
+        });
+
+        if ui
+            .checkbox(
+                &mut state.perf_settings.chooser_show_standard_places,
+                RichText::new("Temel klasörleri her zaman göster (Desktop, Downloads, Pictures, Videos)")
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs),
+            )
+            .changed()
+        {
+            save_after = true;
+        }
+
+        ui.add_space(sp.xs);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Kompakt Varsayılan (%88 / %72)").size(t.typography.size_xs))
+                        .fill(c.bg_surface1())
+                        .stroke(Stroke::new(1.0_f32, c.border())),
+                )
+                .clicked()
+            {
+                state.perf_settings.reset_chooser_compact_defaults();
+                save_after = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Temel Klasörleri Yer İmlerine Ekle").size(t.typography.size_xs))
+                        .fill(c.bg_surface1())
+                        .stroke(Stroke::new(1.0_f32, c.border())),
+                )
+                .clicked()
+            {
+                if let Ok(merged) = crate::backend::fs_ops::ensure_standard_places_in_bookmarks() {
+                    state.sidebar.bookmarks = merged;
+                    state.notify.info("Desktop, Downloads, Pictures, Videos yer imlerine eklendi".into());
+                }
+            }
+        });
+
+        if save_after {
+            state.save_perf_settings();
+        }
+    });
 }
 
 // ── Behavior Tab ──────────────────────────────────────────────────────────────

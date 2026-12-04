@@ -112,6 +112,7 @@ run_user_cmd() {
 }
 
 echo "Systemd ve D-Bus portal servisleri yenileniyor..."
+run_user_cmd systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY 2>/dev/null || true
 run_user_cmd systemctl --user daemon-reload || true
 run_user_cmd busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null || true
 run_user_cmd systemctl --user restart arch-explorer-portal.service || true
