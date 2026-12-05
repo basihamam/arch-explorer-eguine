@@ -3127,7 +3127,10 @@ impl ArchExplorer {
             if screen_sz.x >= 200.0 && screen_sz.y >= 160.0 {
                 let cur_zf = ctx.zoom_factor().max(0.5);
                 let cur_os_sz = (screen_sz.x * cur_zf, screen_sz.y * cur_zf);
-                let prev_pts = state.preview_width.unwrap_or(280.0).clamp(200.0, 420.0);
+                let prev_pts = state
+                    .preview_width
+                    .unwrap_or(crate::portal::CHOOSER_DEFAULT_PREVIEW_PTS)
+                    .clamp(220.0, 520.0);
                 let prev_os_w = prev_pts * cur_zf;
                 if let Some(ref mut fc) = state.file_chooser {
                     if let Some((new_os_w, new_os_h)) = crate::portal::compute_chooser_preview_window_transition(
@@ -3137,13 +3140,18 @@ impl ArchExplorer {
                         prev_os_w,
                         want_expand,
                     ) {
-                        let new_pts_w = (new_os_w / cur_zf).round();
-                        let new_pts_h = (new_os_h / cur_zf).round();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(new_pts_w, new_pts_h)));
-                        crate::portal::resize_hyprland_chooser_window(
+                        let hypr_handled = crate::portal::resize_hyprland_chooser_window_anchored(
+                            want_expand,
                             new_os_w.round() as i32,
                             new_os_h.round() as i32,
+                            &mut fc.hyprland_pre_expand_at,
+                            &mut fc.hyprland_last_clamped_at,
                         );
+                        if !hypr_handled {
+                            let new_pts_w = (new_os_w / cur_zf).round();
+                            let new_pts_h = (new_os_h / cur_zf).round();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(new_pts_w, new_pts_h)));
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -3320,7 +3328,12 @@ impl ArchExplorer {
             let screen_w = ctx.screen_rect().width();
             let min_pw = 160.0_f32;
             let max_pw = (screen_w - 180.0).max(min_pw);
-            let def_pw = 280.0_f32.min(max_pw);
+            let def_pw = if is_chooser {
+                crate::portal::CHOOSER_DEFAULT_PREVIEW_PTS
+            } else {
+                280.0_f32
+            }
+            .min(max_pw);
 
             let pw = state.preview_width.unwrap_or(def_pw).clamp(min_pw, max_pw);
 

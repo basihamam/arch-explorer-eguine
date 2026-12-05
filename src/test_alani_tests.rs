@@ -5770,13 +5770,17 @@ mod tests {
     #[test]
     fn test_94_hyprland_lua_resize_and_client_lookup() {
         use crate::portal::{
-            build_hyprland_float_set_lua, build_hyprland_resize_lua, find_chooser_window_in_clients,
+            CHOOSER_DEFAULT_PREVIEW_PTS, build_hyprland_center_once_lua,
+            build_hyprland_float_set_lua, build_hyprland_resize_and_move_lua,
+            build_hyprland_resize_lua, compute_chooser_preview_window_transition,
+            compute_right_anchored_resize_pos, find_chooser_window_geometry,
+            find_chooser_window_in_clients, parse_hyprland_monitor_bounds,
         };
 
         let clients: Vec<serde_json::Value> = serde_json::from_str(
             r#"[
-                {"address": "0x1111", "pid": 100, "class": "arch-explorer-chooser", "floating": true},
-                {"address": "0x2222", "pid": 4242, "class": "arch-explorer-chooser", "floating": false}
+                {"address": "0x1111", "pid": 100, "class": "arch-explorer-chooser", "floating": true, "at": [400, 200], "size": [860, 540], "monitor": 0},
+                {"address": "0x2222", "pid": 4242, "class": "arch-explorer-chooser", "floating": false, "at": [530, 270], "size": [860, 540], "monitor": 1}
             ]"#,
         )
         .unwrap();
@@ -5790,6 +5794,10 @@ mod tests {
             Some(("0x1111".to_string(), true)),
             "PID yoksa app_id yedek eşleşmesi çalışmalı"
         );
+        let geo = find_chooser_window_geometry(&clients, 4242).unwrap();
+        assert_eq!(geo.at, (530, 270));
+        assert_eq!(geo.size, (860, 540));
+        assert_eq!(geo.monitor, Some(1));
 
         let float_lua = build_hyprland_float_set_lua("0x2222");
         assert!(float_lua.contains("hl.dsp.window.float"));
@@ -5797,14 +5805,90 @@ mod tests {
         assert!(!float_lua.contains("action = 'float'"));
         assert!(!float_lua.contains("action = 'toggle'"));
 
-        let lua = build_hyprland_resize_lua("0x2222", 1106, 540);
-        assert!(lua.contains("hl.window.resize"));
+        let center_lua = build_hyprland_center_once_lua("0x2222");
+        assert!(center_lua.contains("hl.dsp.window.center"));
+        assert!(center_lua.contains("address:0x2222"));
+
+        let lua = build_hyprland_resize_lua("0x2222", 1212, 540);
         assert!(lua.contains("hl.dsp.window.resize"));
-        assert!(
-            !lua.contains("window.float"),
-            "Resize betiği halihazırda float olan pencerenin float durumuna dokunmamalı"
-        );
+        assert!(!lua.contains("window.float"));
         assert!(lua.contains("address:0x2222"));
-        assert!(lua.contains("x = 1106, y = 540"));
+        assert!(lua.contains("x = 1212, y = 540"));
+
+        let rm_lua = build_hyprland_resize_and_move_lua("0x2222", 530, 270, 1212, 540);
+        assert!(rm_lua.contains("hl.dsp.window.resize"));
+        assert!(rm_lua.contains("hl.dsp.window.move"));
+        assert!(rm_lua.contains("x = 530, y = 270, relative = false"));
+        assert!(rm_lua.contains("x = 1212, y = 540, relative = false"));
+        assert!(!rm_lua.contains("window.float"));
+
+        let mons: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"id": 1, "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "transform": 0, "reserved": [0, 32, 0, 0]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(parse_hyprland_monitor_bounds(&mons, 1), Some((0, 32, 1920, 1048)));
+
+        // Genişlerken sol kenar sabit kalır (530 + 1212 = 1742 <= 1912)
+        let mut pre_anchor = None;
+        let mut clamped_anchor = None;
+        let exp_at = compute_right_anchored_resize_pos(
+            (530, 270),
+            1212,
+            540,
+            Some((0, 32, 1920, 1048)),
+            true,
+            &mut pre_anchor,
+            &mut clamped_anchor,
+        );
+        assert_eq!(exp_at, (530, 270));
+        let col_at = compute_right_anchored_resize_pos(
+            (530, 270),
+            860,
+            540,
+            None,
+            false,
+            &mut pre_anchor,
+            &mut clamped_anchor,
+        );
+        assert_eq!(col_at, (530, 270));
+
+        // Monitör sağ kenarına dayalıysa taşmayı önlemek için yalnızca gerektiği kadar sola kayar, kapanınca eski yerine döner
+        let mut pre_edge = None;
+        let mut clamped_edge = None;
+        let edge_at = compute_right_anchored_resize_pos(
+            (1020, 270),
+            1212,
+            540,
+            Some((0, 32, 1920, 1048)),
+            true,
+            &mut pre_edge,
+            &mut clamped_edge,
+        );
+        assert_eq!(edge_at, (700, 270));
+        let restore_edge = compute_right_anchored_resize_pos(
+            (700, 270),
+            860,
+            540,
+            None,
+            false,
+            &mut pre_edge,
+            &mut clamped_edge,
+        );
+        assert_eq!(restore_edge, (1020, 270));
+
+        // Yeni artırılmış varsayılan chooser önizleme genişliği doğrulaması
+        let mut base = None;
+        let mut expanded = false;
+        let grown = compute_chooser_preview_window_transition(
+            &mut base,
+            &mut expanded,
+            (860.0, 540.0),
+            CHOOSER_DEFAULT_PREVIEW_PTS * 0.88,
+            true,
+        )
+        .unwrap();
+        assert!(grown.0 > 1190.0 && grown.0 < 1230.0, "Grown width: {}", grown.0);
     }
 }
