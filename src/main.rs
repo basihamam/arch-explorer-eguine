@@ -114,7 +114,9 @@ fn main() -> eframe::Result<()> {
         || args.iter().any(|a| a == "--standalone" || a == "--new-instance");
     let force_new_tab = args.iter().any(|a| a == "--new-tab");
     let has_explicit_path = args.iter().skip(1).any(|a| !a.starts_with("--"));
-    let target_path = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
+    let target_path = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned().map(|raw| {
+        crate::portal::file_uri_to_local_path(&raw).unwrap_or(raw)
+    }).unwrap_or_else(|| {
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "/".into())

@@ -782,6 +782,73 @@ pub fn path_to_file_uri(path: &str) -> String {
     encoded
 }
 
+/// `file://...` URI veya yerel dosya/klasör yolunu çözümler (`%XX` kodlarını açar).
+pub fn file_uri_to_local_path(uri_or_path: &str) -> Option<String> {
+    let raw = uri_or_path.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let body = if let Some(rest) = raw.strip_prefix("file://localhost") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        rest
+    } else {
+        raw
+    };
+    let mut bytes = Vec::with_capacity(body.len());
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).trim().to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Verilen hedef normal bir dosyaysa `(ebeveyn_klasör, Some(dosya_yolu))`, klasörse `(yol, None)` döndürür.
+pub fn resolve_open_dir_and_select(raw_target: &str) -> (String, Option<String>) {
+    let local = file_uri_to_local_path(raw_target).unwrap_or_else(|| raw_target.to_string());
+    let p = std::path::Path::new(&local);
+    if p.is_file() {
+        let dir = p
+            .parent()
+            .map(|d| d.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".to_string());
+        (dir, Some(local))
+    } else {
+        (local, None)
+    }
+}
+
+fn spawn_arch_explorer_for_uris(uris: &[String]) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("arch-explorer"));
+    let mut launched = false;
+    for uri in uris {
+        if let Some(path) = file_uri_to_local_path(uri) {
+            let _ = std::process::Command::new(&exe).arg(&path).spawn();
+            launched = true;
+        }
+    }
+    if !launched {
+        let _ = std::process::Command::new(&exe).spawn();
+    }
+}
+
 fn cbytes_to_path_string(bytes: &[u8]) -> Option<String> {
     let trimmed = if let Some(nul_pos) = bytes.iter().position(|&b| b == 0) {
         &bytes[..nul_pos]
@@ -1079,6 +1146,29 @@ impl ArchExplorerPortalBackend {
     }
 }
 
+struct ArchExplorerFileManager1;
+
+#[zbus::interface(name = "org.freedesktop.FileManager1")]
+impl ArchExplorerFileManager1 {
+    async fn show_folders(&self, uris: Vec<String>, _startup_id: &str) -> zbus::fdo::Result<()> {
+        log::info!("FileManager1 ShowFolders requested: {:?}", uris);
+        spawn_arch_explorer_for_uris(&uris);
+        Ok(())
+    }
+
+    async fn show_items(&self, uris: Vec<String>, _startup_id: &str) -> zbus::fdo::Result<()> {
+        log::info!("FileManager1 ShowItems requested: {:?}", uris);
+        spawn_arch_explorer_for_uris(&uris);
+        Ok(())
+    }
+
+    async fn show_item_properties(&self, uris: Vec<String>, _startup_id: &str) -> zbus::fdo::Result<()> {
+        log::info!("FileManager1 ShowItemProperties requested: {:?}", uris);
+        spawn_arch_explorer_for_uris(&uris);
+        Ok(())
+    }
+}
+
 pub fn run_xdg_portal_daemon() -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1095,9 +1185,22 @@ pub fn run_xdg_portal_daemon() -> Result<(), String> {
             .await
             .map_err(|e| format!("Portal object export failed: {}", e))?;
 
+        conn.object_server()
+            .at("/org/freedesktop/FileManager1", ArchExplorerFileManager1)
+            .await
+            .map_err(|e| format!("FileManager1 object export failed: {}", e))?;
+
         conn.request_name("org.freedesktop.impl.portal.desktop.arch-explorer")
             .await
             .map_err(|e| format!("Portal bus name request failed: {}", e))?;
+
+        let fm_flags = zbus::fdo::RequestNameFlags::ReplaceExisting
+            | zbus::fdo::RequestNameFlags::AllowReplacement;
+        if let Err(e) = conn.request_name_with_flags("org.freedesktop.FileManager1", fm_flags).await {
+            log::warn!("org.freedesktop.FileManager1 bus name alınamadı: {}", e);
+        } else {
+            log::info!("Arch Explorer org.freedesktop.FileManager1 D-Bus servisini devraldı");
+        }
 
         log::info!("Arch Explorer XDG Desktop FileChooser Portal listening on D-Bus");
         std::future::pending::<()>().await;

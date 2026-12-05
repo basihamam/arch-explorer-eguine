@@ -54,11 +54,13 @@ fi
 SYSTEMD_USER_DIR="$TARGET_HOME/.config/systemd/user"
 DBUS_USER_DIR="$TARGET_HOME/.local/share/dbus-1/services"
 PORTAL_CFG_DIR="$TARGET_HOME/.config/xdg-desktop-portal"
-install -d -m 755 "$SYSTEMD_USER_DIR" "$DBUS_USER_DIR" "$PORTAL_CFG_DIR"
+ENV_D_DIR="$TARGET_HOME/.config/environment.d"
+APP_USER_DIR="$TARGET_HOME/.local/share/applications"
+install -d -m 755 "$SYSTEMD_USER_DIR" "$DBUS_USER_DIR" "$PORTAL_CFG_DIR" "$ENV_D_DIR" "$APP_USER_DIR"
 
 cat << EOF > "$SYSTEMD_USER_DIR/arch-explorer-portal.service"
 [Unit]
-Description=Arch Explorer XDG Desktop FileChooser Portal Backend
+Description=Arch Explorer XDG Desktop FileChooser & FileManager1 Service
 PartOf=graphical-session.target
 After=graphical-session.target
 
@@ -72,24 +74,48 @@ Restart=on-failure
 WantedBy=graphical-session.target
 EOF
 
-TMP_SVC="/tmp/org.freedesktop.impl.portal.desktop.arch-explorer.service.$$"
-cat << EOF > "$TMP_SVC"
+cat << EOF > "$DBUS_USER_DIR/org.freedesktop.impl.portal.desktop.arch-explorer.service"
 [D-BUS Service]
 Name=org.freedesktop.impl.portal.desktop.arch-explorer
 Exec=$BIN_PATH --xdg-portal
 SystemdService=arch-explorer-portal.service
 EOF
 
-cp -f "$TMP_SVC" "$DBUS_USER_DIR/org.freedesktop.impl.portal.desktop.arch-explorer.service"
-rm -f "$TMP_SVC"
+# org.freedesktop.FileManager1 D-Bus servisi -> Firefox/Chrome/Discord "Klasörde Göster" çağrılarında Nemo yerine Arch Explorer açılsın!
+cat << EOF > "$DBUS_USER_DIR/org.freedesktop.FileManager1.service"
+[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec=$BIN_PATH --xdg-portal
+SystemdService=arch-explorer-portal.service
+EOF
+
+# GTK3 / GTK4 / Electron / Firefox (file-picker=2) uygulamalarının dahili GTK/Nemo penceresi yerine XDG Portal'ı seçmesi için:
+cat << EOF > "$ENV_D_DIR/90-arch-explorer-portal.conf"
+GTK_USE_PORTAL=1
+EOF
+
+# Varsayılan dosya yöneticisi (.desktop & inode/directory MIME) -> tam ikili yoluyla güvenceye al
+cat << EOF > "$APP_USER_DIR/arch-explorer.desktop"
+[Desktop Entry]
+Name=Arch Explorer
+Comment=Modern tabbed file manager for Arch Linux with ADB & dual-pane support
+Exec=$BIN_PATH %U
+Icon=arch-explorer
+Terminal=false
+Type=Application
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+Keywords=files;filemanager;explorer;arch;adb;
+EOF
 
 if [ -f "$PORTAL_CFG_DIR/hyprland-portals.conf" ] && [ ! -f "$PORTAL_CFG_DIR/hyprland-portals.conf.bak" ]; then
     cp -f "$PORTAL_CFG_DIR/hyprland-portals.conf" "$PORTAL_CFG_DIR/hyprland-portals.conf.bak"
 fi
 cp -f "$REPO_DIR/portal/hyprland-portals.conf" "$PORTAL_CFG_DIR/hyprland-portals.conf"
+cp -f "$REPO_DIR/portal/hyprland-portals.conf" "$PORTAL_CFG_DIR/portals.conf"
 
 if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
-    chown -R "$TARGET_USER:$TARGET_USER" "$SYSTEMD_USER_DIR" "$DBUS_USER_DIR" "$PORTAL_CFG_DIR"
+    chown -R "$TARGET_USER:$TARGET_USER" "$SYSTEMD_USER_DIR" "$DBUS_USER_DIR" "$PORTAL_CFG_DIR" "$ENV_D_DIR" "$APP_USER_DIR"
 fi
 
 # xdg-desktop-portal .portal tanımını ve D-Bus servisini sistem klasörüne kur (sudo gerekir)
@@ -111,9 +137,12 @@ run_user_cmd() {
     fi
 }
 
-echo "Systemd ve D-Bus portal servisleri yenileniyor..."
-run_user_cmd systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY 2>/dev/null || true
+echo "Systemd, D-Bus ve MIME varsayılanları yenileniyor..."
+run_user_cmd xdg-mime default arch-explorer.desktop inode/directory 2>/dev/null || true
+run_user_cmd update-desktop-database "$APP_USER_DIR" 2>/dev/null || true
+run_user_cmd dbus-update-activation-environment --systemd GTK_USE_PORTAL=1 WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY 2>/dev/null || true
 run_user_cmd systemctl --user daemon-reload || true
+run_user_cmd systemctl --user enable arch-explorer-portal.service 2>/dev/null || true
 run_user_cmd busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null || true
 run_user_cmd systemctl --user restart arch-explorer-portal.service || true
 run_user_cmd systemctl --user restart xdg-desktop-portal-gtk.service 2>/dev/null || true
@@ -123,7 +152,11 @@ sleep 1
 echo "Canlı D-Bus doğrulaması:"
 run_user_cmd gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
     --method org.freedesktop.DBus.NameHasOwner org.freedesktop.impl.portal.desktop.arch-explorer || true
+run_user_cmd gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.freedesktop.FileManager1 || true
+run_user_cmd gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetNameOwner org.freedesktop.FileManager1 || true
 run_user_cmd gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
     --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme || true
 
-echo "Kurulum tamamlandı! Tarayıcılar (Firefox'ta widget.use-xdg-desktop-portal.file-picker=1 ile) artık Arch Explorer kullanacaktır."
+echo "Kurulum tamamlandı! Not: Halihazırda açık olan Firefox/Electron/GTK uygulamalarının yeni GTK_USE_PORTAL=1 ortamını alması için bir kez yeniden başlatın (veya Firefox about:config içinde widget.use-xdg-desktop-portal.file-picker=1 ayarlayın)."

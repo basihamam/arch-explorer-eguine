@@ -6003,6 +6003,23 @@ mod tests {
         assert_eq!(st.active_preview_path.as_deref(), Some(pdf_str.as_str()));
         assert!(pdf_path.exists());
 
+        // 7. FileManager1 URI çözümleme & ShowItems hedef dosya çözümlemesi
+        use crate::portal::{file_uri_to_local_path, resolve_open_dir_and_select};
+        assert_eq!(
+            file_uri_to_local_path("file:///home/user/T%C3%BCrk%C3%A7e%20Belge.pdf").as_deref(),
+            Some("/home/user/Türkçe Belge.pdf")
+        );
+        assert_eq!(
+            file_uri_to_local_path("file://localhost/tmp/dosya.txt").as_deref(),
+            Some("/tmp/dosya.txt")
+        );
+        let (res_dir, res_sel) = resolve_open_dir_and_select(&format!("file://{}", pdf_str));
+        assert_eq!(res_dir, tmp_dir.to_string_lossy());
+        assert_eq!(res_sel.as_deref(), Some(pdf_str.as_str()));
+        let (dir_only, dir_sel) = resolve_open_dir_and_select(&tmp_dir.to_string_lossy());
+        assert_eq!(dir_only, tmp_dir.to_string_lossy());
+        assert_eq!(dir_sel, None);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

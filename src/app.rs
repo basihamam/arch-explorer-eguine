@@ -320,8 +320,13 @@ impl ArchExplorer {
         }
 
         if let Some(ref p) = effective_initial {
-            if std::path::Path::new(p).exists() {
-                app.state.navigate(p.clone());
+            let (open_dir, select_file) = crate::portal::resolve_open_dir_and_select(p);
+            if std::path::Path::new(&open_dir).exists() {
+                app.state.navigate(open_dir);
+                if let Some(sel_p) = select_file {
+                    app.state.active_preview_path = Some(sel_p.clone());
+                    app.state.pending_select_paths = Some(vec![sel_p]);
+                }
             }
         }
 
@@ -1203,12 +1208,17 @@ impl ArchExplorer {
         }
 
         if !restored_from_history {
-            let path = initial_path.unwrap_or_else(|| {
+            let raw_path = initial_path.unwrap_or_else(|| {
                 self.state.nav.current_path.clone()
             });
-            state.tabs = crate::state::TabState::new(path.clone());
-            if std::path::Path::new(&path).exists() {
-                state.navigate(path.clone());
+            let (open_dir, select_file) = crate::portal::resolve_open_dir_and_select(&raw_path);
+            state.tabs = crate::state::TabState::new(open_dir.clone());
+            if std::path::Path::new(&open_dir).exists() {
+                state.navigate(open_dir);
+                if let Some(sel_p) = select_file {
+                    state.active_preview_path = Some(sel_p.clone());
+                    state.pending_select_paths = Some(vec![sel_p]);
+                }
             }
         }
 
@@ -1252,7 +1262,12 @@ impl ArchExplorer {
         if new_window {
             self.open_new_window(opt_path);
         } else if let Some(p) = opt_path {
-            self.state.open_in_new_tab(p);
+            let (open_dir, select_file) = crate::portal::resolve_open_dir_and_select(&p);
+            self.state.open_in_new_tab(open_dir);
+            if let Some(sel_p) = select_file {
+                self.state.active_preview_path = Some(sel_p.clone());
+                self.state.pending_select_paths = Some(vec![sel_p]);
+            }
             self.state.notify.info("Mevcut oturumda yeni sekme açıldı".into());
         } else {
             self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
