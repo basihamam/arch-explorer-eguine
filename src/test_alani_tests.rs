@@ -5769,7 +5769,9 @@ mod tests {
 
     #[test]
     fn test_94_hyprland_lua_resize_and_client_lookup() {
-        use crate::portal::{build_hyprland_resize_lua, find_chooser_window_in_clients};
+        use crate::portal::{
+            build_hyprland_float_set_lua, build_hyprland_resize_lua, find_chooser_window_in_clients,
+        };
 
         let clients: Vec<serde_json::Value> = serde_json::from_str(
             r#"[
@@ -5789,10 +5791,19 @@ mod tests {
             "PID yoksa app_id yedek eşleşmesi çalışmalı"
         );
 
+        let float_lua = build_hyprland_float_set_lua("0x2222");
+        assert!(float_lua.contains("hl.dsp.window.float"));
+        assert!(float_lua.contains("action = 'set'"));
+        assert!(!float_lua.contains("action = 'float'"));
+        assert!(!float_lua.contains("action = 'toggle'"));
+
         let lua = build_hyprland_resize_lua("0x2222", 1106, 540);
         assert!(lua.contains("hl.window.resize"));
         assert!(lua.contains("hl.dsp.window.resize"));
-        assert!(lua.contains("hl.dsp.window.float"));
+        assert!(
+            !lua.contains("window.float"),
+            "Resize betiği halihazırda float olan pencerenin float durumuna dokunmamalı"
+        );
         assert!(lua.contains("address:0x2222"));
         assert!(lua.contains("x = 1106, y = 540"));
     }
