@@ -200,12 +200,42 @@ except Exception as e:
         });
     }
 
-    // ── Resim — arka planda decode ve boyutlandır ────────────────────
-    if mime.starts_with("image/") {
+    let ext_lower = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // ── PDF — görsel sayfa önizlemesi + toplam sayfa bilgisi ─────────
+    if ext_lower == "pdf" || mime == "application/pdf" {
+        let (page_count, pdf_meta) = get_pdf_info(&path);
+        let first_page = render_pdf_page_rgba(&path, 1, 130);
+        return Ok(FilePreview {
+            kind: "pdf".into(),
+            mime_type: "application/pdf".into(),
+            size,
+            image_b64: None,
+            image_rgba: first_page,
+            text_content: None,
+            media_info: pdf_meta,
+            line_count: Some(page_count.max(1)),
+            is_truncated: page_count > 1,
+            language: None,
+            dir_entries: None,
+        });
+    }
+
+    // ── Resim / SVG — arka planda decode / rasterize ve boyutlandır ──
+    if mime.starts_with("image/") || ext_lower == "svg" {
+        let effective_mime = if ext_lower == "svg" {
+            "image/svg+xml".to_string()
+        } else {
+            mime
+        };
         if size > MAX_IMAGE_BYTES {
             return Ok(FilePreview {
                 kind: "image".into(),
-                mime_type: mime,
+                mime_type: effective_mime,
                 size,
                 image_b64: None,
                 image_rgba: None,
@@ -219,20 +249,15 @@ except Exception as e:
         }
         let bytes = fs::read(&p).or_else(|_| crate::backend::fs_ops::read_file_bytes_elevated(&path))
             .map_err(|e| format!("Resim okunamadı: {}", e))?;
-        let mut image_rgba = image::load_from_memory(&bytes).ok().map(|img| {
-            let (w, h) = (img.width(), img.height());
-            let img = if w > 2560 || h > 2560 {
-                img.resize(2560, 2560, image::imageops::FilterType::Lanczos3)
-            } else {
-                img
-            };
-            let rgba = img.to_rgba8();
-            let (nw, nh) = rgba.dimensions();
-            (rgba.into_raw(), nw, nh)
-        });
+
+        let mut image_rgba = if ext_lower == "svg" || effective_mime == "image/svg+xml" {
+            rasterize_svg_rgba(&bytes)
+        } else {
+            decode_image_bytes_capped(&bytes, 2560)
+        };
 
         // Eğer Rust `image` kütüphanesi formatı çözemediyse ffmpeg ile dene (normal veya elevated)
-        if image_rgba.is_none() {
+        if image_rgba.is_none() && ext_lower != "svg" {
             let ff_bytes = if std::fs::File::open(&path).is_ok() {
                 std::process::Command::new("ffmpeg")
                     .args(["-nostdin", "-v", "error", "-i", &path, "-vf", "scale='min(2560,iw)':-1:flags=lanczos", "-vframes", "1", "-f", "image2", "-vcodec", "png", "pipe:1"])
@@ -245,17 +270,13 @@ except Exception as e:
                 ])
             };
             if let Some(out_stdout) = ff_bytes {
-                if let Ok(img) = image::load_from_memory(&out_stdout) {
-                    let rgba = img.to_rgba8();
-                    let (nw, nh) = rgba.dimensions();
-                    image_rgba = Some((rgba.into_raw(), nw, nh));
-                }
+                image_rgba = decode_image_bytes_capped(&out_stdout, 2560);
             }
         }
 
         return Ok(FilePreview {
             kind: "image".into(),
-            mime_type: mime,
+            mime_type: effective_mime,
             size,
             image_b64: None,
             image_rgba,
@@ -428,6 +449,155 @@ fn detect_language(p: &PathBuf) -> Option<String> {
         _                            => return None,
     };
     Some(lang.to_string())
+}
+
+fn decode_image_bytes_capped(bytes: &[u8], max_dim: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let img = if w > max_dim || h > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (nw, nh) = rgba.dimensions();
+    Some((rgba.into_raw(), nw, nh))
+}
+
+/// SVG içeriğini önce `rsvg-convert` (librsvg), olmazsa yerleşik `resvg` (`egui_extras`) ile RGBA piksellere dönüştürür.
+pub fn rasterize_svg_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    use std::io::Write;
+    if let Ok(mut child) = Command::new("rsvg-convert")
+        .args(["-a", "-w", "1024", "-h", "1024", "-f", "png"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        if let Ok(out) = child.wait_with_output() {
+            if out.status.success() && !out.stdout.is_empty() {
+                if let Some(rgba) = decode_image_bytes_capped(&out.stdout, 1600) {
+                    return Some(rgba);
+                }
+            }
+        }
+    }
+
+    if let Ok(ci) = egui_extras::image::load_svg_bytes_with_size(
+        bytes,
+        Some(egui::SizeHint::Size(800, 800)),
+    ) {
+        let w = ci.size[0] as u32;
+        let h = ci.size[1] as u32;
+        if w > 0 && h > 0 {
+            let mut raw = Vec::with_capacity(ci.pixels.len() * 4);
+            for px in ci.pixels {
+                raw.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+            }
+            return Some((raw, w, h));
+        }
+    }
+    None
+}
+
+fn prepare_readable_pdf_path(path: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    if std::fs::File::open(path).is_ok() {
+        return Some((PathBuf::from(path), None));
+    }
+    let bytes = crate::backend::fs_ops::read_file_bytes_elevated(path).ok()?;
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let tmp = std::env::temp_dir().join(format!("ae_pdf_prev_{}.pdf", uniq));
+    fs::write(&tmp, bytes).ok()?;
+    Some((tmp.clone(), Some(tmp)))
+}
+
+/// PDF dosyasının sayfa sayısını ve temel metadata alanlarını `pdfinfo` ile okur.
+pub fn get_pdf_info(path: &str) -> (usize, Option<serde_json::Value>) {
+    let Some((eff_path, tmp_guard)) = prepare_readable_pdf_path(path) else {
+        return (1, None);
+    };
+    let out = Command::new("pdfinfo")
+        .arg(&eff_path)
+        .output()
+        .ok();
+    if let Some(ref tmp) = tmp_guard {
+        let _ = fs::remove_file(tmp);
+    }
+    let Some(out) = out.filter(|o| o.status.success()) else {
+        return (1, None);
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut pages = 1usize;
+    let mut map = serde_json::Map::new();
+    for line in txt.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "Pages" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        pages = n.max(1);
+                    }
+                    map.insert("Sayfa".to_string(), serde_json::Value::String(pages.to_string()));
+                }
+                "Title" => {
+                    map.insert("Başlık".to_string(), serde_json::Value::String(val.to_string()));
+                }
+                "Author" => {
+                    map.insert("Yazar".to_string(), serde_json::Value::String(val.to_string()));
+                }
+                "Page size" => {
+                    map.insert("Sayfa Boyutu".to_string(), serde_json::Value::String(val.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    let meta = if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
+    };
+    (pages, meta)
+}
+
+/// Verilen PDF sayfasını `pdftoppm` ile PNG'ye dönüştürüp RGBA piksel tamponuna çözer (sayfalar 1-tabanlıdır).
+pub fn render_pdf_page_rgba(path: &str, page: usize, dpi: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let page_num = page.max(1);
+    let (eff_path, tmp_guard) = prepare_readable_pdf_path(path)?;
+    let page_str = page_num.to_string();
+    let dpi_str = dpi.clamp(72, 240).to_string();
+    let out = Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-r",
+            &dpi_str,
+            "-f",
+            &page_str,
+            "-l",
+            &page_str,
+            "-singlefile",
+        ])
+        .arg(&eff_path)
+        .output()
+        .ok();
+    if let Some(ref tmp) = tmp_guard {
+        let _ = fs::remove_file(tmp);
+    }
+    let out = out?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    decode_image_bytes_capped(&out.stdout, 2560)
 }
 
 /// ffprobe ile media metadata al — max 1.5 saniye zaman aşımı ile

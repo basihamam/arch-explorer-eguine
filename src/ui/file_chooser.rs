@@ -48,8 +48,9 @@ pub fn render_titlebar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("◈").color(c.accent()).size(14.0).strong());
                 ui.add_space(4.0);
+                let title_display = format_chooser_titlebar_name(&fc_title);
                 ui.label(
-                    RichText::new(fc_title)
+                    RichText::new(title_display)
                         .color(c.text_primary())
                         .size(t.typography.size_base)
                         .strong(),
@@ -470,6 +471,99 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{}…", head)
+    }
+}
+
+/// Başlık çubuğunda her zaman "Arch Explorer" uygulama adını gösterir;
+/// çağıran uygulama "Dosya Aç" / "Open File" dışında özgün bir başlık göndermişse sonuna ekler.
+pub fn format_chooser_titlebar_name(title: &str) -> String {
+    let trimmed = title.trim();
+    let low = trimmed.to_lowercase();
+    let is_generic = trimmed.is_empty()
+        || matches!(
+            low.as_str(),
+            "dosya aç"
+                | "dosya seç"
+                | "dosyaları aç"
+                | "farklı kaydet"
+                | "dosya kaydet"
+                | "klasör seç"
+                | "open file"
+                | "open files"
+                | "save file"
+                | "save files"
+                | "select folder"
+                | "all files"
+        );
+    if is_generic {
+        "Arch Explorer".to_string()
+    } else {
+        format!("Arch Explorer — {}", trimmed)
+    }
+}
+
+/// Dosya Seçici penceresine harici bir yerden sürüklenip bırakılan dosya/klasörleri kopyalamak yerine seçer.
+pub fn handle_dropped_paths_in_chooser(state: &mut AppState, paths: &[String]) {
+    let valid: Vec<String> = paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && std::path::Path::new(s).exists())
+        .collect();
+    if valid.is_empty() {
+        return;
+    }
+
+    let first_path = std::path::Path::new(&valid[0]);
+    let is_dir_mode = state
+        .file_chooser
+        .as_ref()
+        .map(|fc| fc.spec.directory || fc.spec.mode == FileChooserMode::SelectFolder)
+        .unwrap_or(false);
+
+    if is_dir_mode {
+        let dir_target = if first_path.is_dir() {
+            valid[0].clone()
+        } else {
+            first_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| valid[0].clone())
+        };
+        state.navigate(dir_target.clone());
+        if let Some(ref mut fc) = state.file_chooser {
+            fc.filename_input = dir_target.clone();
+            fc.error = None;
+        }
+        state.notify.info(format!("Klasör açıldı: {}", dir_target));
+        return;
+    }
+
+    if first_path.is_dir() {
+        state.navigate(valid[0].clone());
+        return;
+    }
+
+    let target_dir = first_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.nav.current_path.clone());
+
+    let same_dir = target_dir.trim_end_matches('/') == state.nav.current_path.trim_end_matches('/');
+    if same_dir {
+        state.selection.clear();
+        for p in &valid {
+            state.selection.selected.insert(p.clone());
+        }
+        state.selection.last_clicked = valid.first().cloned();
+    } else {
+        state.navigate(target_dir);
+        state.pending_select_paths = Some(valid.clone());
+    }
+    state.active_preview_path = valid.first().cloned();
+    sync_chooser_filename_from_selection(state, &valid);
+    if let Some(fname) = first_path.file_name() {
+        state.notify.info(format!("Seçildi: {}", fname.to_string_lossy()));
     }
 }
 

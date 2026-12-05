@@ -190,8 +190,17 @@ impl ArchExplorer {
                 .filter(|p| !p.is_empty())
         });
         if let Some(spec) = chooser_spec {
-            state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
-            state.panels.close_preview();
+            let mut fc_state = crate::portal::FileChooserState::from_spec(spec);
+            if state.perf_settings.chooser_auto_preview {
+                state.panels.open_preview();
+                if state.perf_settings.chooser_expand_window_on_preview {
+                    fc_state.base_window_os_size = Some((860.0, 540.0));
+                    fc_state.expanded_for_preview = true;
+                }
+            } else {
+                state.panels.close_preview();
+            }
+            state.file_chooser = Some(fc_state);
             let cur_p = state.nav.current_path.clone();
             state.apply_dir_view_settings(&cur_p);
         }
@@ -3803,7 +3812,11 @@ impl ArchExplorer {
             let is_internal_drag = state.drag.dragging || is_from_self;
 
             // Target directory calculation
-            let explicit_target_dir = state.drag.target_dir.take();
+            let explicit_target_dir = state
+                .drag
+                .target_dir
+                .take()
+                .or_else(|| state.drag.last_drag_target_dir.take());
             let mut dropped_on_other_pane = false;
             let target_dir = if let Some(target) = explicit_target_dir.clone() {
                 target
@@ -3873,9 +3886,15 @@ impl ArchExplorer {
 
             state.drag.cancel();
             state.drag.last_drag_sources.clear();
+            state.drag.last_drag_target_dir = None;
             state.drag.last_drag_time = None;
 
-            if is_over_tab_bar {
+            if is_chooser {
+                if !is_internal_drag && !sources.is_empty() {
+                    crate::ui::file_chooser::handle_dropped_paths_in_chooser(state, &sources);
+                    ctx.request_repaint();
+                }
+            } else if is_over_tab_bar {
                 // Eğer bu sürükleme kendi uygulamamızdan geldiyse (is_internal_drag veya is_from_self),
                 // tab_bar.rs (egui) bu olayı zaten işleyip yeni sekmeyi açtı!
                 // Tekrar sekme açarak çift sekme (duplicate tab) oluşmasını engelle!

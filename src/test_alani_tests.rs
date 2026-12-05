@@ -5891,4 +5891,77 @@ mod tests {
         .unwrap();
         assert!(grown.0 > 1190.0 && grown.0 < 1230.0, "Grown width: {}", grown.0);
     }
+
+    #[test]
+    fn test_95_list_columns_narrow_clamp_svg_pdf_and_chooser_defaults() {
+        use crate::backend::preview::{get_file_preview, get_pdf_info, rasterize_svg_rgba, render_pdf_page_rgba};
+        use crate::portal::{FileChooserMode, FileChooserSpec, FileChooserState};
+        use crate::state::{AppState, ListViewColumns, PerfSettings};
+        use crate::ui::file_chooser::{format_chooser_titlebar_name, handle_dropped_paths_in_chooser};
+        use crate::ui::file_grid::ListTableLayout;
+
+        // 1. Geniş ekrandan kalan büyük kilitli Ad sütunu dar pencerede metadata sütunlarını gizlememeli
+        let mut cols = ListViewColumns::default();
+        cols.name_col_locked = true;
+        cols.name_col_min_w = 950.0;
+        let layout = ListTableLayout::compute_with_columns(690.0, 38.0, &cols);
+        assert!(layout.name_x_end < 690.0, "Ad sütunu dar alanda ekranı tamamen kaplamamalı: {}", layout.name_x_end);
+        assert_eq!(layout.columns.len(), 4, "Tür, Boyut, İzinler, Değiştirilme sütunları yer almalı");
+        assert!(
+            layout.columns.iter().all(|c| c.x_end <= 690.0),
+            "Tüm sütunlar görünür genişlikte yer almalı: {:?}",
+            layout.columns.iter().map(|c| (&c.key, c.x_start, c.x_end)).collect::<Vec<_>>()
+        );
+
+        // 2. SVG rasterizasyonu (rsvg-convert / resvg)
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#89b4fa"/><circle cx="60" cy="40" r="24" fill="#1e1e2e"/></svg>"##;
+        let svg_rgba = rasterize_svg_rgba(svg_bytes).expect("SVG RGBA üretilmeli");
+        assert!(svg_rgba.1 > 0 && svg_rgba.2 > 0 && !svg_rgba.0.is_empty());
+
+        // 3. Çok sayfalı PDF önizleme (pdftoppm + pdfinfo)
+        let tmp_dir = std::env::temp_dir().join("ae_test_95_pdf_drop");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pdf_path = tmp_dir.join("multi.pdf");
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000181 00000 n \ntrailer << /Size 5 /Root 1 0 R >>\nstartxref\n247\n%%EOF";
+        std::fs::write(&pdf_path, pdf_bytes).unwrap();
+        let pdf_str = pdf_path.to_string_lossy().to_string();
+
+        let (pages, _) = get_pdf_info(&pdf_str);
+        assert_eq!(pages, 2);
+        let p2 = render_pdf_page_rgba(&pdf_str, 2, 110).expect("PDF 2. sayfa RGBA üretilmeli");
+        assert!(p2.1 > 0 && p2.2 > 0);
+        let prev = get_file_preview(pdf_str.clone()).expect("PDF preview başarılı olmalı");
+        assert_eq!(prev.kind, "pdf");
+        assert_eq!(prev.line_count, Some(2));
+        assert!(prev.image_rgba.is_some());
+
+        // 4. File Chooser otomatik önizleme varsayılan açık + başlangıç pencere genişliği
+        let perf = PerfSettings::default();
+        assert!(perf.chooser_auto_preview);
+        assert!(perf.chooser_expand_window_on_preview);
+        let (init_w, init_h) = perf.chooser_initial_os_size();
+        assert!(init_w > 1190.0 && init_h == 540.0);
+
+        // 5. Başlık adı biçimlendirme ("Dosya Aç" yerine "Arch Explorer")
+        assert_eq!(format_chooser_titlebar_name("Dosya Aç"), "Arch Explorer");
+        assert_eq!(format_chooser_titlebar_name("Open File"), "Arch Explorer");
+        assert_eq!(
+            format_chooser_titlebar_name("Tarayıcı Dosya Seç"),
+            "Arch Explorer — Tarayıcı Dosya Seç"
+        );
+
+        // 6. Dosya Seçici üzerine bırakılan dosyayı kopyalamak yerine seçer
+        let mut st = AppState::new();
+        st.file_chooser = Some(FileChooserState::from_spec(FileChooserSpec {
+            mode: FileChooserMode::OpenFile,
+            ..Default::default()
+        }));
+        handle_dropped_paths_in_chooser(&mut st, &[pdf_str.clone()]);
+        assert_eq!(st.file_chooser.as_ref().unwrap().filename_input, "multi.pdf");
+        assert_eq!(st.active_preview_path.as_deref(), Some(pdf_str.as_str()));
+        assert!(pdf_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

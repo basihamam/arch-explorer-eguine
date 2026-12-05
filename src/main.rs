@@ -125,11 +125,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let (win_title, win_size, win_app_id, persist_win) = if let Some(ref spec) = chooser_spec {
-        crate::portal::spawn_hyprland_float_watcher();
+    let (win_title, win_size, win_app_id, persist_win) = if chooser_spec.is_some() {
+        let pref = crate::state::load_perf_settings();
+        let (iw, ih) = pref.chooser_initial_os_size();
+        crate::portal::spawn_hyprland_float_watcher_with_size(iw.round() as i32, ih.round() as i32);
         (
-            spec.title.clone(),
-            [860.0_f32, 540.0_f32],
+            "Arch Explorer — Dosya Seçici".to_string(),
+            [iw, ih],
             "arch-explorer-chooser",
             false,
         )

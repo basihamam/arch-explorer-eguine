@@ -129,9 +129,11 @@ pub(crate) fn render_path_preview_into_ui(
                 d.remove::<std::time::Instant>(Id::new(format!("gif_start_{}", lp)));
                 d.remove::<bool>(Id::new(format!("gif_req_loading_{}", lp)));
                 d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
+                d.remove::<PdfViewerState>(Id::new(format!("pdf_viewer_{}", lp)));
             }
             d.insert_temp(tex_path_id, path.to_string());
             d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
+            d.remove::<egui::TextureHandle>(Id::new("svg_tex_handle"));
             d.remove::<egui::TextureHandle>(Id::new("live_video_tex_cache"));
         });
     }
@@ -524,10 +526,14 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
             meta_row(ui, t, "Perms", &permissions, true);
         }
 
-        // Dir item count
+        // Dir item count / PDF page count
         if is_dir {
             if let Some(cnt) = preview.line_count {
                 meta_row(ui, t, "İçerik", &format!("{} öğe", cnt), false);
+            }
+        } else if preview.kind == "pdf" {
+            if let Some(pages) = preview.line_count {
+                meta_row(ui, t, "Sayfa", &format!("{} sayfa", pages), false);
             }
         }
     });
@@ -548,7 +554,7 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     // ── 4. İçerik Bölümü ──
     let ext_lower = file_ext.to_lowercase();
     if ext_lower == "svg" {
-        render_svg(ui, t, path);
+        render_svg(ui, t, preview, path);
         return;
     }
     if ext_lower == "gif" {
@@ -558,6 +564,7 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
 
     match preview.kind.as_str() {
         "image"  => render_image(ui, t, preview),
+        "pdf"    => render_pdf(ui, t, preview, path),
         "text"   => render_text(ui, t, preview),
         "dir"    => render_dir(ui, t, preview, path, state),
         "video"  => render_media(ui, t, preview, "video", path, state),
@@ -567,50 +574,76 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     }
 }
 
-// ── Image ─────────────────────────────────────────────────────────────────────
+// ── Image & SVG Shared Texture Helper ────────────────────────────────────────
 
-fn render_image(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
-    let c  = &t.colors;
+fn render_rgba_image_box(
+    ui: &mut Ui,
+    t: &AexTheme,
+    tex_id: egui::Id,
+    tex_name: &str,
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    label_prefix: Option<&str>,
+) {
+    let c = &t.colors;
     let sp = &t.spacing;
 
-    if let Some((ref raw, w, h)) = preview.image_rgba {
-        let tex_id = egui::Id::new("preview_tex_handle");
-
-        let handle: egui::TextureHandle = {
-            let cached = ui.ctx().data_mut(|d| {
-                d.get_temp::<egui::TextureHandle>(tex_id)
-            });
-            match cached {
-                Some(h) => h,
-                None => {
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        raw,
-                    );
-                    let new_h = ui.ctx().load_texture(
-                        "preview_img",
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    ui.ctx().data_mut(|d| d.insert_temp(tex_id, new_h.clone()));
-                    new_h
-                }
+    let handle: egui::TextureHandle = {
+        let cached = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id));
+        match cached {
+            Some(h) => h,
+            None => {
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    raw,
+                );
+                let new_h = ui.ctx().load_texture(
+                    tex_name,
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.ctx().data_mut(|d| d.insert_temp(tex_id, new_h.clone()));
+                new_h
             }
-        };
+        }
+    };
 
-        let size    = handle.size_vec2();
-        let avail_x = ui.available_width().max(1.0);
-        let scale   = avail_x / size.x;
-        let disp    = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
+    let size = handle.size_vec2();
+    let avail_x = ui.available_width().max(1.0);
+    let scale = (avail_x / size.x.max(1.0)).min(420.0 / size.y.max(1.0));
+    let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
 
-        ui.vertical_centered(|ui| {
-            ui.image(SizedTexture::new(&handle, disp));
-        });
-        ui.add_space(sp.sm);
-        ui.label(
-            RichText::new(format!("{}x{}", size.x as u32, size.y as u32))
-                .color(c.text_hint())
-                .size(t.typography.size_xs)
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Image::new(SizedTexture::new(&handle, disp))
+                .rounding(Rounding::same(t.shape.radius_sm)),
+        );
+    });
+    ui.add_space(sp.xs);
+    let dim_txt = match label_prefix {
+        Some(prefix) => format!("{}  •  {}×{}", prefix, size.x as u32, size.y as u32),
+        None => format!("{}×{}", size.x as u32, size.y as u32),
+    };
+    ui.label(
+        RichText::new(dim_txt)
+            .color(c.text_hint())
+            .size(t.typography.size_xs),
+    );
+}
+
+fn render_image(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
+    let c = &t.colors;
+    if let Some((ref raw, w, h)) = preview.image_rgba {
+        render_rgba_image_box(
+            ui,
+            t,
+            egui::Id::new("preview_tex_handle"),
+            "preview_img",
+            raw,
+            w,
+            h,
+            None,
         );
     } else {
         ui.vertical_centered(|ui| {
@@ -618,7 +651,7 @@ fn render_image(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
             ui.label(
                 RichText::new("Resim önizleme için çok büyük")
                     .color(c.text_hint())
-                    .size(t.typography.size_xs)
+                    .size(t.typography.size_xs),
             );
         });
     }
@@ -626,39 +659,259 @@ fn render_image(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
 
 // ── SVG ───────────────────────────────────────────────────────────────────────
 
-fn render_svg(ui: &mut Ui, t: &AexTheme, path: &str) {
-    let c  = &t.colors;
-    let sp = &t.spacing;
+fn render_svg(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
+    let c = &t.colors;
+    let tex_id = egui::Id::new("svg_tex_handle");
 
-    let uri = format!("file://{}", path);
-    let avail_w = (ui.available_width() - sp.sm * 2.0).max(1.0);
-
-    let frame_id = egui::Id::new(format!("svg_frame_{}", path));
-    let frame_count: u32 = ui.ctx().data_mut(|d| {
-        let n: u32 = d.get_temp(frame_id).unwrap_or(0);
-        d.insert_temp(frame_id, n + 1);
-        n
-    });
-
-    if frame_count < 10 {
-        ui.ctx().request_repaint();
+    if let Some((ref raw, w, h)) = preview.image_rgba {
+        render_rgba_image_box(ui, t, tex_id, "preview_svg", raw, w, h, Some("SVG Vektör"));
+        return;
     }
 
-    ui.vertical_centered(|ui| {
-        ui.add(
-            egui::Image::new(uri)
-                .max_size(Vec2::new(avail_w, 320.0))
-                .maintain_aspect_ratio(true)
-                .rounding(Rounding::same(t.shape.radius_sm))
-        );
-    });
+    // Önbellekte eski FilePreview varsa doğrudan rasterize et
+    if let Some(cached) = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
+        let size = cached.size_vec2();
+        let avail_x = ui.available_width().max(1.0);
+        let scale = (avail_x / size.x.max(1.0)).min(420.0 / size.y.max(1.0));
+        let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
+        ui.vertical_centered(|ui| {
+            ui.add(
+                egui::Image::new(SizedTexture::new(&cached, disp))
+                    .rounding(Rounding::same(t.shape.radius_sm)),
+            );
+        });
+        return;
+    }
 
-    ui.add_space(sp.xs);
-    ui.label(
-        RichText::new("SVG Vektör")
-            .color(c.text_hint())
-            .size(t.typography.size_xs)
-    );
+    let fallback_rgba = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| crate::backend::preview::rasterize_svg_rgba(&bytes));
+    if let Some((raw, w, h)) = fallback_rgba {
+        render_rgba_image_box(ui, t, tex_id, "preview_svg", &raw, w, h, Some("SVG Vektör"));
+    } else {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(icon(t, "image")).color(c.text_hint()).size(42.0));
+            ui.label(
+                RichText::new("SVG dosyası çözümlenemedi")
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs),
+            );
+        });
+    }
+}
+
+// ── PDF (Tek & Çok Sayfalı Sayfa Önizleme) ─────────────────────────────────────
+
+#[derive(Clone)]
+struct PdfViewerState {
+    cur_page: usize,
+    pages: std::collections::HashMap<usize, egui::TextureHandle>,
+    page_order: std::collections::VecDeque<usize>,
+    failed_pages: std::collections::HashSet<usize>,
+}
+
+impl Default for PdfViewerState {
+    fn default() -> Self {
+        Self {
+            cur_page: 1,
+            pages: std::collections::HashMap::new(),
+            page_order: std::collections::VecDeque::new(),
+            failed_pages: std::collections::HashSet::new(),
+        }
+    }
+}
+
+impl PdfViewerState {
+    fn insert_page(&mut self, page: usize, tex: egui::TextureHandle) {
+        if !self.pages.contains_key(&page) {
+            self.page_order.push_back(page);
+            while self.page_order.len() > 12 {
+                if let Some(evict) = self.page_order.pop_front() {
+                    self.pages.remove(&evict);
+                }
+            }
+        }
+        self.pages.insert(page, tex);
+    }
+}
+
+fn render_pdf(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let total_pages = preview.line_count.unwrap_or(1).max(1);
+    let viewer_id = egui::Id::new(format!("pdf_viewer_{}", path));
+
+    let mut viewer = ui.ctx().data_mut(|d| {
+        d.get_temp::<PdfViewerState>(viewer_id).unwrap_or_default()
+    });
+    viewer.cur_page = viewer.cur_page.clamp(1, total_pages);
+
+    // İlk sayfa zaten backend tarafından önizleme yüklemesinde çözüldüyse anında önbelleğe ekle
+    if !viewer.pages.contains_key(&1) {
+        if let Some((ref raw, w, h)) = preview.image_rgba {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], raw);
+            let tex = ui.ctx().load_texture(
+                format!("pdf_p1_{}", path),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            viewer.insert_page(1, tex);
+        }
+    }
+
+    // Birden fazla sayfa varsa kompakt sayfa değiştirme çubuğu göster
+    if total_pages > 1 {
+        ui.horizontal(|ui| {
+            let btn_sz = Vec2::new(26.0, 22.0);
+            let prev_en = viewer.cur_page > 1;
+            let next_en = viewer.cur_page < total_pages;
+
+            if ui
+                .add_enabled(
+                    prev_en,
+                    egui::Button::new(RichText::new("⏮").size(11.0))
+                        .min_size(btn_sz)
+                        .fill(c.bg_surface1())
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                )
+                .on_hover_text("İlk sayfa")
+                .clicked()
+            {
+                viewer.cur_page = 1;
+            }
+            if ui
+                .add_enabled(
+                    prev_en,
+                    egui::Button::new(RichText::new("◀").size(11.0))
+                        .min_size(btn_sz)
+                        .fill(c.bg_surface1())
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                )
+                .on_hover_text("Önceki sayfa")
+                .clicked()
+            {
+                viewer.cur_page = viewer.cur_page.saturating_sub(1).max(1);
+            }
+
+            ui.label(
+                RichText::new(format!("Sayfa {} / {}", viewer.cur_page, total_pages))
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs)
+                    .strong(),
+            );
+
+            if ui
+                .add_enabled(
+                    next_en,
+                    egui::Button::new(RichText::new("▶").size(11.0))
+                        .min_size(btn_sz)
+                        .fill(c.bg_surface1())
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                )
+                .on_hover_text("Sonraki sayfa")
+                .clicked()
+            {
+                viewer.cur_page = (viewer.cur_page + 1).min(total_pages);
+            }
+            if ui
+                .add_enabled(
+                    next_en,
+                    egui::Button::new(RichText::new("⏭").size(11.0))
+                        .min_size(btn_sz)
+                        .fill(c.bg_surface1())
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                )
+                .on_hover_text("Son sayfa")
+                .clicked()
+            {
+                viewer.cur_page = total_pages;
+            }
+        });
+        ui.add_space(sp.xs);
+    }
+
+    let page = viewer.cur_page;
+    let pending_id = egui::Id::new(format!("pdf_pending_{}_{}", path, page));
+    let req_id = egui::Id::new(format!("pdf_req_{}_{}", path, page));
+
+    if let Some(pending_res) = ui.ctx().data_mut(|d| d.remove_temp::<Option<egui::ColorImage>>(pending_id)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(req_id));
+        match pending_res {
+            Some(color_img) => {
+                let tex = ui.ctx().load_texture(
+                    format!("pdf_p{}_{}", page, path),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                viewer.insert_page(page, tex);
+            }
+            None => {
+                viewer.failed_pages.insert(page);
+            }
+        }
+    }
+
+    if let Some(handle) = viewer.pages.get(&page) {
+        let size = handle.size_vec2();
+        let avail_x = (ui.available_width() - 4.0).max(1.0);
+        let scale = avail_x / size.x.max(1.0);
+        let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
+        ui.vertical_centered(|ui| {
+            egui::Frame {
+                stroke: Stroke::new(1.0_f32, c.border()),
+                rounding: Rounding::same(t.shape.radius_sm),
+                ..Default::default()
+            }
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Image::new(SizedTexture::new(handle, disp))
+                        .rounding(Rounding::same(t.shape.radius_sm)),
+                );
+            });
+        });
+        ui.add_space(sp.xs);
+        ui.label(
+            RichText::new(format!("PDF Sayfa {} • {}×{}", page, size.x as u32, size.y as u32))
+                .color(c.text_hint())
+                .size(t.typography.size_xs),
+        );
+    } else if viewer.failed_pages.contains(&page) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(sp.md);
+            ui.label(RichText::new(icon(t, "pdf")).color(c.danger()).size(38.0));
+            ui.add_space(sp.xs);
+            ui.label(
+                RichText::new("PDF sayfası oluşturulamadı (pdftoppm hatası veya şifreli PDF)")
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs),
+            );
+        });
+    } else {
+        let is_req = ui.ctx().data_mut(|d| d.get_temp::<bool>(req_id).unwrap_or(false));
+        if !is_req {
+            ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+            let p_owned = path.to_string();
+            let ctx_c = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let ci_opt = crate::backend::preview::render_pdf_page_rgba(&p_owned, page, 130)
+                    .map(|(raw, w, h)| egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw));
+                ctx_c.data_mut(|d| d.insert_temp(pending_id, ci_opt));
+                ctx_c.request_repaint();
+            });
+        }
+        ui.vertical_centered(|ui| {
+            ui.add_space(sp.md);
+            ui.spinner();
+            ui.add_space(sp.xs);
+            ui.label(
+                RichText::new(format!("Sayfa {} yükleniyor…", page))
+                    .color(c.text_hint())
+                    .size(t.typography.size_xs),
+            );
+        });
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(viewer_id, viewer));
 }
 
 // ── GIF ───────────────────────────────────────────────────────────────────────

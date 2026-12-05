@@ -39,10 +39,6 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
             return;
         }
 
-        if state.drag.dragging {
-            state.drag.target_dir = None;
-        }
-
         // Render — mode'a göre
         match state.view_mode {
             ViewMode::Grid    => grid_view(ui, t, state, &entries, pane_tag),
@@ -95,7 +91,18 @@ pub struct ListTableLayout {
 
 impl ListTableLayout {
     pub fn compute(avail_w: f32, prefix_w: f32, state: &AppState) -> Self {
-        Self::compute_with_columns(avail_w, prefix_w, &state.list_columns)
+        if state.file_chooser.is_some() && avail_w < 820.0 {
+            let mut compact = state.list_columns.clone();
+            compact.type_w = compact.type_w.min(76.0);
+            compact.size_w = compact.size_w.min(88.0);
+            compact.perm_w = compact.perm_w.min(86.0);
+            compact.created_w = compact.created_w.min(118.0);
+            compact.accessed_w = compact.accessed_w.min(118.0);
+            compact.modified_w = compact.modified_w.min(126.0);
+            Self::compute_with_columns(avail_w, prefix_w, &compact)
+        } else {
+            Self::compute_with_columns(avail_w, prefix_w, &state.list_columns)
+        }
     }
 
     pub fn compute_with_columns(
@@ -173,12 +180,19 @@ impl ListTableLayout {
         let sum_cols_w: f32 = columns.iter().map(|c| c.width).sum();
         let right_pad = 24.0;
         let name_col_min = list_columns.name_col_min_w.clamp(140.0, 1400.0);
-        let min_w = prefix_w + name_col_min + sum_cols_w + right_pad;
+        let eff_name_min = if !columns.is_empty() && list_columns.name_col_locked {
+            let min_cols_room = sum_cols_w.min((avail_w - prefix_w - right_pad - 150.0).max(0.0));
+            let max_name_for_viewport = (avail_w - prefix_w - min_cols_room - right_pad).max(150.0);
+            name_col_min.min(max_name_for_viewport)
+        } else {
+            name_col_min
+        };
+        let min_w = prefix_w + eff_name_min + sum_cols_w + right_pad;
         let total_w = avail_w.max(min_w);
         let name_w = if list_columns.name_col_locked {
-            name_col_min
+            eff_name_min
         } else {
-            (total_w - prefix_w - sum_cols_w - right_pad).max(name_col_min)
+            (total_w - prefix_w - sum_cols_w - right_pad).max(eff_name_min)
         };
         let name_x_start = prefix_w;
         let name_x_end = prefix_w + name_w;
@@ -3036,7 +3050,8 @@ fn should_begin_item_drag(
     drag_originated_on_item: bool,
     is_renaming: bool,
 ) -> bool {
-    if !resp.drag_started()
+    if state.file_chooser.is_some()
+        || !resp.drag_started()
         || !drag_originated_on_item
         || is_renaming
         || state.is_rubber_banding

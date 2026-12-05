@@ -394,6 +394,9 @@ pub struct PerfSettings {
     /// Deneysel: Dosya Seçici'de önizleme açıldığında pencere genişliğini dışa doğru büyüt, kapanınca eski boyutuna döndür
     #[serde(default = "default_true")]
     pub chooser_expand_window_on_preview: bool,
+    /// Dosya Seçici açıldığında sağdaki Önizleme panelini otomatik açık başlat
+    #[serde(default = "default_true")]
+    pub chooser_auto_preview: bool,
 }
 
 impl Default for PerfSettings {
@@ -421,6 +424,7 @@ impl Default for PerfSettings {
             chooser_show_standard_places: true,
             chooser_theme_id: String::new(),
             chooser_expand_window_on_preview: true,
+            chooser_auto_preview: true,
         }
     }
 }
@@ -469,6 +473,17 @@ impl PerfSettings {
         self.chooser_sidebar_width = default_chooser_sidebar_width();
         self.chooser_show_standard_places = true;
         self.chooser_expand_window_on_preview = true;
+        self.chooser_auto_preview = true;
+    }
+
+    pub fn chooser_initial_os_size(&self) -> (f32, f32) {
+        if self.chooser_auto_preview && self.chooser_expand_window_on_preview {
+            let zf = self.effective_ui_scale(true);
+            let w = (860.0 + crate::portal::CHOOSER_DEFAULT_PREVIEW_PTS * zf).clamp(860.0, 1800.0);
+            (w.round(), 540.0)
+        } else {
+            (860.0, 540.0)
+        }
     }
 
     pub fn apply_scales_to_theme(&self, base: &crate::theme::types::AexTheme) -> crate::theme::types::AexTheme {
@@ -1643,6 +1658,7 @@ pub struct DragState {
     pub copy_mode: bool,
     pub target_dir: Option<String>,
     pub last_drag_sources: Vec<String>,
+    pub last_drag_target_dir: Option<String>,
     pub last_drag_time: Option<std::time::Instant>,
 }
 
@@ -1654,6 +1670,7 @@ impl DragState {
             copy_mode: false,
             target_dir: None,
             last_drag_sources: Vec::new(),
+            last_drag_target_dir: None,
             last_drag_time: None,
         }
     }
@@ -1661,6 +1678,7 @@ impl DragState {
     pub fn start(&mut self, sources: Vec<String>, copy: bool) {
         self.dragging = true;
         self.last_drag_sources = sources.clone();
+        self.last_drag_target_dir = None;
         self.last_drag_time = Some(std::time::Instant::now());
         self.sources = sources;
         self.copy_mode = copy;
@@ -1668,6 +1686,9 @@ impl DragState {
     }
 
     pub fn cancel(&mut self) {
+        if self.target_dir.is_some() {
+            self.last_drag_target_dir = self.target_dir.take();
+        }
         self.dragging = false;
         self.sources.clear();
         self.copy_mode = false;

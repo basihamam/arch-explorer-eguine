@@ -733,12 +733,19 @@ pub fn resize_hyprland_chooser_window_anchored(
 /// Hyprland üzerinde `arch-explorer-chooser` penceresini kullanıcının config'ine bağımlı kalmadan
 /// otomatik float + ilk açılışta bir kez center + kompakt boyut moduna geçirir.
 pub fn spawn_hyprland_float_watcher() {
+    spawn_hyprland_float_watcher_with_size(860, 540);
+}
+
+/// Başlangıçta özel `(init_w, init_h)` boyutuyla (ör. otomatik açık önizleme genişliği) float watcher başlatır.
+pub fn spawn_hyprland_float_watcher_with_size(init_w: i32, init_h: i32) {
     let Some(his) = discover_hyprland_instance() else {
         return;
     };
     CHOOSER_USER_RESIZED.store(false, std::sync::atomic::Ordering::Relaxed);
     ensure_hyprland_chooser_rules(&his);
     let my_pid = std::process::id() as u64;
+    let w = init_w.max(520);
+    let h = init_h.max(360);
     std::thread::spawn(move || {
         for tick in 0..80 {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -750,7 +757,7 @@ pub fn spawn_hyprland_float_watcher() {
                     continue;
                 }
                 if !CHOOSER_USER_RESIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = apply_hyprland_window_resize_and_move(&his, &geo.addr, None, 860, 540);
+                    let _ = apply_hyprland_window_resize_and_move(&his, &geo.addr, None, w, h);
                     let center_lua = build_hyprland_center_once_lua(&geo.addr);
                     if !hyprctl_eval_ok(&his, &center_lua) {
                         let _ = hyprctl_cmd(Some(&his), &["dispatch", "centerwindow", "1"]);
