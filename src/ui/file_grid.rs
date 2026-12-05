@@ -2241,10 +2241,9 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             open_entry(state, entry);
                         }
                     } else {
-                        // İsim sütunu dışındaki sütunlarda:
-                        // - Seçili değilken tek tık -> mevcut gibi (seçimi temizler / sürüklenirse şeffaf çoklu seçim kutusu açılır)
-                        // - Seçili değilken ardı ardına 2 tık -> dosyayı seçer
-                        // - Zaten seçiliyken temiz tık -> açar
+                        // İsim sütunu (hitbox) dışındaki boşluklarda:
+                        // - Tek tık ASLA dosyayı/klasörü açmaz; yalnızca seçimi temizler
+                        // - Ardı ardına 2 tık -> seçili değilse seçer, zaten seçiliyse açar
                         if dbl && !is_sel {
                             if is_ctrl && !is_shift {
                                 state.selection.toggle(entry.path.clone());
@@ -2253,7 +2252,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                             }
                             state.set_action_paths("Seçildi", &[entry.path.clone()]);
                             queue_folder_size_if_selected(state, entry, ui.ctx());
-                        } else if (sgl || dbl) && is_sel && !is_ctrl && !is_shift {
+                        } else if dbl && is_sel && !is_ctrl && !is_shift {
                             open_entry(state, entry);
                         } else if sgl && !is_ctrl && !is_shift {
                             state.selection.clear();

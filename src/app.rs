@@ -190,17 +190,8 @@ impl ArchExplorer {
                 .filter(|p| !p.is_empty())
         });
         if let Some(spec) = chooser_spec {
-            let mut fc_state = crate::portal::FileChooserState::from_spec(spec);
-            if state.perf_settings.chooser_auto_preview {
-                state.panels.open_preview();
-                if state.perf_settings.chooser_expand_window_on_preview {
-                    fc_state.base_window_os_size = Some((860.0, 540.0));
-                    fc_state.expanded_for_preview = true;
-                }
-            } else {
-                state.panels.close_preview();
-            }
-            state.file_chooser = Some(fc_state);
+            state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
+            state.panels.close_preview();
             let cur_p = state.nav.current_path.clone();
             state.apply_dir_view_settings(&cur_p);
         }
@@ -3261,7 +3252,29 @@ impl ArchExplorer {
         }
         state.tab_just_switched = false;
 
-        if !state.is_rubber_banding && !is_chooser {
+        if !state.is_rubber_banding && is_chooser && state.perf_settings.chooser_auto_preview {
+            if sel_changed {
+                let should_open = if sel_paths.len() == 1 {
+                    let p = &sel_paths[0];
+                    state
+                        .dir
+                        .entries
+                        .iter()
+                        .find(|e| e.path == *p)
+                        .map(crate::ui::file_chooser::is_previewable_chooser_entry)
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if should_open {
+                    if !state.panels.is_preview_open() {
+                        state.panels.open_preview();
+                    }
+                } else if state.panels.is_preview_open() {
+                    state.panels.close_preview();
+                }
+            }
+        } else if !state.is_rubber_banding && !is_chooser {
             match state.preview_mode {
                 crate::state::PreviewBehaviorMode::AlwaysOpen => {
                     if !state.panels.is_preview_open() {

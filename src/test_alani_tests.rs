@@ -3070,10 +3070,23 @@ mod tests {
         assert!(state.selection.is_selected(&sub_path), "Sütun alanına 2 tık öğeyi seçmeli");
         assert_eq!(state.nav.current_path, base_dir.to_string_lossy().to_string());
 
-        // 3. Zaten seçili öğenin sütun alanına temiz tek tıklama -> açar!
+        // 3. Zaten seçili öğenin hitbox dışındaki sütun alanına tek tıklama ASLA açmamalı; seçimi temizlemeli
         run_ptr(&ctx, &mut state, 1.00, col_pos, Some(true));
         run_ptr(&ctx, &mut state, 1.02, col_pos, Some(false));
-        assert_eq!(state.nav.current_path, sub_path, "Seçili öğeye tıklanınca açmalı");
+        assert_eq!(
+            state.nav.current_path,
+            base_dir.to_string_lossy().to_string(),
+            "Hitbox dışına tek tıklama seçili klasöre doğrudan girmemeli"
+        );
+        assert!(state.selection.selected.is_empty(), "Hitbox dışına tek tıklama seçimi temizlemeli");
+
+        // 4. Seçili öğenin hitbox'ına çift tıklama açar (hitbox dışı tek tıklama açmaz)
+        let hit_pos = egui::pos2(row_rect.min.x + 65.0, row_rect.center().y);
+        run_ptr(&ctx, &mut state, 2.00, hit_pos, Some(true));
+        run_ptr(&ctx, &mut state, 2.02, hit_pos, Some(false));
+        run_ptr(&ctx, &mut state, 2.10, hit_pos, Some(true));
+        run_ptr(&ctx, &mut state, 2.12, hit_pos, Some(false));
+        assert_eq!(state.nav.current_path, sub_path, "Seçili öğeye hitbox içinden çift tıklayınca açmalı");
 
         let _ = std::fs::remove_dir_all(base_dir);
     }
@@ -5543,7 +5556,11 @@ mod tests {
         );
         let mut texts = Vec::new();
         collect_rendered_text_galleys(&out.shapes, &mut texts);
-        assert!(texts.iter().any(|(t, _)| t.contains("Dosya Aç")));
+        assert!(texts.iter().any(|(t, _)| t.contains("Dosya Seçici")));
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("Dosya Aç")),
+            "Başlıkta 'Dosya Aç' yazısı görünmemeli"
+        );
         assert!(
             !texts.iter().any(|(t, _)| t.contains("Çoklu Seçim")),
             "Başlık çubuğunda kafa karıştıran 'Çoklu Seçim' etiketi olmamalı"
@@ -5936,15 +5953,39 @@ mod tests {
         assert_eq!(prev.line_count, Some(2));
         assert!(prev.image_rgba.is_some());
 
-        // 4. File Chooser otomatik önizleme varsayılan açık + başlangıç pencere genişliği
+        // 4. File Chooser açılışta kapalı başlar (860x540) ve önizlenebilir dosya seçilince otomatik açılır
         let perf = PerfSettings::default();
         assert!(perf.chooser_auto_preview);
         assert!(perf.chooser_expand_window_on_preview);
-        let (init_w, init_h) = perf.chooser_initial_os_size();
-        assert!(init_w > 1190.0 && init_h == 540.0);
+        assert_eq!(perf.chooser_initial_os_size(), (860.0, 540.0));
 
-        // 5. Başlık adı biçimlendirme ("Dosya Aç" yerine "Arch Explorer")
+        use crate::ui::file_chooser::is_previewable_chooser_entry;
+        let mk = |name: &str, ext: &str, is_dir: bool| crate::backend::fs_ops::FileEntry {
+            name: name.into(),
+            path: format!("/tmp/{}", name),
+            is_dir,
+            is_symlink: false,
+            size: 10,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: String::new(),
+            mime_type: String::new(),
+            extension: ext.into(),
+            hidden: false,
+            is_executable: false,
+        };
+        assert!(is_previewable_chooser_entry(&mk("foto.png", "png", false)));
+        assert!(is_previewable_chooser_entry(&mk("belge.pdf", "pdf", false)));
+        assert!(is_previewable_chooser_entry(&mk("not.txt", "txt", false)));
+        assert!(is_previewable_chooser_entry(&mk("vektor.svg", "svg", false)));
+        assert!(!is_previewable_chooser_entry(&mk("Belgeler", "", true)));
+        assert!(!is_previewable_chooser_entry(&mk("disk.iso", "iso", false)));
+
+        // 5. Başlık adı biçimlendirme ("Dosya Aç" / "Dosya Aç…" yerine "Arch Explorer")
         assert_eq!(format_chooser_titlebar_name("Dosya Aç"), "Arch Explorer");
+        assert_eq!(format_chooser_titlebar_name("Dosya aç…"), "Arch Explorer");
+        assert_eq!(format_chooser_titlebar_name("Dosya Yükle..."), "Arch Explorer");
         assert_eq!(format_chooser_titlebar_name("Open File"), "Arch Explorer");
         assert_eq!(
             format_chooser_titlebar_name("Tarayıcı Dosya Seç"),

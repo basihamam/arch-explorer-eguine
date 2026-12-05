@@ -60,7 +60,7 @@ pub fn render_titlebar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                 let badge = match mode {
                     FileChooserMode::SaveFile | FileChooserMode::SaveFiles => "Farklı Kaydet",
                     FileChooserMode::SelectFolder => "Klasör Seç",
-                    FileChooserMode::OpenFile => "Dosya Aç",
+                    FileChooserMode::OpenFile => "Dosya Seçici",
                 };
                 egui::Frame {
                     fill: Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 28),
@@ -477,19 +477,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Başlık çubuğunda her zaman "Arch Explorer" uygulama adını gösterir;
 /// çağıran uygulama "Dosya Aç" / "Open File" dışında özgün bir başlık göndermişse sonuna ekler.
 pub fn format_chooser_titlebar_name(title: &str) -> String {
-    let trimmed = title.trim();
+    let trimmed = title.trim().trim_end_matches(|ch| ch == '.' || ch == '…').trim();
     let low = trimmed.to_lowercase();
     let is_generic = trimmed.is_empty()
         || matches!(
             low.as_str(),
             "dosya aç"
                 | "dosya seç"
+                | "dosya seçin"
+                | "dosya yükle"
                 | "dosyaları aç"
                 | "farklı kaydet"
                 | "dosya kaydet"
                 | "klasör seç"
                 | "open file"
                 | "open files"
+                | "choose file"
+                | "select file"
                 | "save file"
                 | "save files"
                 | "select folder"
@@ -500,6 +504,93 @@ pub fn format_chooser_titlebar_name(title: &str) -> String {
     } else {
         format!("Arch Explorer — {}", trimmed)
     }
+}
+
+/// Dosya Seçici'de seçildiğinde sağ önizleme panelini otomatik açmaya değer önizlenebilir dosya mı?
+/// Klasörler, çoklu seçim ve bilinmeyen ham ikili dosyalar için `false` döner (boştayken kapalı kalır).
+pub fn is_previewable_chooser_entry(entry: &crate::backend::fs_ops::FileEntry) -> bool {
+    if entry.is_dir {
+        return false;
+    }
+    let ext = entry.extension.to_lowercase();
+    if matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "ico"
+            | "svg"
+            | "tiff"
+            | "avif"
+            | "pdf"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "log"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "rs"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "svelte"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "less"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "dart"
+            | "sql"
+            | "lua"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "xml"
+            | "conf"
+            | "cfg"
+            | "ini"
+            | "env"
+            | "csv"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "flv"
+            | "wmv"
+            | "m4v"
+            | "mp3"
+            | "flac"
+            | "ogg"
+            | "wav"
+            | "aac"
+            | "m4a"
+            | "opus"
+    ) {
+        return true;
+    }
+    let mime = entry.mime_type.to_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("text/")
+        || mime == "application/pdf"
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
 }
 
 /// Dosya Seçici penceresine harici bir yerden sürüklenip bırakılan dosya/klasörleri kopyalamak yerine seçer.

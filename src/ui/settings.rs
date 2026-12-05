@@ -1016,11 +1016,11 @@ fn render_chooser_layout_card(ui: &mut Ui, t: &AexTheme, state: &mut AppState, e
         if ui
             .checkbox(
                 &mut state.perf_settings.chooser_auto_preview,
-                RichText::new("Dosya Seçici açıldığında Önizlemeyi otomatik açık başlat")
+                RichText::new("Dosya Seçicide dosya (PNG, PDF, metin…) seçilince Önizlemeyi otomatik aç")
                     .color(c.text_secondary())
                     .size(t.typography.size_xs),
             )
-            .on_hover_text("Açıkken Dosya Seçici açıldığında sağdaki önizleme paneli otomatik açılır; istemezseniz kapatabilirsiniz.")
+            .on_hover_text("Açıkken pencere boşta kapalı başlar; önizlenebilir bir dosya seçtiğinizde Önizleme otomatik açılır, seçim kalkınca kapanır.")
             .changed()
         {
             save_after = true;

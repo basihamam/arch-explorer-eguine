@@ -477,13 +477,7 @@ impl PerfSettings {
     }
 
     pub fn chooser_initial_os_size(&self) -> (f32, f32) {
-        if self.chooser_auto_preview && self.chooser_expand_window_on_preview {
-            let zf = self.effective_ui_scale(true);
-            let w = (860.0 + crate::portal::CHOOSER_DEFAULT_PREVIEW_PTS * zf).clamp(860.0, 1800.0);
-            (w.round(), 540.0)
-        } else {
-            (860.0, 540.0)
-        }
+        (860.0, 540.0)
     }
 
     pub fn apply_scales_to_theme(&self, base: &crate::theme::types::AexTheme) -> crate::theme::types::AexTheme {
