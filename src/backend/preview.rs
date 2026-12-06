@@ -14,9 +14,9 @@ const MAX_TEXT_BYTES:  u64 =   2 * 1024 * 1024; //   2 MB
 const PREVIEW_LINES:   usize = 100;
 const HEX_BYTES:       usize = 512;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FilePreview {
-    /// "image" | "text" | "video" | "audio" | "dir" | "binary"
+    /// "image" | "text" | "video" | "audio" | "dir" | "cad3d" | "pdf" | "binary"
     pub kind:         String,
     pub mime_type:    String,
     pub size:         u64,
@@ -28,6 +28,7 @@ pub struct FilePreview {
     pub is_truncated: bool,
     pub language:     Option<String>, // text highlight hint
     pub dir_entries:  Option<Vec<(String, bool)>>, // Pre-collected first 10 entries in background
+    pub cad_data:     Option<crate::backend::cad3d::CadPreviewData>,
 }
 
 pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
@@ -81,6 +82,7 @@ pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
                         is_truncated: false,
                         language: None,
                         dir_entries: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -197,6 +199,7 @@ except Exception as e:
             is_truncated: is_plus,
             language: None,
             dir_entries: Some(entries),
+            ..Default::default()
         });
     }
 
@@ -222,7 +225,35 @@ except Exception as e:
             is_truncated: page_count > 1,
             language: None,
             dir_entries: None,
+            cad_data: None,
         });
+    }
+
+    // ── 3D / Blender / CAD (STL, OBJ, PLY, GLB, GLTF, DXF, STEP, IGES, BLEND, 3MF...) ──
+    if crate::backend::cad3d::is_cad_or_3d_extension(&ext_lower) {
+        if let Some((cad_info, thumb_rgba)) = crate::backend::cad3d::build_cad_3d_preview(&path, &ext_lower) {
+            let text_snippet = if ext_lower == "scad" {
+                fs::read_to_string(&p).ok().map(|s| {
+                    s.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n")
+                })
+            } else {
+                None
+            };
+            return Ok(FilePreview {
+                kind: "cad3d".into(),
+                mime_type: mime,
+                size,
+                image_b64: None,
+                image_rgba: thumb_rgba,
+                text_content: text_snippet,
+                media_info: None,
+                line_count: None,
+                is_truncated: false,
+                language: if ext_lower == "scad" { Some("scad".into()) } else { None },
+                dir_entries: None,
+                cad_data: Some(cad_info),
+            });
+        }
     }
 
     // ── Resim / SVG — arka planda decode / rasterize ve boyutlandır ──
@@ -245,6 +276,7 @@ except Exception as e:
                 is_truncated: false,
                 language: None,
                 dir_entries: None,
+                cad_data: None,
             });
         }
         let bytes = fs::read(&p).or_else(|_| crate::backend::fs_ops::read_file_bytes_elevated(&path))
@@ -286,6 +318,7 @@ except Exception as e:
             is_truncated: false,
             language: None,
             dir_entries: None,
+            cad_data: None,
         });
     }
 
@@ -325,6 +358,7 @@ except Exception as e:
             is_truncated: false,
             language: None,
             dir_entries: None,
+            cad_data: None,
         });
     }
 
@@ -369,6 +403,7 @@ except Exception as e:
                     line_count: Some(total),
                     is_truncated: truncated,
                     language: lang,
+                    cad_data: None,
                 });
             }
             Err(_) => { /* binary'ye düş */ }
@@ -416,6 +451,7 @@ except Exception as e:
         line_count: None,
         is_truncated: size > HEX_BYTES as u64,
         language: Some("hex".into()),
+        cad_data: None,
     })
 }
 
@@ -468,7 +504,7 @@ fn decode_image_bytes_capped(bytes: &[u8], max_dim: u32) -> Option<(Vec<u8>, u32
 pub fn rasterize_svg_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     use std::io::Write;
     if let Ok(mut child) = Command::new("rsvg-convert")
-        .args(["-a", "-w", "1024", "-h", "1024", "-f", "png"])
+        .args(["-a", "-w", "1600", "-h", "1600", "-f", "png"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -479,7 +515,7 @@ pub fn rasterize_svg_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         }
         if let Ok(out) = child.wait_with_output() {
             if out.status.success() && !out.stdout.is_empty() {
-                if let Some(rgba) = decode_image_bytes_capped(&out.stdout, 1600) {
+                if let Some(rgba) = decode_image_bytes_capped(&out.stdout, 2048) {
                     return Some(rgba);
                 }
             }
@@ -488,7 +524,7 @@ pub fn rasterize_svg_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 
     if let Ok(ci) = egui_extras::image::load_svg_bytes_with_size(
         bytes,
-        Some(egui::SizeHint::Size(800, 800)),
+        Some(egui::SizeHint::Size(1400, 1400)),
     ) {
         let w = ci.size[0] as u32;
         let h = ci.size[1] as u32;

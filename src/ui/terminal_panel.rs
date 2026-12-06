@@ -221,19 +221,23 @@ pub fn render_tagged(
                             .strong()
                     );
 
-                    let edit_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.terminal.input)
-                            .font(FontId::new(t.typography.size_xs + 1.0, FontFamily::Monospace))
-                            .text_color(c.text_primary())
-                            .frame(false)
-                            .desired_width(ui.available_width().max(60.0))
-                    );
+                    let output = egui::TextEdit::singleline(&mut state.terminal.input)
+                        .font(FontId::new(t.typography.size_xs + 1.0, FontFamily::Monospace))
+                        .text_color(c.text_primary())
+                        .frame(false)
+                        .desired_width(ui.available_width().max(60.0))
+                        .show(ui);
+                    let edit_resp = output.response;
 
                     state.terminal.is_focused = edit_resp.has_focus();
 
                     // Auto-focus terminal on explicit click or when should_focus is requested
                     if state.terminal.should_focus || bg_clicked {
                         edit_resp.request_focus();
+                        let mut te_state = output.state;
+                        let end_pos = egui::text::CCursor::new(state.terminal.input.chars().count());
+                        te_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end_pos)));
+                        te_state.store(ui.ctx(), edit_resp.id);
                         state.terminal.should_focus = false;
                     }
 

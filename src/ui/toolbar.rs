@@ -206,8 +206,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                         .on_hover_text(if state.dir.show_hidden { "Hide Hidden Files (Ctrl+H)" } else { "Show Hidden Files (Ctrl+H)" })
                         .clicked()
                     {
-                        state.dir.show_hidden = !state.dir.show_hidden;
-                        state.refresh();
+                        state.toggle_hidden_files();
                     }
                 }
 

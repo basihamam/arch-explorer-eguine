@@ -108,6 +108,16 @@ pub fn render(
                         state.panels.close_context_menu();
                     }
 
+                    // Çalıştırılabilir kod/betik için yerleşik terminalde hazır komut
+                    if !entry.is_dir && state.file_chooser.is_none() {
+                        if crate::ui::preview_panel::suggest_terminal_command_for_file(&entry.path, entry.is_executable).is_some() {
+                            if ctx_item(ui, t, icon(t, "terminal"), "Terminalde Çalıştır (Hazırla)", None).ctx_act() {
+                                crate::ui::preview_panel::prepare_terminal_command_for_file(state, &entry.path, entry.is_executable);
+                                state.panels.close_context_menu();
+                            }
+                        }
+                    }
+
                     // ISO / IMG Kalıbını USB Sürücüye Yazdır
                     if !entry.is_dir {
                         let ext_l = std::path::Path::new(&entry.path)

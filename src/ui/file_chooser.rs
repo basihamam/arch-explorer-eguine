@@ -513,6 +513,9 @@ pub fn is_previewable_chooser_entry(entry: &crate::backend::fs_ops::FileEntry) -
         return false;
     }
     let ext = entry.extension.to_lowercase();
+    if crate::backend::cad3d::is_cad_or_3d_extension(&ext) {
+        return true;
+    }
     if matches!(
         ext.as_str(),
         "png"

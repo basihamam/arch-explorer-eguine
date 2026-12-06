@@ -18,3 +18,4 @@ pub mod storage_cleaner;
 pub mod disk_tools;
 pub mod plugins;
 pub mod diff;
+pub mod cad3d;

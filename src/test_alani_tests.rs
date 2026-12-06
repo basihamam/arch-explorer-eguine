@@ -760,6 +760,7 @@ mod tests {
             is_truncated: false,
             language: Some("plaintext".to_string()),
             dir_entries: None,
+            cad_data: None,
         };
 
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2633,6 +2634,7 @@ mod tests {
                 is_truncated: false,
                 language: None,
                 dir_entries: None,
+                cad_data: None,
             };
             state.insert_preview_cache(format!("/tmp/big_img_{}.png", i), Ok(fp));
         }
@@ -5366,8 +5368,8 @@ mod tests {
             "Layout sekmesinde DOSYA SEÇİCİ ayar bölümü çizilmeli"
         );
         assert!(
-            st_texts.iter().any(|(t, _)| t.contains("Ortak Ayarlar")),
-            "Layout sekmesinde Ortak Ayarlar / Özel Profil seçimi çizilmeli"
+            st_texts.iter().any(|(t, _)| t.contains("bağımsız")),
+            "Layout sekmesinde Dosya Seçici bağımsızlık bilgisi çizilmeli"
         );
 
         // Also check chooser sidebar merges standard places even when user has only 1 bookmark
@@ -6058,5 +6060,140 @@ mod tests {
         assert_eq!(rendered_tab, Some(crate::ui::settings::SettingsTab::Layout), "Keybinds gibi ana sekmeler Dosya Seçicide Görünüm & Sütunlar sekmesine yönlenmeli");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_96_cad3d_image_scaling_terminal_prepare_and_chooser_isolation() {
+        use crate::backend::cad3d::{is_cad_or_3d_extension, parse_dxf, parse_obj, parse_step, parse_stl};
+        use crate::portal::{FileChooserMode, FileChooserSpec, FileChooserState};
+        use crate::state::{AppState, SortBy, ViewMode};
+        use crate::ui::preview_panel::{prepare_terminal_command_for_file, suggest_terminal_command_for_file};
+
+        // 1. 3D/CAD uzantı tanıma
+        for ext in ["stl", "obj", "ply", "glb", "gltf", "blend", "dxf", "step", "stp", "iges", "3mf", "fcstd", "scad"] {
+            assert!(is_cad_or_3d_extension(ext), "CAD/3D uzantısı tanınmalı: {}", ext);
+        }
+
+        // 2. Binary STL çözümleme (2 üçgen, 0..10 boyut)
+        let mut bin_stl = vec![b' '; 80];
+        bin_stl.extend_from_slice(&1u32.to_le_bytes());
+        bin_stl.extend_from_slice(&[0.0f32; 3].map(|v| v.to_le_bytes()).concat()); // normal
+        for pt in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 5.0, 2.0]] {
+            for coord in pt {
+                bin_stl.extend_from_slice(&coord.to_le_bytes());
+            }
+        }
+        bin_stl.extend_from_slice(&0u16.to_le_bytes());
+        let stl = parse_stl(&bin_stl).expect("Binary STL çözümlenmeli");
+        assert_eq!(stl.face_count, 1);
+        assert_eq!(stl.triangles.len(), 1);
+        assert!((stl.bounds_max[0] - 10.0).abs() < 0.01);
+
+        // 3. Wavefront OBJ çözümleme
+        let obj_src = b"o TestKup\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n";
+        let obj = parse_obj(obj_src).expect("OBJ çözümlenmeli");
+        assert_eq!(obj.vertex_count, 4);
+        assert_eq!(obj.face_count, 1);
+        assert_eq!(obj.triangles.len(), 2); // quad -> 2 triangle
+
+        // 4. AutoCAD DXF 2D çizim + katman rengi
+        let dxf_src = b"0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nDUVAR\n62\n1\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nDUVAR\n10\n0.0\n20\n0.0\n11\n100.0\n21\n50.0\n0\nCIRCLE\n8\nDUVAR\n10\n50.0\n20\n25.0\n40\n12.0\n0\nENDSEC\n0\nEOF\n";
+        let dxf = parse_dxf(dxf_src).expect("DXF çözümlenmeli");
+        assert!(dxf.is_2d_drawing);
+        assert!(dxf.segments.len() >= 33); // 1 line + 32 circle segments
+        assert_eq!(dxf.segments[0].2, [243, 139, 168]); // ACI 1 red
+
+        // 5. STEP CAD nokta çıkarımı
+        let step_src = b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP214'));\nENDSEC;\nDATA;\n#1=PRODUCT('Mil','','',(#2));\n#10=CARTESIAN_POINT('',(0.0,0.0,0.0));\n#11=CARTESIAN_POINT('',(25.0,10.0,5.0));\nENDSEC;\nEND-ISO-10303-21;\n";
+        let step = parse_step(step_src).expect("STEP çözümlenmeli");
+        assert_eq!(step.points.len(), 2);
+        assert!(step.layers_or_objects.contains(&"Mil".to_string()));
+
+        // 6. Terminalde kod çalıştırma komutu hazırlama (.py, .sh, boşluklu dosya adı)
+        let (cwd_py, cmd_py) = suggest_terminal_command_for_file("/tmp/projem/test bot.py", false).unwrap();
+        assert_eq!(cwd_py, "/tmp/projem");
+        assert_eq!(cmd_py, "python3 'test bot.py'");
+        let (_, cmd_sh) = suggest_terminal_command_for_file("/tmp/deploy.sh", true).unwrap();
+        assert_eq!(cmd_sh, "bash deploy.sh");
+
+        let mut st_main = AppState::new();
+        assert!(prepare_terminal_command_for_file(&mut st_main, "/tmp/projem/app.py", false));
+        assert!(st_main.terminal.open);
+        assert_eq!(st_main.terminal.cwd, "/tmp/projem");
+        assert_eq!(st_main.terminal.input, "python3 app.py");
+        assert!(st_main.terminal.should_focus);
+
+        // 7. Önizleme resmi 420px sabit tavanına takılmadan geniş panelle birlikte büyümeli
+        let mut big_fp = crate::backend::preview::FilePreview::default();
+        big_fp.kind = "image".into();
+        big_fp.mime_type = "image/png".into();
+        let w_px = 800u32;
+        let h_px = 800u32;
+        big_fp.image_rgba = Some((vec![180u8; (w_px * h_px * 4) as usize], w_px, h_px));
+        st_main.preview_cache.insert("/tmp/wide_test.png".into(), Ok(big_fp));
+        st_main.active_preview_path = Some("/tmp/wide_test.png".into());
+        st_main.panels.open_preview();
+        let p_ctx = egui::Context::default();
+        let p_theme = crate::theme::defaults::default_theme();
+        let (p_tx, _p_rx) = std::sync::mpsc::channel();
+        let mut raw_p = egui::RawInput::default();
+        raw_p.screen_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(900.0, 1200.0)));
+        let out_p = p_ctx.run(raw_p, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::preview_panel::render(ui, &p_theme, &mut st_main, &p_tx);
+            });
+        });
+        fn collect_textured_rects(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.fill_texture_id != egui::TextureId::default() => {
+                    out.push(r.rect);
+                }
+                egui::epaint::Shape::Mesh(m) if !m.vertices.is_empty() && m.texture_id != egui::TextureId::default() => {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for v in &m.vertices {
+                        min_x = min_x.min(v.pos.x);
+                        max_x = max_x.max(v.pos.x);
+                        min_y = min_y.min(v.pos.y);
+                        max_y = max_y.max(v.pos.y);
+                    }
+                    out.push(egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y)));
+                }
+                egui::epaint::Shape::Vec(inner) => {
+                    for s in inner {
+                        collect_textured_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut tex_rects = Vec::new();
+        for cs in &out_p.shapes {
+            collect_textured_rects(&cs.shape, &mut tex_rects);
+        }
+        assert!(
+            tex_rects.iter().any(|r| r.height() > 550.0 && r.width() > 550.0),
+            "800x800 resim 900px panelde eski 420px sınırını aşıp büyümeli: {:?}",
+            tex_rects
+        );
+
+        // 8. File Chooser <-> Explorer çift yönlü tam izolasyon (sütun, sıralama, görünüm, gizli dosya)
+        let mut fc_state = AppState::new();
+        fc_state.file_chooser = Some(FileChooserState::from_spec(FileChooserSpec {
+            mode: FileChooserMode::OpenFile,
+            ..Default::default()
+        }));
+        fc_state.perf_settings.chooser_share_main_settings = true; // eski ayar true olsa bile sızmamalı!
+        fc_state.nav.current_path = "/tmp/isolated_dir".into();
+        fc_state.set_sort_for_current_dir(SortBy::Size, false);
+        fc_state.set_view_mode_for_current_dir(ViewMode::List);
+        fc_state.active_list_columns_mut().type_w = 199.0;
+        assert!(fc_state.is_independent_chooser());
+        assert_eq!(fc_state.chooser_dir_sorts.get("/tmp/isolated_dir"), Some(&(SortBy::Size, false)));
+        assert!(!fc_state.dir_sorts.contains_key("/tmp/isolated_dir"), "Chooser sıralaması ana yöneticiye geçmemeli");
+        assert!((fc_state.chooser_list_columns.type_w - 199.0).abs() < 0.01);
+        assert!((fc_state.list_columns.type_w - 199.0).abs() > 1.0, "Chooser sütun ayarı ana yöneticiyi etkilememeli");
     }
 }

@@ -130,10 +130,12 @@ pub(crate) fn render_path_preview_into_ui(
                 d.remove::<bool>(Id::new(format!("gif_req_loading_{}", lp)));
                 d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
                 d.remove::<PdfViewerState>(Id::new(format!("pdf_viewer_{}", lp)));
+                d.remove::<CadViewportState>(Id::new(format!("cad_vp_{}", lp)));
             }
             d.insert_temp(tex_path_id, path.to_string());
             d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
             d.remove::<egui::TextureHandle>(Id::new("svg_tex_handle"));
+            d.remove::<egui::TextureHandle>(Id::new("cad_thumb_tex_handle"));
             d.remove::<egui::TextureHandle>(Id::new("live_video_tex_cache"));
         });
     }
@@ -309,6 +311,7 @@ fn kind_icon_str(kind: &str, is_dir: bool) -> &'static str {
             "video"  => "🎬",
             "audio"  => "🎵",
             "text"   => "📝",
+            "cad3d"  => "🧊",
             "binary" => "⬡",
             "dir"    => "📁",
             _        => "📄",
@@ -540,6 +543,30 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
 
     ui.add_space(sp.sm);
 
+    // Çalıştırılabilir kod/betik dosyaları için tek tıkla yerleşik terminalde komutu hazırla
+    if !is_dir && state.file_chooser.is_none() {
+        if let Some((_cmd_cwd, preview_cmd)) = suggest_terminal_command_for_file(path, is_exec) {
+            let term_btn = egui::Button::new(
+                RichText::new(format!("{}  Terminalde Çalıştır", icon(t, "terminal")))
+                    .color(Color32::WHITE)
+                    .size(t.typography.size_xs)
+                    .strong(),
+            )
+            .fill(c.accent_dim())
+            .stroke(Stroke::new(1.0_f32, c.accent()))
+            .rounding(Rounding::same(t.shape.radius_sm))
+            .min_size(Vec2::new(ui.available_width(), 26.0));
+            if ui
+                .add(term_btn)
+                .on_hover_text(format!("Terminali açar ve komutu yazar (Enter ile çalıştır):\n{}", preview_cmd))
+                .clicked()
+            {
+                prepare_terminal_command_for_file(state, path, is_exec);
+            }
+            ui.add_space(sp.xs);
+        }
+    }
+
     // ── 3. Ayrım Çizgisi ──
     let sep_rect = ui.available_rect_before_wrap();
     if sep_rect.width() > 0.0 {
@@ -565,6 +592,7 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     match preview.kind.as_str() {
         "image"  => render_image(ui, t, preview),
         "pdf"    => render_pdf(ui, t, preview, path),
+        "cad3d"  => render_cad3d(ui, t, preview, path),
         "text"   => render_text(ui, t, preview),
         "dir"    => render_dir(ui, t, preview, path, state),
         "video"  => render_media(ui, t, preview, "video", path, state),
@@ -576,6 +604,39 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
 
 // ── Image & SVG Shared Texture Helper ────────────────────────────────────────
 
+fn draw_preview_texture_box(
+    ui: &mut Ui,
+    t: &AexTheme,
+    handle: &egui::TextureHandle,
+    label_prefix: Option<&str>,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let size = handle.size_vec2();
+    let avail_x = ui.available_width().max(1.0);
+    // Genişleyen önizleme paneliyle birlikte resmin de özgürce büyümesini sağla (420px sabit tavan yok)
+    let max_h = (avail_x * 2.6).max(960.0);
+    let scale = (avail_x / size.x.max(1.0)).min(max_h / size.y.max(1.0));
+    let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
+
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Image::new(SizedTexture::new(handle, disp))
+                .rounding(Rounding::same(t.shape.radius_sm)),
+        );
+    });
+    ui.add_space(sp.xs);
+    let dim_txt = match label_prefix {
+        Some(prefix) => format!("{}  •  {}×{}", prefix, size.x as u32, size.y as u32),
+        None => format!("{}×{}", size.x as u32, size.y as u32),
+    };
+    ui.label(
+        RichText::new(dim_txt)
+            .color(c.text_hint())
+            .size(t.typography.size_xs),
+    );
+}
+
 fn render_rgba_image_box(
     ui: &mut Ui,
     t: &AexTheme,
@@ -586,9 +647,6 @@ fn render_rgba_image_box(
     h: u32,
     label_prefix: Option<&str>,
 ) {
-    let c = &t.colors;
-    let sp = &t.spacing;
-
     let handle: egui::TextureHandle = {
         let cached = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id));
         match cached {
@@ -608,28 +666,7 @@ fn render_rgba_image_box(
             }
         }
     };
-
-    let size = handle.size_vec2();
-    let avail_x = ui.available_width().max(1.0);
-    let scale = (avail_x / size.x.max(1.0)).min(420.0 / size.y.max(1.0));
-    let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
-
-    ui.vertical_centered(|ui| {
-        ui.add(
-            egui::Image::new(SizedTexture::new(&handle, disp))
-                .rounding(Rounding::same(t.shape.radius_sm)),
-        );
-    });
-    ui.add_space(sp.xs);
-    let dim_txt = match label_prefix {
-        Some(prefix) => format!("{}  •  {}×{}", prefix, size.x as u32, size.y as u32),
-        None => format!("{}×{}", size.x as u32, size.y as u32),
-    };
-    ui.label(
-        RichText::new(dim_txt)
-            .color(c.text_hint())
-            .size(t.typography.size_xs),
-    );
+    draw_preview_texture_box(ui, t, &handle, label_prefix);
 }
 
 fn render_image(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
@@ -670,16 +707,7 @@ fn render_svg(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
 
     // Önbellekte eski FilePreview varsa doğrudan rasterize et
     if let Some(cached) = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
-        let size = cached.size_vec2();
-        let avail_x = ui.available_width().max(1.0);
-        let scale = (avail_x / size.x.max(1.0)).min(420.0 / size.y.max(1.0));
-        let disp = Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0));
-        ui.vertical_centered(|ui| {
-            ui.add(
-                egui::Image::new(SizedTexture::new(&cached, disp))
-                    .rounding(Rounding::same(t.shape.radius_sm)),
-            );
-        });
+        draw_preview_texture_box(ui, t, &cached, Some("SVG Vektör"));
         return;
     }
 
@@ -1321,6 +1349,466 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
     }
 }
 
+// ── 3D / Blender / CAD Viewport & Metadata ─────────────────────────────────
+
+#[derive(Clone)]
+struct CadViewportState {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: Vec2,
+    wireframe: bool,
+    initialized: bool,
+}
+
+impl Default for CadViewportState {
+    fn default() -> Self {
+        Self {
+            yaw: 0.65,
+            pitch: 0.45,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            wireframe: false,
+            initialized: false,
+        }
+    }
+}
+
+fn quote_shell_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | '+'))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Dosya uzantısı veya adı için yerleşik terminalde hazır bekleyecek komutu üretir.
+/// Kullanıcıya inceleme / ek argüman ekleme / Enter ile çalıştırma imkânı verir.
+pub fn suggest_terminal_command_for_file(path: &str, is_executable: bool) -> Option<(String, String)> {
+    let p = std::path::Path::new(path);
+    let fname = p.file_name()?.to_str()?;
+    let parent_dir = p
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+    let quoted = quote_shell_arg(fname);
+    let fname_lower = fname.to_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    let cmd = match fname_lower.as_str() {
+        "cargo.toml" => "cargo run".to_string(),
+        "makefile" | "gnumakefile" => "make".to_string(),
+        "package.json" => "npm start".to_string(),
+        "cmakelists.txt" => "cmake -B build && cmake --build build".to_string(),
+        "pkgbuild" => "makepkg -si".to_string(),
+        "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" | "compose.yaml" => {
+            "docker compose up".to_string()
+        }
+        _ => match ext.as_str() {
+            "py" | "pyw" => format!("python3 {}", quoted),
+            "sh" | "bash" => format!("bash {}", quoted),
+            "zsh" => format!("zsh {}", quoted),
+            "fish" => format!("fish {}", quoted),
+            "js" | "mjs" | "cjs" => format!("node {}", quoted),
+            "ts" | "mts" | "cts" => {
+                if std::process::Command::new("which")
+                    .arg("bun")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    format!("bun run {}", quoted)
+                } else {
+                    format!("npx tsx {}", quoted)
+                }
+            }
+            "rs" => {
+                if p.parent().map(|d| d.join("Cargo.toml").exists()).unwrap_or(false) {
+                    "cargo run".to_string()
+                } else {
+                    format!("rustc {} -o /tmp/aex_run && /tmp/aex_run", quoted)
+                }
+            }
+            "go" => format!("go run {}", quoted),
+            "lua" => format!("lua {}", quoted),
+            "rb" => format!("ruby {}", quoted),
+            "pl" => format!("perl {}", quoted),
+            "php" => format!("php {}", quoted),
+            "c" => format!("gcc {} -o /tmp/aex_run && /tmp/aex_run", quoted),
+            "cpp" | "cc" | "cxx" => format!("g++ {} -o /tmp/aex_run && /tmp/aex_run", quoted),
+            "ps1" => format!("pwsh {}", quoted),
+            "r" => format!("Rscript {}", quoted),
+            "awk" => format!("awk -f {}", quoted),
+            "scad" => format!("openscad {}", quoted),
+            _ if is_executable => {
+                if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "pdf" | "mp4" | "mkv" | "mp3" | "zip" | "tar" | "gz" | "iso"
+                ) {
+                    return None;
+                }
+                format!("./{}", quoted)
+            }
+            _ => return None,
+        },
+    };
+    Some((parent_dir, cmd))
+}
+
+pub fn prepare_terminal_command_for_file(
+    state: &mut AppState,
+    path: &str,
+    is_executable: bool,
+) -> bool {
+    if state.file_chooser.is_some() {
+        return false;
+    }
+    if let Some((cwd, cmd)) = suggest_terminal_command_for_file(path, is_executable) {
+        state.terminal.open = true;
+        state.terminal.cwd = cwd;
+        state.terminal.input = cmd;
+        state.terminal.history_cursor = None;
+        state.terminal.should_focus = true;
+        state.terminal.scroll_to_bottom = true;
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn project_cad_point(
+    p: [f32; 3],
+    is_2d: bool,
+    yaw: f32,
+    pitch: f32,
+    center: Pos2,
+    scale: f32,
+) -> (Pos2, f32) {
+    if is_2d {
+        // AutoCAD/DXF Y yukarı artar; ekran koordinatı aşağı arttığı için -p[1]
+        return (
+            Pos2::new(center.x + p[0] * scale, center.y - p[1] * scale),
+            p[2],
+        );
+    }
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    // Z-up CAD koordinatından (Blender / STL / DXF) sağ elli kamera projeksiyonuna dönüşüm
+    let x1 = p[0] * cy - p[1] * sy;
+    let y1 = p[0] * sy + p[1] * cy;
+    let z1 = p[2];
+
+    let sx = x1;
+    let sy_cam = z1 * cp + y1 * sp;
+    let depth = y1 * cp - z1 * sp;
+    (
+        Pos2::new(center.x + sx * scale, center.y - sy_cam * scale),
+        depth,
+    )
+}
+
+fn render_cad3d(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+
+    if let Some((ref raw, w, h)) = preview.image_rgba {
+        render_rgba_image_box(
+            ui,
+            t,
+            egui::Id::new("cad_thumb_tex_handle"),
+            "preview_cad_thumb",
+            raw,
+            w,
+            h,
+            Some("Gömülü Önizleme"),
+        );
+        ui.add_space(sp.sm);
+    }
+
+    let Some(ref cad) = preview.cad_data else {
+        render_generic(ui, t, preview);
+        return;
+    };
+
+    let has_geo = !cad.triangles.is_empty() || !cad.segments.is_empty() || !cad.points.is_empty();
+    if has_geo {
+        let vp_id = egui::Id::new(format!("cad_vp_{}", path));
+        let mut vp: CadViewportState = ui.ctx().data_mut(|d| d.get_temp(vp_id).unwrap_or_default());
+        if !vp.initialized {
+            vp.initialized = true;
+            if cad.is_2d_drawing {
+                vp.yaw = 0.0;
+                vp.pitch = 0.0;
+            }
+        }
+
+        // Kontrol çubuğu: Yakınlaştır, Uzaklaştır, Tel Kafes/Katı, Sıfırla
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .small_button("➕")
+                .on_hover_text("Yakınlaştır")
+                .clicked()
+            {
+                vp.zoom = (vp.zoom * 1.2).min(6.0);
+            }
+            if ui
+                .small_button("➖")
+                .on_hover_text("Uzaklaştır")
+                .clicked()
+            {
+                vp.zoom = (vp.zoom / 1.2).max(0.25);
+            }
+            if !cad.triangles.is_empty() {
+                let wf_lbl = if vp.wireframe { "Katı" } else { "Tel Kafes" };
+                if ui.small_button(wf_lbl).clicked() {
+                    vp.wireframe = !vp.wireframe;
+                }
+            }
+            if ui.small_button("↺ Sıfırla").clicked() {
+                vp = CadViewportState::default();
+                vp.initialized = true;
+                if cad.is_2d_drawing {
+                    vp.yaw = 0.0;
+                    vp.pitch = 0.0;
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        let avail_w = ui.available_width().max(180.0);
+        let vp_h = (avail_w * 0.78).clamp(210.0, 620.0);
+        let (vp_rect, vp_resp) = ui.allocate_exact_size(Vec2::new(avail_w, vp_h), Sense::click_and_drag());
+
+        if vp_resp.hovered() {
+            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.1 {
+                let factor = if scroll_y > 0.0 { 1.08 } else { 0.92 };
+                vp.zoom = (vp.zoom * factor).clamp(0.25, 6.0);
+            }
+            if cad.is_2d_drawing {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        if vp_resp.dragged() {
+            let delta = vp_resp.drag_delta();
+            if cad.is_2d_drawing {
+                vp.pan += delta;
+            } else {
+                vp.yaw += delta.x * 0.012;
+                vp.pitch = (vp.pitch + delta.y * 0.012).clamp(-1.55, 1.55);
+            }
+        }
+
+        // Tuval arkaplanı + CAD ızgarası
+        let painter = ui.painter().with_clip_rect(vp_rect.intersect(ui.clip_rect()));
+        painter.rect_filled(vp_rect, Rounding::same(t.shape.radius_md), Color32::from_rgb(16, 19, 27));
+        painter.rect_stroke(vp_rect, Rounding::same(t.shape.radius_md), Stroke::new(1.0_f32, c.border()));
+
+        let grid_col = Color32::from_rgba_unmultiplied(120, 140, 180, 26);
+        let step_px = (vp_rect.width().min(vp_rect.height()) / 8.0).max(16.0);
+        let mut gx = vp_rect.center().x % step_px;
+        while gx < vp_rect.max.x {
+            if gx > vp_rect.min.x {
+                painter.vline(gx, vp_rect.min.y..=vp_rect.max.y, Stroke::new(1.0_f32, grid_col));
+            }
+            gx += step_px;
+        }
+        let mut gy = vp_rect.center().y % step_px;
+        while gy < vp_rect.max.y {
+            if gy > vp_rect.min.y {
+                painter.hline(vp_rect.min.x..=vp_rect.max.x, gy, Stroke::new(1.0_f32, grid_col));
+            }
+            gy += step_px;
+        }
+
+        let view_center = vp_rect.center() + vp.pan;
+        let base_scale = (vp_rect.width().min(vp_rect.height()) * 0.44) * vp.zoom;
+
+        // 1. Üçgen mesh çizimi (derinlik sıralı gölgeli + kenar veya tel kafes)
+        if !cad.triangles.is_empty() {
+            let ac = c.accent();
+            if vp.wireframe {
+                let wire_col = Color32::from_rgba_unmultiplied(
+                    ac.r().max(110),
+                    ac.g().max(155),
+                    ac.b().max(210),
+                    190,
+                );
+                let stroke = Stroke::new(1.0_f32, wire_col);
+                for tri in &cad.triangles {
+                    let (p0, _) = project_cad_point(tri[0], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                    let (p1, _) = project_cad_point(tri[1], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                    let (p2, _) = project_cad_point(tri[2], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                    painter.line_segment([p0, p1], stroke);
+                    painter.line_segment([p1, p2], stroke);
+                    painter.line_segment([p2, p0], stroke);
+                }
+            } else {
+                let mut proj_tris: Vec<([Pos2; 3], f32, Color32)> = Vec::with_capacity(cad.triangles.len());
+                for tri in &cad.triangles {
+                    let (p0, d0) = project_cad_point(tri[0], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                    let (p1, d1) = project_cad_point(tri[1], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                    let (p2, d2) = project_cad_point(tri[2], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+
+                    // Dünya normali ile basit yönlü aydınlatma
+                    let ux = tri[1][0] - tri[0][0];
+                    let uy = tri[1][1] - tri[0][1];
+                    let uz = tri[1][2] - tri[0][2];
+                    let vx = tri[2][0] - tri[0][0];
+                    let vy = tri[2][1] - tri[0][1];
+                    let vz = tri[2][2] - tri[0][2];
+                    let nx = uy * vz - uz * vy;
+                    let ny = uz * vx - ux * vz;
+                    let nz = ux * vy - uy * vx;
+                    let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    let dot = ((nx / n_len) * 0.45 + (ny / n_len) * 0.35 + (nz / n_len) * 0.82).abs();
+                    let shade = 0.28 + 0.72 * dot.clamp(0.0, 1.0);
+
+                    let fill_col = Color32::from_rgb(
+                        ((ac.r() as f32 * 0.65 + 70.0) * shade).clamp(24.0, 245.0) as u8,
+                        ((ac.g() as f32 * 0.65 + 80.0) * shade).clamp(28.0, 245.0) as u8,
+                        ((ac.b() as f32 * 0.65 + 95.0) * shade).clamp(36.0, 255.0) as u8,
+                    );
+                    proj_tris.push(([p0, p1, p2], (d0 + d1 + d2) / 3.0, fill_col));
+                }
+                // Uzaktan yakına sırala (Painter's algorithm)
+                proj_tris.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let edge_stroke = Stroke::new(0.45_f32, Color32::from_rgba_unmultiplied(15, 20, 30, 110));
+                for (pts, _, col) in proj_tris {
+                    painter.add(epaint::Shape::convex_polygon(pts.to_vec(), col, edge_stroke));
+                }
+            }
+        }
+
+        // 2. Vektör segment çizimi (DXF, IGES, glTF bbox)
+        if !cad.segments.is_empty() {
+            for (a, b, rgb) in &cad.segments {
+                let (p0, _) = project_cad_point(*a, cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                let (p1, _) = project_cad_point(*b, cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                painter.line_segment(
+                    [p0, p1],
+                    Stroke::new(1.25_f32, Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+                );
+            }
+        }
+
+        // 3. Nokta bulutu (STEP / IGES CARTESIAN_POINT)
+        if !cad.points.is_empty() && cad.triangles.is_empty() {
+            let pt_col = Color32::from_rgb(137, 220, 235);
+            for pt in &cad.points {
+                let (pos, _) = project_cad_point(*pt, cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
+                painter.circle_filled(pos, 1.5, pt_col);
+            }
+        }
+
+        // Sol alt köşe eksen göstergesi (X/Y/Z)
+        let gizmo_origin = Pos2::new(vp_rect.min.x + 22.0, vp_rect.max.y - 22.0);
+        let axes = [
+            ([1.0, 0.0, 0.0], Color32::from_rgb(243, 139, 168), "X"),
+            ([0.0, 1.0, 0.0], Color32::from_rgb(166, 227, 161), "Y"),
+            ([0.0, 0.0, 1.0], Color32::from_rgb(137, 180, 250), "Z"),
+        ];
+        for (vec_a, acol, lbl) in axes {
+            if cad.is_2d_drawing && lbl == "Z" {
+                continue;
+            }
+            let (end_p, _) = project_cad_point(vec_a, cad.is_2d_drawing, vp.yaw, vp.pitch, gizmo_origin, 14.0);
+            painter.line_segment([gizmo_origin, end_p], Stroke::new(1.5_f32, acol));
+            painter.text(
+                end_p + Vec2::new(3.0, -3.0),
+                Align2::LEFT_CENTER,
+                lbl,
+                FontId::new(8.5, FontFamily::Monospace),
+                acol,
+            );
+        }
+
+        let hint_txt = if cad.is_2d_drawing {
+            "Sürükle: Kaydır · Tekerlek: Yakınlaştır"
+        } else {
+            "Sürükle: 3D Döndür · Tekerlek: Yakınlaştır"
+        };
+        painter.text(
+            Pos2::new(vp_rect.max.x - 8.0, vp_rect.max.y - 10.0),
+            Align2::RIGHT_CENTER,
+            hint_txt,
+            FontId::new(9.0, FontFamily::Proportional),
+            Color32::from_rgba_unmultiplied(200, 210, 230, 140),
+        );
+
+        ui.ctx().data_mut(|d| d.insert_temp(vp_id, vp));
+        ui.add_space(sp.sm);
+    }
+
+    // 3D / CAD Teknik Özet Kartı
+    meta_row(ui, t, "Format", &cad.format_label, false);
+    if cad.vertex_count > 0 {
+        meta_row(ui, t, "Köşe", &cad.vertex_count.to_string(), true);
+    }
+    if cad.face_count > 0 {
+        meta_row(ui, t, "Yüzey", &cad.face_count.to_string(), true);
+    }
+    if cad.edge_or_entity_count > 0 {
+        meta_row(
+            ui,
+            t,
+            if cad.is_2d_drawing { "Öğe" } else { "Eleman" },
+            &cad.edge_or_entity_count.to_string(),
+            true,
+        );
+    }
+    let dx = (cad.bounds_max[0] - cad.bounds_min[0]).abs();
+    let dy = (cad.bounds_max[1] - cad.bounds_min[1]).abs();
+    let dz = (cad.bounds_max[2] - cad.bounds_min[2]).abs();
+    if dx > 1e-5 || dy > 1e-5 || dz > 1e-5 {
+        meta_row(
+            ui,
+            t,
+            "Sınır (W×D×H)",
+            &format!("{:.2} × {:.2} × {:.2}", dx, dy, dz),
+            true,
+        );
+    }
+    for (k, v) in &cad.details {
+        meta_row(ui, t, k, v, false);
+    }
+    if !cad.layers_or_objects.is_empty() {
+        ui.add_space(sp.xs);
+        ui.label(
+            RichText::new(if cad.is_2d_drawing {
+                "KATMANLAR"
+            } else {
+                "NESNELER / PARÇALAR"
+            })
+            .color(c.text_hint())
+            .size(9.5)
+            .strong(),
+        );
+        ui.label(
+            RichText::new(cad.layers_or_objects.join(", "))
+                .color(c.text_secondary())
+                .size(t.typography.size_xs),
+        );
+    }
+
+    if preview.text_content.is_some() {
+        ui.add_space(sp.sm);
+        render_text(ui, t, preview);
+    }
+}
+
 // ── Media (arch-explorer-sorcerer / arch-explorer-source Style) ───────────────
 
 fn render_media(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, kind: &str, path: &str, state: &mut AppState) {
@@ -1359,7 +1847,7 @@ fn render_video_sorcerer(
     };
 
     let avail_w = ui.available_width().max(160.0);
-    let card_h = (avail_w * 0.5625).clamp(140.0, 520.0);
+    let card_h = (avail_w * 0.5625).clamp(140.0, 900.0);
     let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(avail_w, card_h), Sense::click());
 
     // 1. Dark container background & border (.pv-video-poster-card)
@@ -2412,6 +2900,7 @@ mod tests {
                     is_truncated: false,
                     language: None,
                     dir_entries: None,
+                    cad_data: None,
                 };
                 let before_y = ui.cursor().top();
                 render_video_sorcerer(ui, &theme, &dummy_preview, "/test/video.mp4", &mut state, false);
@@ -2444,6 +2933,7 @@ mod tests {
                     is_truncated: false,
                     language: None,
                     dir_entries: None,
+                    cad_data: None,
                 };
                 render_video_sorcerer(ui, &theme, &preview_7s, "/test/video_7s.mp4", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 7.0, "First video total duration must be 7.0");
@@ -2463,6 +2953,7 @@ mod tests {
                     is_truncated: false,
                     language: None,
                     dir_entries: None,
+                    cad_data: None,
                 };
                 render_video_sorcerer(ui, &theme, &preview_36s, "/test/video_36s.mp4", &mut state, false);
                 assert_eq!(
@@ -2500,6 +2991,7 @@ mod tests {
                     is_truncated: false,
                     language: None,
                     dir_entries: None,
+                    cad_data: None,
                 };
                 render_audio_sorcerer(ui, &theme, &preview_song1, "/test/song1.mp3", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 180.0);
@@ -2519,6 +3011,7 @@ mod tests {
                     is_truncated: false,
                     language: None,
                     dir_entries: None,
+                    cad_data: None,
                 };
                 render_audio_sorcerer(ui, &theme, &preview_song2, "/test/song2.mp3", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 45.0, "New audio duration must update to 45.0!");

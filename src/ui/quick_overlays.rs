@@ -791,8 +791,7 @@ fn execute_palette_action(
             state.terminal.toggle(Some(cwd));
         }
         PaletteAction::ToggleHidden => {
-            state.dir.show_hidden = !state.dir.show_hidden;
-            state.refresh();
+            state.toggle_hidden_files();
         }
         PaletteAction::ApplyPreset(kind) => state.apply_workspace_preset(kind),
         PaletteAction::SaveCustomPreset => {

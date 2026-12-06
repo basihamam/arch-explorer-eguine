@@ -190,10 +190,23 @@ impl ArchExplorer {
                 .filter(|p| !p.is_empty())
         });
         if let Some(spec) = chooser_spec {
+            let chooser_start = effective_initial.as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| crate::portal::resolve_open_dir_and_select(p).0)
+                .filter(|p| std::path::Path::new(p).exists())
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .map(|h| h.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "/".to_string())
+                });
+            // Ana dosya yöneticisinin sekme/oturum geçmişi asla Dosya Seçiciye taşınmasın
+            state.tabs = crate::state::TabState::new(chooser_start.clone());
+            state.nav = crate::state::NavigationState::with_path(chooser_start.clone());
+            state.dual_pane = false;
+            state.right_pane = None;
             state.file_chooser = Some(crate::portal::FileChooserState::from_spec(spec));
             state.panels.close_preview();
-            let cur_p = state.nav.current_path.clone();
-            state.apply_dir_view_settings(&cur_p);
+            state.apply_dir_view_settings(&chooser_start);
         }
         let init_base_theme = if is_chooser {
             theme.resolve_chooser_theme(&state.perf_settings.chooser_theme_id)
@@ -2616,8 +2629,7 @@ impl ArchExplorer {
             // Toggle hidden
             if chord(Key::H, true, false, false) && !text_input_active {
                 if !ctrl_held { *last_ctrl_time = None; }
-                state.dir.show_hidden = !state.dir.show_hidden;
-                state.refresh();
+                state.toggle_hidden_files();
             }
 
             // Ctrl+Shift+N — New Folder

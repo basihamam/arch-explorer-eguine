@@ -346,6 +346,64 @@ pub fn chooser_list_columns_path() -> std::path::PathBuf {
         .join("chooser_list_columns.json")
 }
 
+pub fn chooser_dir_sorts_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join("chooser_dir_sorts.json")
+}
+
+fn sort_by_to_str(sb: SortBy) -> &'static str {
+    match sb {
+        SortBy::Name => "name",
+        SortBy::Size => "size",
+        SortBy::Modified => "modified",
+        SortBy::Created => "created",
+        SortBy::Accessed => "accessed",
+        SortBy::Type => "type",
+        SortBy::Permissions => "permissions",
+    }
+}
+
+fn str_to_sort_by(s: &str) -> SortBy {
+    match s.trim().to_lowercase().as_str() {
+        "size" => SortBy::Size,
+        "modified" => SortBy::Modified,
+        "created" => SortBy::Created,
+        "accessed" => SortBy::Accessed,
+        "type" => SortBy::Type,
+        "perm" | "permissions" => SortBy::Permissions,
+        _ => SortBy::Name,
+    }
+}
+
+pub fn load_chooser_dir_sorts() -> std::collections::HashMap<String, (SortBy, bool)> {
+    let p = chooser_dir_sorts_path();
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return std::collections::HashMap::new();
+    };
+    let parsed: std::collections::HashMap<String, (String, bool)> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    parsed
+        .into_iter()
+        .map(|(k, (sb, sa))| (k, (str_to_sort_by(&sb), sa)))
+        .collect()
+}
+
+pub fn save_chooser_dir_sorts_to_disk(map: &std::collections::HashMap<String, (SortBy, bool)>) {
+    let p = chooser_dir_sorts_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ser: std::collections::HashMap<String, (&'static str, bool)> = map
+        .iter()
+        .map(|(k, (sb, sa))| (k.clone(), (sort_by_to_str(*sb), *sa)))
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&ser) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
 pub fn load_chooser_list_columns() -> ListViewColumns {
     let p = chooser_list_columns_path();
     if !p.exists() {
@@ -377,6 +435,7 @@ fn default_chooser_view_mode() -> String { "grid".to_string() }
 fn default_chooser_view_scale() -> f32 { 0.72 }
 fn default_chooser_ui_scale() -> f32 { 0.88 }
 fn default_chooser_sidebar_width() -> f32 { 168.0 }
+fn default_chooser_media_grid() -> String { "grid".to_string() }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -450,6 +509,12 @@ pub struct PerfSettings {
     /// Dosya Seçici liste görünümünde sütun başlıklarını yukarıda şeffaf sabitle
     #[serde(default = "default_true")]
     pub chooser_sticky_list_headers: bool,
+    /// Dosya Seçici bağımsız medya ızgara stili ("grid" | "masonry")
+    #[serde(default = "default_chooser_media_grid")]
+    pub chooser_media_grid_style: String,
+    /// Dosya Seçici için gizli dosyaları göster durumu (ana pencereden bağımsız)
+    #[serde(default)]
+    pub chooser_show_hidden: bool,
 }
 
 impl Default for PerfSettings {
@@ -479,6 +544,8 @@ impl Default for PerfSettings {
             chooser_expand_window_on_preview: true,
             chooser_auto_preview: true,
             chooser_sticky_list_headers: true,
+            chooser_media_grid_style: default_chooser_media_grid(),
+            chooser_show_hidden: false,
         }
     }
 }
@@ -502,8 +569,22 @@ impl PerfSettings {
         }
     }
 
+    pub fn parse_media_grid_style_str(s: &str) -> MediaGridStyle {
+        match s.trim().to_lowercase().as_str() {
+            "masonry" => MediaGridStyle::Masonry,
+            _ => MediaGridStyle::NemoGrid,
+        }
+    }
+
+    pub fn media_grid_style_to_str(style: MediaGridStyle) -> &'static str {
+        match style {
+            MediaGridStyle::Masonry => "masonry",
+            MediaGridStyle::NemoGrid => "grid",
+        }
+    }
+
     pub fn effective_ui_scale(&self, is_chooser: bool) -> f32 {
-        let raw = if is_chooser && !self.chooser_share_main_settings {
+        let raw = if is_chooser {
             self.chooser_ui_scale
         } else {
             self.ui_scale
@@ -512,7 +593,7 @@ impl PerfSettings {
     }
 
     pub fn effective_sidebar_width(&self, is_chooser: bool, theme_w: f32) -> f32 {
-        if is_chooser && !self.chooser_share_main_settings {
+        if is_chooser {
             self.chooser_sidebar_width.clamp(120.0, 280.0)
         } else {
             theme_w
@@ -691,6 +772,10 @@ pub fn get_prioritized_history(smart_cfg: &SmartMemoryConfig) -> Vec<SessionStat
 }
 
 pub fn record_window_closed(state: &AppState) {
+    // Dosya Seçici penceresi ana dosya yöneticisinin sekme/oturum geçmişini asla etkilemez
+    if state.file_chooser.is_some() {
+        return;
+    }
     let snap = state.to_session_snapshot();
     // 1. En son kapatılan pencereyi session.json'a kaydet
     save_session_state_to_disk(&snap);
@@ -2209,6 +2294,7 @@ pub struct AppState {
     pub dir_view_modes: std::collections::HashMap<String, String>,
     pub dir_view_scales: std::collections::HashMap<String, f32>,
     pub dir_sorts: std::collections::HashMap<String, (SortBy, bool)>,
+    pub chooser_dir_sorts: std::collections::HashMap<String, (SortBy, bool)>,
     pub list_columns: ListViewColumns,
     pub chooser_list_columns: ListViewColumns,
     pub perf_settings: PerfSettings,
@@ -2547,20 +2633,11 @@ impl AppState {
                 let loaded = crate::theme::load_dir_sorts();
                 let mut map = std::collections::HashMap::new();
                 for (k, (sb_str, sa)) in loaded {
-                    let sb = match sb_str.as_str() {
-                        "name" => SortBy::Name,
-                        "size" => SortBy::Size,
-                        "modified" => SortBy::Modified,
-                        "created" => SortBy::Created,
-                        "accessed" => SortBy::Accessed,
-                        "type" => SortBy::Type,
-                        "perm" | "permissions" => SortBy::Permissions,
-                        _ => SortBy::Name,
-                    };
-                    map.insert(k, (sb, sa));
+                    map.insert(k, (str_to_sort_by(&sb_str), sa));
                 }
                 map
             },
+            chooser_dir_sorts:        load_chooser_dir_sorts(),
             list_columns:             load_list_columns(),
             chooser_list_columns:     load_chooser_list_columns(),
             perf_settings:            load_perf_settings(),
@@ -2748,7 +2825,7 @@ impl AppState {
     }
 
     pub fn active_list_columns(&self) -> &ListViewColumns {
-        if self.is_independent_chooser() {
+        if self.file_chooser.is_some() {
             &self.chooser_list_columns
         } else {
             &self.list_columns
@@ -2757,10 +2834,6 @@ impl AppState {
 
     pub fn active_list_columns_mut(&mut self) -> &mut ListViewColumns {
         if self.file_chooser.is_some() {
-            if self.perf_settings.chooser_share_main_settings {
-                self.perf_settings.chooser_share_main_settings = false;
-                self.save_perf_settings();
-            }
             &mut self.chooser_list_columns
         } else {
             &mut self.list_columns
@@ -2776,7 +2849,7 @@ impl AppState {
     }
 
     pub fn active_sticky_list_headers(&self) -> bool {
-        if self.is_independent_chooser() {
+        if self.file_chooser.is_some() {
             self.perf_settings.chooser_sticky_list_headers
         } else {
             self.perf_settings.sticky_list_headers
@@ -2797,6 +2870,9 @@ impl AppState {
     }
 
     pub fn save_session_state(&self) {
+        if self.file_chooser.is_some() {
+            return;
+        }
         let sess = self.to_session_snapshot();
         save_session_state_to_disk(&sess);
     }
@@ -2830,37 +2906,58 @@ impl AppState {
     }
 
     pub fn is_independent_chooser(&self) -> bool {
-        self.file_chooser.is_some() && !self.perf_settings.chooser_share_main_settings
+        self.file_chooser.is_some()
+    }
+
+    pub fn toggle_hidden_files(&mut self) {
+        self.dir.show_hidden = !self.dir.show_hidden;
+        if self.file_chooser.is_some() {
+            self.perf_settings.chooser_show_hidden = self.dir.show_hidden;
+            self.save_perf_settings();
+        }
+        self.refresh();
     }
 
     pub fn apply_dir_view_settings(&mut self, path: &str) {
         let path_clean = path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
 
-        if self.is_independent_chooser() {
+        if self.file_chooser.is_some() {
             let mode = PerfSettings::parse_view_mode_str(&self.perf_settings.chooser_view_mode);
             let scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
+            let mgs = PerfSettings::parse_media_grid_style_str(&self.perf_settings.chooser_media_grid_style);
             self.view_mode = mode.clone();
             self.view_scale = scale;
+            self.media_grid_style = mgs;
+            self.dir.show_hidden = self.perf_settings.chooser_show_hidden;
             self.tabs.active_mut().view_mode = Some(mode);
             self.tabs.active_mut().view_scale = Some(scale);
-        } else {
-            if let Some(saved_mode) = self.dir_view_modes.get(key) {
-                let mode = PerfSettings::parse_view_mode_str(saved_mode);
-                self.view_mode = mode.clone();
-                self.tabs.active_mut().view_mode = Some(mode);
-            } else {
-                self.tabs.active_mut().view_mode = None;
-            }
+            self.tabs.active_mut().media_grid_style = Some(mgs);
 
-            if let Some(&saved_scale) = self.dir_view_scales.get(key) {
-                self.view_scale = saved_scale;
-                self.tabs.active_mut().view_scale = Some(saved_scale);
-            } else {
-                let default_scale = crate::theme::load_saved_view_scale().unwrap_or(1.0);
-                self.view_scale = default_scale;
-                self.tabs.active_mut().view_scale = None;
+            if let Some(&(saved_sort, saved_asc)) = self.chooser_dir_sorts.get(key) {
+                self.dir.sort_by = saved_sort;
+                self.dir.sort_asc = saved_asc;
+                self.tabs.active_mut().sort_by = Some(saved_sort);
+                self.tabs.active_mut().sort_asc = Some(saved_asc);
             }
+            return;
+        }
+
+        if let Some(saved_mode) = self.dir_view_modes.get(key) {
+            let mode = PerfSettings::parse_view_mode_str(saved_mode);
+            self.view_mode = mode.clone();
+            self.tabs.active_mut().view_mode = Some(mode);
+        } else {
+            self.tabs.active_mut().view_mode = None;
+        }
+
+        if let Some(&saved_scale) = self.dir_view_scales.get(key) {
+            self.view_scale = saved_scale;
+            self.tabs.active_mut().view_scale = Some(saved_scale);
+        } else {
+            let default_scale = crate::theme::load_saved_view_scale().unwrap_or(1.0);
+            self.view_scale = default_scale;
+            self.tabs.active_mut().view_scale = None;
         }
 
         if let Some(&(saved_sort, saved_asc)) = self.dir_sorts.get(key) {
@@ -2878,17 +2975,13 @@ impl AppState {
         self.tabs.active_mut().sort_asc = Some(sort_asc);
         let path_clean = self.nav.current_path.trim_end_matches('/');
         let key = if path_clean.is_empty() { "/" } else { path_clean };
-        self.dir_sorts.insert(key.to_string(), (sort_by, sort_asc));
-        let sb_str = match sort_by {
-            SortBy::Name => "name",
-            SortBy::Size => "size",
-            SortBy::Modified => "modified",
-            SortBy::Created => "created",
-            SortBy::Accessed => "accessed",
-            SortBy::Type => "type",
-            SortBy::Permissions => "permissions",
-        };
-        crate::theme::save_dir_sort(key, sb_str, sort_asc);
+        if self.file_chooser.is_some() {
+            self.chooser_dir_sorts.insert(key.to_string(), (sort_by, sort_asc));
+            save_chooser_dir_sorts_to_disk(&self.chooser_dir_sorts);
+        } else {
+            self.dir_sorts.insert(key.to_string(), (sort_by, sort_asc));
+            crate::theme::save_dir_sort(key, sort_by_to_str(sort_by), sort_asc);
+        }
         self.dir.sort();
     }
 
@@ -3209,6 +3302,8 @@ impl AppState {
 
             if let Some(ref vm) = tab.view_mode {
                 self.view_mode = vm.clone();
+            } else if self.file_chooser.is_some() {
+                self.view_mode = PerfSettings::parse_view_mode_str(&self.perf_settings.chooser_view_mode);
             } else if let Some(saved_mode) = self.dir_view_modes.get(key) {
                 match saved_mode.as_str() {
                     "list" => self.view_mode = ViewMode::List,
@@ -3221,6 +3316,8 @@ impl AppState {
 
             if let Some(vs) = tab.view_scale {
                 self.view_scale = vs;
+            } else if self.file_chooser.is_some() {
+                self.view_scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
             } else if let Some(&saved_scale) = self.dir_view_scales.get(key) {
                 self.view_scale = saved_scale;
             } else {
@@ -3381,6 +3478,8 @@ impl AppState {
 
             if let Some(ref vm) = tab.view_mode {
                 self.view_mode = vm.clone();
+            } else if self.file_chooser.is_some() {
+                self.view_mode = PerfSettings::parse_view_mode_str(&self.perf_settings.chooser_view_mode);
             } else if let Some(saved_mode) = self.dir_view_modes.get(key) {
                 match saved_mode.as_str() {
                     "list" => self.view_mode = ViewMode::List,
@@ -3393,6 +3492,8 @@ impl AppState {
 
             if let Some(vs) = tab.view_scale {
                 self.view_scale = vs;
+            } else if self.file_chooser.is_some() {
+                self.view_scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
             } else if let Some(&saved_scale) = self.dir_view_scales.get(key) {
                 self.view_scale = saved_scale;
             } else {
@@ -3639,7 +3740,12 @@ impl AppState {
     pub fn set_media_grid_style(&mut self, style: MediaGridStyle) {
         self.media_grid_style = style;
         self.tabs.active_mut().media_grid_style = Some(style);
-        crate::theme::save_media_grid_style(style);
+        if self.file_chooser.is_some() {
+            self.perf_settings.chooser_media_grid_style = PerfSettings::media_grid_style_to_str(style).to_string();
+            self.save_perf_settings();
+        } else {
+            crate::theme::save_media_grid_style(style);
+        }
     }
 
     pub fn set_view_scale_for_current_dir(&mut self, scale: f32) {
@@ -4996,6 +5102,7 @@ mod tests {
             is_truncated: false,
             language: None,
             dir_entries: None,
+            cad_data: None,
         }));
         assert_eq!(state.preview_cache.len(), 1);
         state.preview_cache.clear();
@@ -5141,12 +5248,12 @@ mod tests {
         assert!((state.view_scale - 0.72).abs() < 0.001);
         assert_eq!(state.view_mode, ViewMode::Grid);
 
-        // Switching to shared profile makes chooser adopt main window scales & view modes
+        // Eski config'de chooser_share_main_settings=true olsa bile Dosya Seçici ana pencereden bağımsız kalır
         state.perf_settings.chooser_share_main_settings = true;
-        assert!(!state.is_independent_chooser());
+        assert!(state.is_independent_chooser());
         state.apply_dir_view_settings("/tmp");
-        assert!((state.perf_settings.effective_ui_scale(true) - 1.20).abs() < 0.001);
-        assert!((state.view_scale - 1.65).abs() < 0.001);
+        assert!((state.perf_settings.effective_ui_scale(true) - 0.88).abs() < 0.001);
+        assert!((state.view_scale - 0.72).abs() < 0.001);
     }
 }
 

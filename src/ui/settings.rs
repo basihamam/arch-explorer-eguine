@@ -898,39 +898,12 @@ fn render_chooser_layout_card(ui: &mut Ui, t: &AexTheme, state: &mut AppState, e
     .show(ui, |ui| {
         let mut save_after = false;
 
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .radio(
-                    state.perf_settings.chooser_share_main_settings,
-                    RichText::new("Ortak Ayarlar (Ana Pencereyle Aynı)").color(c.text_secondary()).size(t.typography.size_sm),
-                )
-                .clicked()
-            {
-                state.perf_settings.chooser_share_main_settings = true;
-                save_after = true;
-            }
-            ui.add_space(sp.sm);
-            if ui
-                .radio(
-                    !state.perf_settings.chooser_share_main_settings,
-                    RichText::new("Dosya Seçiciye Özel Profil").color(c.text_secondary()).size(t.typography.size_sm),
-                )
-                .clicked()
-            {
-                state.perf_settings.chooser_share_main_settings = false;
-                save_after = true;
-            }
-        });
-
-        if state.perf_settings.chooser_share_main_settings {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Ortak mod aktif: Seçici ana pencere ayarlarını paylaşır. Aşağıdan bir değeri değiştirirseniz otomatik özel moda geçer.")
-                    .color(c.text_hint())
-                    .size(t.typography.size_xs)
-                    .italics(),
-            );
-        }
+        ui.label(
+            RichText::new("Dosya Seçici profili bağımsızdır: sekme, sütun, sıralama ve görünüm değişiklikleri ana dosya yöneticisine geçmez.")
+                .color(c.text_hint())
+                .size(t.typography.size_xs)
+                .italics(),
+        );
 
         ui.add_space(sp.xs);
         ui.horizontal_wrapped(|ui| {
@@ -1144,9 +1117,9 @@ fn render_chooser_scale_sliders(ui: &mut Ui, t: &AexTheme, state: &mut AppState)
     let s = &t.shape;
     let mut save_scale_after = false;
 
-    if state.perf_settings.chooser_share_main_settings {
+    if false {
         ui.label(
-            RichText::new("Ortak mod açık: Aşağıdaki bir ayarı değiştirirseniz Dosya Seçici özel profile geçer.")
+            RichText::new("Ortak mod açık:")
                 .color(c.text_hint())
                 .size(t.typography.size_xs)
                 .italics(),
