@@ -5,7 +5,7 @@ use crate::theme::{types::AexTheme, ThemeEngine, ThemeMeta};
 use crate::state::AppState;
 use super::icon;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SettingsTab { Appearance, Layout, Behavior, Keybinds, About }
 
 pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
@@ -21,6 +21,18 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
     let py = screen.center().y - ph / 2.0;
     let d_rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(pw, ph));
 
+    let is_chooser_mode = state.file_chooser.is_some();
+
+    let close_settings = |state: &mut AppState, engine: &mut ThemeEngine| {
+        if state.file_chooser.is_some() {
+            state.save_perf_settings();
+            state.save_chooser_list_columns();
+        } else {
+            engine.save_active_theme();
+        }
+        state.panels.close();
+    };
+
     // Backdrop
     egui::Area::new(Id::new("settings_backdrop"))
         .fixed_pos(screen.min)
@@ -30,14 +42,19 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
             let r = ui.allocate_rect(screen, Sense::click());
             let click_pos = ctx.input(|i| i.pointer.interact_pos());
             if r.clicked() && click_pos.map(|p| !d_rect.contains(p) && p.y > 36.0).unwrap_or(false) {
-                engine.save_active_theme();
-                state.panels.close();
+                close_settings(state, engine);
             }
         });
 
     // Active tab state (egui memory)
     let tab_id = Id::new("settings_tab");
-    let mut active_tab = ctx.data_mut(|d| d.get_temp::<SettingsTab>(tab_id).unwrap_or(SettingsTab::Appearance));
+    let mut active_tab = ctx.data_mut(|d| {
+        d.get_temp::<SettingsTab>(tab_id)
+            .unwrap_or(if is_chooser_mode { SettingsTab::Layout } else { SettingsTab::Appearance })
+    });
+    if is_chooser_mode && !matches!(active_tab, SettingsTab::Layout | SettingsTab::Appearance) {
+        active_tab = SettingsTab::Layout;
+    }
 
     let modal_fill = if t.effects.glass_panels {
         Color32::from_rgba_unmultiplied(
@@ -77,17 +94,40 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 }
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let header_title = if is_chooser_mode {
+                            format!("{}  Dosya Seçici Ayarları", icon(t, "settings"))
+                        } else {
+                            format!("{}  Settings", icon(t, "settings"))
+                        };
                         ui.label(
-                            RichText::new(format!("{}  Settings", icon(t, "settings")))
+                            RichText::new(header_title)
                                 .color(c.text_primary())
                                 .size(t.typography.size_lg)
                                 .strong()
                         );
+                        if is_chooser_mode {
+                            ui.add_space(sp.xs);
+                            egui::Frame {
+                                fill: Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 26),
+                                rounding: Rounding::same(4.0),
+                                stroke: Stroke::new(1.0_f32, c.accent_dim()),
+                                inner_margin: Margin::symmetric(6.0, 2.0),
+                                ..Default::default()
+                            }
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Yalnızca Dosya Seçiciyi etkiler")
+                                        .color(c.accent())
+                                        .size(10.0)
+                                        .strong(),
+                                );
+                            });
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(
                                 egui::Button::new(RichText::new("✕").color(c.text_hint()).size(12.0))
                                     .fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
-                            ).clicked() { state.panels.close(); }
+                            ).clicked() { close_settings(state, engine); }
                         });
                     });
                 });
@@ -98,11 +138,16 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 // ── Tab bar ───────────────────────────────────────────────
                 ui.horizontal(|ui| {
                     ui.add_space(sp.xl);
-                    tab_btn(ui, t, "Appearance", SettingsTab::Appearance, &mut active_tab);
-                    tab_btn(ui, t, "Layout",     SettingsTab::Layout,     &mut active_tab);
-                    tab_btn(ui, t, "Behavior",   SettingsTab::Behavior,   &mut active_tab);
-                    tab_btn(ui, t, "Keybinds",   SettingsTab::Keybinds,   &mut active_tab);
-                    tab_btn(ui, t, "About",       SettingsTab::About,      &mut active_tab);
+                    if is_chooser_mode {
+                        tab_btn(ui, t, "Görünüm & Sütunlar", SettingsTab::Layout, &mut active_tab);
+                        tab_btn(ui, t, "Tema & Ölçek", SettingsTab::Appearance, &mut active_tab);
+                    } else {
+                        tab_btn(ui, t, "Appearance", SettingsTab::Appearance, &mut active_tab);
+                        tab_btn(ui, t, "Layout",     SettingsTab::Layout,     &mut active_tab);
+                        tab_btn(ui, t, "Behavior",   SettingsTab::Behavior,   &mut active_tab);
+                        tab_btn(ui, t, "Keybinds",   SettingsTab::Keybinds,   &mut active_tab);
+                        tab_btn(ui, t, "About",      SettingsTab::About,      &mut active_tab);
+                    }
                 });
 
                 let rect = ui.min_rect();
@@ -121,12 +166,19 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                             ..Default::default()
                         }
                         .show(ui, |ui| {
-                            match active_tab {
-                                SettingsTab::Appearance => tab_appearance(ui, t, state, engine),
-                                SettingsTab::Layout     => tab_layout(ui, t, state, engine),
-                                SettingsTab::Behavior   => tab_behavior(ui, t, state, engine),
-                                SettingsTab::Keybinds   => tab_keybinds(ui, t, engine),
-                                SettingsTab::About      => tab_about(ui, t, state),
+                            if is_chooser_mode {
+                                match active_tab {
+                                    SettingsTab::Appearance => tab_chooser_appearance(ui, t, state, engine),
+                                    _ => tab_chooser_layout(ui, t, state, engine),
+                                }
+                            } else {
+                                match active_tab {
+                                    SettingsTab::Appearance => tab_appearance(ui, t, state, engine),
+                                    SettingsTab::Layout     => tab_layout(ui, t, state, engine),
+                                    SettingsTab::Behavior   => tab_behavior(ui, t, state, engine),
+                                    SettingsTab::Keybinds   => tab_keybinds(ui, t, engine),
+                                    SettingsTab::About      => tab_about(ui, t, state),
+                                }
                             }
                         });
                     });
@@ -141,30 +193,46 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 }
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let footer_lbl = if is_chooser_mode {
+                            if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                                format!("Seçici Teması: Paylaşılan ({})", engine.active.meta.name)
+                            } else {
+                                format!("Seçici Teması: {}", state.perf_settings.chooser_theme_id)
+                            }
+                        } else {
+                            format!("Theme: {}", engine.active.meta.name)
+                        };
                         ui.label(
-                            RichText::new(format!("Theme: {}", engine.active.meta.name))
+                            RichText::new(footer_lbl)
                                 .color(c.text_hint())
                                 .size(t.typography.size_xs)
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let close_txt = if is_chooser_mode { "Kapat" } else { "Close" };
+                            let save_txt = if is_chooser_mode { "Kaydet & Uygula" } else { "Save & Apply" };
                             if ui.add(
-                                egui::Button::new(RichText::new("Close").size(t.typography.size_sm).color(c.text_secondary()))
+                                egui::Button::new(RichText::new(close_txt).size(t.typography.size_sm).color(c.text_secondary()))
                                     .fill(c.bg_surface0())
                                     .stroke(Stroke::new(1.0_f32, c.border()))
                                     .rounding(Rounding::same(s.radius_sm))
                             ).clicked() {
-                                engine.save_active_theme();
-                                state.panels.close();
+                                close_settings(state, engine);
                             }
                             ui.add_space(sp.sm);
                             if ui.add(
-                                egui::Button::new(RichText::new("Save & Apply").size(t.typography.size_sm).color(Color32::WHITE))
+                                egui::Button::new(RichText::new(save_txt).size(t.typography.size_sm).color(Color32::WHITE))
                                     .fill(c.accent())
                                     .stroke(Stroke::NONE)
                                     .rounding(Rounding::same(s.radius_sm))
                             ).clicked() {
-                                engine.save_active_theme();
-                                state.notify.success("Tasarım ayarları kaydedildi".to_string());
+                                if is_chooser_mode {
+                                    state.save_perf_settings();
+                                    state.save_chooser_list_columns();
+                                    state.notify.success("Dosya Seçici ayarları kaydedildi".to_string());
+                                } else {
+                                    engine.save_active_theme();
+                                    state.notify.success("Tasarım ayarları kaydedildi".to_string());
+                                }
                             }
                         });
                     });
@@ -175,8 +243,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
     ctx.data_mut(|d| d.insert_temp(tab_id, active_tab));
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        engine.save_active_theme();
-        state.panels.close();
+        close_settings(state, engine);
     }
 }
 
@@ -393,7 +460,8 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
     ui.add_space(sp.xs);
     {
         let target_id = Id::new("settings_scale_profile_target");
-        let mut edit_chooser: bool = ui.ctx().data_mut(|d| d.get_temp(target_id).unwrap_or(false));
+        let legacy_chooser_hint = ui.ctx().data_mut(|d| d.get_temp::<bool>(Id::new("settings_scale_target_chooser")).unwrap_or(false));
+        let mut edit_chooser: bool = ui.ctx().data_mut(|d| d.get_temp(target_id).unwrap_or(legacy_chooser_hint));
         render_profile_scope_bar(ui, t, state, &mut edit_chooser);
         ui.ctx().data_mut(|d| d.insert_temp(target_id, edit_chooser));
         ui.add_space(sp.xs);
@@ -402,65 +470,7 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
         let mut save_scale_after = false;
 
         if edit_chooser {
-            if state.perf_settings.chooser_share_main_settings {
-                ui.label(
-                    RichText::new("Ortak mod açık: Aşağıdaki bir ayarı değiştirirseniz Dosya Seçici özel profile geçer.")
-                        .color(c.text_hint())
-                        .size(t.typography.size_xs)
-                        .italics(),
-                );
-            }
-            ui.horizontal(|ui| {
-                ui.set_min_width(180.0);
-                ui.label(RichText::new("Seçici Pencere Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
-                let mut ui_sc = state.perf_settings.chooser_ui_scale;
-                let r = ui.add(
-                    egui::Slider::new(&mut ui_sc, 0.70..=1.35)
-                        .step_by(0.02)
-                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-                );
-                if r.changed() {
-                    state.perf_settings.chooser_ui_scale = ui_sc;
-                    state.perf_settings.chooser_share_main_settings = false;
-                    if !r.dragged() {
-                        save_scale_after = true;
-                    }
-                }
-                if r.drag_stopped() {
-                    save_scale_after = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.set_min_width(180.0);
-                ui.label(RichText::new("Seçici Öğe Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
-                let mut vs = state.perf_settings.chooser_view_scale;
-                let r = ui.add(
-                    egui::Slider::new(&mut vs, 0.50..=1.50)
-                        .step_by(0.02)
-                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-                );
-                if r.changed() {
-                    state.perf_settings.chooser_view_scale = vs;
-                    state.perf_settings.chooser_share_main_settings = false;
-                    if !r.dragged() {
-                        save_scale_after = true;
-                    }
-                }
-                if r.drag_stopped() {
-                    save_scale_after = true;
-                }
-            });
-            ui.add_space(sp.xs);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Kompakt Varsayılana Döndür (%88 / %72)").size(t.typography.size_xs).color(c.text_secondary()))
-                        .fill(c.bg_surface0())
-                        .stroke(Stroke::new(1.0_f32, c.border()))
-                        .rounding(Rounding::same(s.radius_sm)),
-                )
-                .clicked()
-            {
-                state.perf_settings.reset_chooser_compact_defaults();
+            if render_chooser_scale_sliders(ui, t, state) {
                 save_scale_after = true;
             }
         } else {
@@ -1128,6 +1138,270 @@ fn render_chooser_layout_card(ui: &mut Ui, t: &AexTheme, state: &mut AppState, e
     });
 }
 
+fn render_chooser_scale_sliders(ui: &mut Ui, t: &AexTheme, state: &mut AppState) -> bool {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let mut save_scale_after = false;
+
+    if state.perf_settings.chooser_share_main_settings {
+        ui.label(
+            RichText::new("Ortak mod açık: Aşağıdaki bir ayarı değiştirirseniz Dosya Seçici özel profile geçer.")
+                .color(c.text_hint())
+                .size(t.typography.size_xs)
+                .italics(),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.set_min_width(180.0);
+        ui.label(RichText::new("Seçici Pencere Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+        let mut ui_sc = state.perf_settings.chooser_ui_scale;
+        let r = ui.add(
+            egui::Slider::new(&mut ui_sc, 0.70..=1.35)
+                .step_by(0.02)
+                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+        );
+        if r.changed() {
+            state.perf_settings.chooser_ui_scale = ui_sc;
+            state.perf_settings.chooser_share_main_settings = false;
+            if !r.dragged() {
+                save_scale_after = true;
+            }
+        }
+        if r.drag_stopped() {
+            save_scale_after = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.set_min_width(180.0);
+        ui.label(RichText::new("Seçici Öğe Ölçeği").color(c.text_secondary()).size(t.typography.size_sm));
+        let mut vs = state.perf_settings.chooser_view_scale;
+        let r = ui.add(
+            egui::Slider::new(&mut vs, 0.50..=1.50)
+                .step_by(0.02)
+                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+        );
+        if r.changed() {
+            state.perf_settings.chooser_view_scale = vs;
+            state.perf_settings.chooser_share_main_settings = false;
+            if !r.dragged() {
+                save_scale_after = true;
+            }
+        }
+        if r.drag_stopped() {
+            save_scale_after = true;
+        }
+    });
+    ui.add_space(sp.xs);
+    if ui
+        .add(
+            egui::Button::new(RichText::new("Kompakt Varsayılana Döndür (%88 / %72)").size(t.typography.size_xs).color(c.text_secondary()))
+                .fill(c.bg_surface0())
+                .stroke(Stroke::new(1.0_f32, c.border()))
+                .rounding(Rounding::same(s.radius_sm)),
+        )
+        .clicked()
+    {
+        state.perf_settings.reset_chooser_compact_defaults();
+        save_scale_after = true;
+    }
+    save_scale_after
+}
+
+/// Dosya Seçici penceresinden açıldığında yalnızca Dosya Seçicinin kendi ayarlarını değiştirir.
+fn tab_chooser_layout(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    render_chooser_layout_card(ui, t, state, engine);
+    ui.add_space(sp.md);
+
+    section(ui, t, "DOSYA SEÇİCİ LİSTE SÜTUNLARI");
+    ui.add_space(sp.xs);
+    ui.label(
+        RichText::new("Burada yapılan tüm sütun ayarları yalnızca Dosya Seçici için saklanır ve pencere boyutuna göre bozulmaz.")
+            .color(c.text_hint())
+            .size(t.typography.size_xs)
+            .italics(),
+    );
+    ui.add_space(sp.xs);
+
+    let mut sticky_hdrs = state.perf_settings.chooser_sticky_list_headers;
+    if ui
+        .checkbox(
+            &mut sticky_hdrs,
+            RichText::new("Liste görünümünde sütun başlıklarını yukarıda şeffaf sabitle")
+                .color(c.text_secondary())
+                .size(t.typography.size_sm),
+        )
+        .changed()
+    {
+        state.perf_settings.chooser_sticky_list_headers = sticky_hdrs;
+        state.perf_settings.chooser_share_main_settings = false;
+        state.save_perf_settings();
+    }
+    ui.add_space(sp.xs);
+
+    let mut cols_changed = false;
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_type, RichText::new("Dosya Türü (Type)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_size, RichText::new("Boyut (Size)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_perm, RichText::new("İzinler (Permissions)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_created, RichText::new("Oluşturulma Tarihi (Created)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_accessed, RichText::new("Son Erişim Tarihi (Accessed)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+    cols_changed |= ui.checkbox(&mut state.chooser_list_columns.show_modified, RichText::new("Değiştirilme Tarihi (Modified)").color(c.text_secondary()).size(t.typography.size_sm)).changed();
+
+    ui.add_space(sp.xs);
+    cols_changed |= ui
+        .checkbox(
+            &mut state.chooser_list_columns.name_col_locked,
+            RichText::new("Ad sütunu genişliğini sabitle (pencere boyutundan bağımsız tut)")
+                .color(c.text_secondary())
+                .size(t.typography.size_xs),
+        )
+        .changed();
+
+    ui.add_space(sp.xs);
+    ui.label(
+        RichText::new(format!(
+            "Kayıtlı genişlikler — Ad: {:.0} px · Tür: {:.0} px · Boyut: {:.0} px · İzinler: {:.0} px · Değiştirilme: {:.0} px",
+            state.chooser_list_columns.name_col_min_w,
+            state.chooser_list_columns.type_w,
+            state.chooser_list_columns.size_w,
+            state.chooser_list_columns.perm_w,
+            state.chooser_list_columns.modified_w,
+        ))
+        .color(c.text_hint())
+        .size(t.typography.size_xs),
+    );
+    ui.add_space(sp.xs);
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new("Seçici Sütun Genişliklerini Varsayılana Döndür")
+                    .color(c.text_secondary())
+                    .size(t.typography.size_xs),
+            )
+            .fill(c.bg_surface0())
+            .stroke(Stroke::new(1.0_f32, c.border()))
+            .rounding(Rounding::same(s.radius_sm)),
+        )
+        .clicked()
+    {
+        state.chooser_list_columns = crate::state::ListViewColumns::chooser_default();
+        cols_changed = true;
+    }
+
+    if cols_changed {
+        if state.perf_settings.chooser_share_main_settings {
+            state.perf_settings.chooser_share_main_settings = false;
+            state.save_perf_settings();
+        }
+        state.save_chooser_list_columns();
+    }
+}
+
+/// Dosya Seçici Tema & Ölçek sekmesi — ana dosya yöneticisinin temasına ve ölçeğine dokunmaz.
+fn tab_chooser_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    section(ui, t, "DOSYA SEÇİCİ TEMASI");
+    ui.add_space(sp.xs);
+    ui.label(
+        RichText::new("Buradan seçilen tema yalnızca Dosya Seçici penceresine uygulanır; ana uygulamanın temasını değiştirmez.")
+            .color(c.text_hint())
+            .size(t.typography.size_xs)
+            .italics(),
+    );
+    ui.add_space(sp.xs);
+
+    let themes_cache_id = egui::Id::new("settings_themes_cache");
+    let themes: Vec<crate::theme::ThemeMeta> = {
+        let cached = ui.ctx().data_mut(|d| d.get_temp::<Vec<crate::theme::ThemeMeta>>(themes_cache_id));
+        if let Some(c) = cached {
+            c
+        } else {
+            engine.refresh_available();
+            let t_list = engine.available.clone();
+            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list.clone()));
+            t_list
+        }
+    };
+
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{} Temaları Yenile", icon(t, "refresh")))
+                        .color(c.text_hint())
+                        .size(t.typography.size_xs),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE),
+            )
+            .clicked()
+        {
+            engine.refresh_available();
+            let t_list = engine.available.clone();
+            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list));
+        }
+
+        if !state.perf_settings.chooser_theme_id.trim().is_empty()
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("↺ Ana Temayı Paylaş")
+                            .size(t.typography.size_xs)
+                            .color(c.text_secondary()),
+                    )
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+        {
+            state.perf_settings.chooser_theme_id.clear();
+            engine.invalidate_chooser_theme_cache();
+            state.save_perf_settings();
+            ui.ctx().request_repaint();
+        }
+    });
+
+    ui.add_space(sp.xs);
+    let share_active = state.perf_settings.chooser_theme_id.trim().is_empty();
+    let mut switched_theme: Option<String> = None;
+    for theme_meta in &themes {
+        let is_active = if share_active {
+            engine.active_id == theme_meta.id
+        } else {
+            state.perf_settings.chooser_theme_id == theme_meta.id
+        };
+        theme_card(ui, t, theme_meta, is_active, || {
+            switched_theme = Some(theme_meta.id.clone());
+        });
+        ui.add_space(sp.xs);
+    }
+
+    if let Some(new_theme_id) = switched_theme {
+        state.perf_settings.chooser_theme_id = new_theme_id;
+        engine.invalidate_chooser_theme_cache();
+        state.save_perf_settings();
+        ui.ctx().request_repaint();
+    }
+
+    ui.add_space(sp.md);
+    section(ui, t, "DOSYA SEÇİCİ BOYUTLANDIRMA & ÖLÇEKLEME");
+    ui.add_space(sp.xs);
+    if render_chooser_scale_sliders(ui, t, state) {
+        state.save_perf_settings();
+        let cur = state.nav.current_path.clone();
+        state.apply_dir_view_settings(&cur);
+        ui.ctx().request_repaint();
+    }
+}
+
 // ── Behavior Tab ──────────────────────────────────────────────────────────────
 
 fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
@@ -1590,6 +1864,7 @@ fn tab_behavior(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut Th
             state.always_root = false;
             state.perf_settings = crate::state::PerfSettings::default();
             state.list_columns = crate::state::ListViewColumns::default();
+            state.chooser_list_columns = crate::state::ListViewColumns::chooser_default();
             ui.ctx().set_zoom_factor(1.0);
 
             // Sekmeleri ana dizine sıfırla

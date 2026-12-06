@@ -91,18 +91,7 @@ pub struct ListTableLayout {
 
 impl ListTableLayout {
     pub fn compute(avail_w: f32, prefix_w: f32, state: &AppState) -> Self {
-        if state.file_chooser.is_some() && avail_w < 820.0 {
-            let mut compact = state.list_columns.clone();
-            compact.type_w = compact.type_w.min(76.0);
-            compact.size_w = compact.size_w.min(88.0);
-            compact.perm_w = compact.perm_w.min(86.0);
-            compact.created_w = compact.created_w.min(118.0);
-            compact.accessed_w = compact.accessed_w.min(118.0);
-            compact.modified_w = compact.modified_w.min(126.0);
-            Self::compute_with_columns(avail_w, prefix_w, &compact)
-        } else {
-            Self::compute_with_columns(avail_w, prefix_w, &state.list_columns)
-        }
+        Self::compute_with_columns(avail_w, prefix_w, state.active_list_columns())
     }
 
     pub fn compute_with_columns(
@@ -118,7 +107,7 @@ impl ListTableLayout {
                         key: "type".into(),
                         label: "Tür".into(),
                         sort: crate::state::SortBy::Type,
-                        width: list_columns.type_w.clamp(50.0, 300.0),
+                        width: list_columns.type_w.clamp(50.0, 480.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -128,7 +117,7 @@ impl ListTableLayout {
                         key: "size".into(),
                         label: "Boyut".into(),
                         sort: crate::state::SortBy::Size,
-                        width: list_columns.size_w.clamp(60.0, 300.0),
+                        width: list_columns.size_w.clamp(60.0, 480.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -138,7 +127,7 @@ impl ListTableLayout {
                         key: "perm".into(),
                         label: "İzinler".into(),
                         sort: crate::state::SortBy::Permissions,
-                        width: list_columns.perm_w.clamp(60.0, 300.0),
+                        width: list_columns.perm_w.clamp(60.0, 480.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -148,7 +137,7 @@ impl ListTableLayout {
                         key: "created".into(),
                         label: "Oluşturulma".into(),
                         sort: crate::state::SortBy::Created,
-                        width: list_columns.created_w.clamp(80.0, 400.0),
+                        width: list_columns.created_w.clamp(80.0, 520.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -158,7 +147,7 @@ impl ListTableLayout {
                         key: "accessed".into(),
                         label: "Son Erişim".into(),
                         sort: crate::state::SortBy::Accessed,
-                        width: list_columns.accessed_w.clamp(80.0, 400.0),
+                        width: list_columns.accessed_w.clamp(80.0, 520.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -168,7 +157,7 @@ impl ListTableLayout {
                         key: "modified".into(),
                         label: "Değiştirilme".into(),
                         sort: crate::state::SortBy::Modified,
-                        width: list_columns.modified_w.clamp(80.0, 400.0),
+                        width: list_columns.modified_w.clamp(80.0, 520.0),
                         x_start: 0.0,
                         x_end: 0.0,
                     });
@@ -180,19 +169,14 @@ impl ListTableLayout {
         let sum_cols_w: f32 = columns.iter().map(|c| c.width).sum();
         let right_pad = 24.0;
         let name_col_min = list_columns.name_col_min_w.clamp(140.0, 1400.0);
-        let eff_name_min = if !columns.is_empty() && list_columns.name_col_locked {
-            let min_cols_room = sum_cols_w.min((avail_w - prefix_w - right_pad - 150.0).max(0.0));
-            let max_name_for_viewport = (avail_w - prefix_w - min_cols_room - right_pad).max(150.0);
-            name_col_min.min(max_name_for_viewport)
-        } else {
-            name_col_min
-        };
-        let min_w = prefix_w + eff_name_min + sum_cols_w + right_pad;
+        let min_w = prefix_w + name_col_min + sum_cols_w + right_pad;
         let total_w = avail_w.max(min_w);
         let name_w = if list_columns.name_col_locked {
-            eff_name_min
+            // Kullanıcı tarafından ayarlanmış sütun genişlikleri pencere boyutuna göre bükülmez;
+            // taşma durumunda yatay kaydırma devreye girer ve büyüme daima sağa doğru gerçekleşir.
+            name_col_min
         } else {
-            (total_w - prefix_w - sum_cols_w - right_pad).max(eff_name_min)
+            (total_w - prefix_w - sum_cols_w - right_pad).max(name_col_min)
         };
         let name_x_start = prefix_w;
         let name_x_end = prefix_w + name_w;
@@ -1801,7 +1785,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
             };
 
             // Column headers: sticky translucent overlay inside scroll area when enabled
-            let sticky_headers = state.perf_settings.sticky_list_headers;
+            let sticky_headers = state.active_sticky_list_headers();
             let bg_rect = ui.clip_rect();
             let head_rect = if sticky_headers {
                 let (alloc_head_rect, _) = ui.allocate_exact_size(Vec2::new(layout.total_w, 26.0), Sense::hover());
@@ -2417,7 +2401,7 @@ fn render_list_headers_at(
             );
         }
     }
-    let mut changed = false;
+    let mut cols_changed = false;
     let mut is_resizing_any = false;
 
     // ── Sütun sürükleme (reorder) state ──────────────────────────────────────
@@ -2432,9 +2416,10 @@ fn render_list_headers_at(
                 if let Some((_, _, target_key, insert_after)) =
                     compute_column_drop_target(&layout.columns, head_rect.min.x, ptr.x, drag_key)
                 {
-                    state.list_columns.ensure_all_columns();
-                    if reorder_column_before_or_after(&mut state.list_columns.order, drag_key, target_key, insert_after) {
-                        changed = true;
+                    let cols = state.active_list_columns_mut();
+                    cols.ensure_all_columns();
+                    if reorder_column_before_or_after(&mut cols.order, drag_key, target_key, insert_after) {
+                        cols_changed = true;
                     }
                 }
             }
@@ -2463,7 +2448,6 @@ fn render_list_headers_at(
             (crate::state::SortBy::Name, true)
         };
         state.set_sort_for_current_dir(new_by, new_asc);
-        changed = true;
     }
     let name_label = if state.dir.sort_by == crate::state::SortBy::Name {
         format!("Ad {}", if state.dir.sort_asc { "↑" } else { "↓" })
@@ -2496,25 +2480,31 @@ fn render_list_headers_at(
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
     }
     if name_div_resp.double_clicked() {
-        state.list_columns.name_col_locked = false;
-        state.list_columns.name_col_min_w = 140.0;
-        changed = true;
+        let cols = state.active_list_columns_mut();
+        cols.name_col_locked = false;
+        cols.name_col_min_w = 140.0;
+        cols_changed = true;
     }
-    if name_div_resp.drag_started() && !state.list_columns.name_col_locked {
-        state.list_columns.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
-        state.list_columns.name_col_locked = true;
+    if name_div_resp.drag_started() {
+        let cols = state.active_list_columns_mut();
+        if !cols.name_col_locked {
+            cols.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
+            cols.name_col_locked = true;
+            cols_changed = true;
+        }
     }
     if name_div_resp.dragged() {
         is_resizing_any = true;
         let delta = name_div_resp.drag_delta().x;
-        let cur_w = if state.list_columns.name_col_locked {
-            state.list_columns.name_col_min_w
+        let cols = state.active_list_columns_mut();
+        let cur_w = if cols.name_col_locked {
+            cols.name_col_min_w
         } else {
             layout.name_x_end - layout.name_x_start
         };
-        state.list_columns.name_col_locked = true;
-        state.list_columns.name_col_min_w = (cur_w + delta).clamp(140.0, 1400.0);
-        changed = true;
+        cols.name_col_locked = true;
+        cols.name_col_min_w = (cur_w + delta).clamp(140.0, 1400.0);
+        cols_changed = true;
     }
     let name_div_active = name_div_resp.hovered() || name_div_resp.dragged();
     let name_div_col = if name_div_active { c.accent() } else { Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 140) };
@@ -2538,28 +2528,51 @@ fn render_list_headers_at(
         if div_resp.hovered() || div_resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
         }
-        if div_resp.drag_started() && !state.list_columns.name_col_locked {
-            // Sağ sütun boyutlandırılırken Ad sütunu mevcut genişliğini korur, böylece ayraç imleçle 1:1 kayar
-            state.list_columns.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
-            state.list_columns.name_col_locked = true;
+        if div_resp.drag_started() {
+            let cols = state.active_list_columns_mut();
+            if !cols.name_col_locked {
+                // Sağ sütun boyutlandırılırken Ad sütunu mevcut genişliğini sabitler; uzama daima sağa doğru olur
+                cols.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
+                cols.name_col_locked = true;
+                cols_changed = true;
+            }
         }
         if div_resp.double_clicked() {
-            state.list_columns.name_col_locked = false;
-            changed = true;
+            let def = if state.file_chooser.is_some() {
+                crate::state::ListViewColumns::chooser_default()
+            } else {
+                crate::state::ListViewColumns::default()
+            };
+            let cols = state.active_list_columns_mut();
+            match col.key.as_str() {
+                "type"     => cols.type_w = def.type_w,
+                "size"     => cols.size_w = def.size_w,
+                "perm"     => cols.perm_w = def.perm_w,
+                "created"  => cols.created_w = def.created_w,
+                "accessed" => cols.accessed_w = def.accessed_w,
+                "modified" => cols.modified_w = def.modified_w,
+                _ => {}
+            }
+            cols_changed = true;
         }
         if div_resp.dragged() {
             is_resizing_any = true;
             let delta = div_resp.drag_delta().x;
+            let cols = state.active_list_columns_mut();
+            if !cols.name_col_locked {
+                cols.name_col_min_w = (layout.name_x_end - layout.name_x_start).clamp(140.0, 1400.0);
+                cols.name_col_locked = true;
+            }
             match col.key.as_str() {
-                "type"     => state.list_columns.type_w     = (state.list_columns.type_w     + delta).clamp(50.0, 300.0),
-                "size"     => state.list_columns.size_w     = (state.list_columns.size_w     + delta).clamp(60.0, 300.0),
-                "perm"     => state.list_columns.perm_w     = (state.list_columns.perm_w     + delta).clamp(60.0, 300.0),
-                "created"  => state.list_columns.created_w  = (state.list_columns.created_w  + delta).clamp(80.0, 400.0),
-                "accessed" => state.list_columns.accessed_w = (state.list_columns.accessed_w + delta).clamp(80.0, 400.0),
-                "modified" => state.list_columns.modified_w = (state.list_columns.modified_w + delta).clamp(80.0, 400.0),
+                "type"     => cols.type_w     = (cols.type_w     + delta).clamp(50.0, 480.0),
+                "size"     => cols.size_w     = (cols.size_w     + delta).clamp(60.0, 480.0),
+                "perm"     => cols.perm_w     = (cols.perm_w     + delta).clamp(60.0, 480.0),
+                "created"  => cols.created_w  = (cols.created_w  + delta).clamp(80.0, 520.0),
+                "accessed" => cols.accessed_w = (cols.accessed_w + delta).clamp(80.0, 520.0),
+                "modified" => cols.modified_w = (cols.modified_w + delta).clamp(80.0, 520.0),
                 _ => {}
             }
-            changed = true;
+            cols_changed = true;
         }
 
         let col_rect = Rect::from_min_max(
@@ -2609,7 +2622,6 @@ fn render_list_headers_at(
                 (col.sort, true)
             };
             state.set_sort_for_current_dir(new_by, new_asc);
-            changed = true;
         }
 
         let is_active_sort = state.dir.sort_by == col.sort;
@@ -2644,8 +2656,8 @@ fn render_list_headers_at(
         ui.ctx().data_mut(|d| d.remove::<bool>(Id::new(format!("is_resizing_column_{}", pane_tag))));
     }
 
-    if changed {
-        state.save_list_columns();
+    if cols_changed {
+        state.save_active_list_columns();
     }
 
     ui.painter().hline(

@@ -4247,9 +4247,9 @@ pub(crate) fn render_inactive_pane(
             t,
             snap,
             pane_tag,
-            &state.list_columns,
+            state.active_list_columns(),
             state.perf_settings.animate_grid_gifs,
-            state.perf_settings.sticky_list_headers,
+            state.active_sticky_list_headers(),
         );
     }
 }

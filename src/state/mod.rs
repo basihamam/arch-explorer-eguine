@@ -259,6 +259,26 @@ impl Default for ListViewColumns {
 }
 
 impl ListViewColumns {
+    pub fn chooser_default() -> Self {
+        Self {
+            size_w: 96.0,
+            perm_w: 92.0,
+            modified_w: 138.0,
+            type_w: 84.0,
+            created_w: 132.0,
+            accessed_w: 132.0,
+            show_type: true,
+            show_size: true,
+            show_perm: true,
+            show_created: false,
+            show_accessed: false,
+            show_modified: true,
+            order: default_col_order(),
+            name_col_min_w: 220.0,
+            name_col_locked: true,
+        }
+    }
+
     pub fn ensure_all_columns(&mut self) {
         let all = ["type", "size", "perm", "created", "accessed", "modified"];
         for c in &all {
@@ -311,6 +331,36 @@ pub fn load_list_columns() -> ListViewColumns {
 
 pub fn save_list_columns_to_disk(cfg: &ListViewColumns) {
     let p = list_columns_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+pub fn chooser_list_columns_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join("chooser_list_columns.json")
+}
+
+pub fn load_chooser_list_columns() -> ListViewColumns {
+    let p = chooser_list_columns_path();
+    if !p.exists() {
+        return ListViewColumns::chooser_default();
+    }
+    let mut cols: ListViewColumns = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(ListViewColumns::chooser_default);
+    cols.ensure_all_columns();
+    cols
+}
+
+pub fn save_chooser_list_columns_to_disk(cfg: &ListViewColumns) {
+    let p = chooser_list_columns_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -397,6 +447,9 @@ pub struct PerfSettings {
     /// Dosya Seçici açıldığında sağdaki Önizleme panelini otomatik açık başlat
     #[serde(default = "default_true")]
     pub chooser_auto_preview: bool,
+    /// Dosya Seçici liste görünümünde sütun başlıklarını yukarıda şeffaf sabitle
+    #[serde(default = "default_true")]
+    pub chooser_sticky_list_headers: bool,
 }
 
 impl Default for PerfSettings {
@@ -425,6 +478,7 @@ impl Default for PerfSettings {
             chooser_theme_id: String::new(),
             chooser_expand_window_on_preview: true,
             chooser_auto_preview: true,
+            chooser_sticky_list_headers: true,
         }
     }
 }
@@ -474,6 +528,7 @@ impl PerfSettings {
         self.chooser_show_standard_places = true;
         self.chooser_expand_window_on_preview = true;
         self.chooser_auto_preview = true;
+        self.chooser_sticky_list_headers = true;
     }
 
     pub fn chooser_initial_os_size(&self) -> (f32, f32) {
@@ -2155,6 +2210,7 @@ pub struct AppState {
     pub dir_view_scales: std::collections::HashMap<String, f32>,
     pub dir_sorts: std::collections::HashMap<String, (SortBy, bool)>,
     pub list_columns: ListViewColumns,
+    pub chooser_list_columns: ListViewColumns,
     pub perf_settings: PerfSettings,
     pub pending_transfer: Option<TransferRequest>,
     pub last_action: Option<String>,
@@ -2506,6 +2562,7 @@ impl AppState {
                 map
             },
             list_columns:             load_list_columns(),
+            chooser_list_columns:     load_chooser_list_columns(),
             perf_settings:            load_perf_settings(),
             pending_transfer:         None,
             last_action:              None,
@@ -2684,6 +2741,46 @@ impl AppState {
 
     pub fn save_list_columns(&self) {
         save_list_columns_to_disk(&self.list_columns);
+    }
+
+    pub fn save_chooser_list_columns(&self) {
+        save_chooser_list_columns_to_disk(&self.chooser_list_columns);
+    }
+
+    pub fn active_list_columns(&self) -> &ListViewColumns {
+        if self.is_independent_chooser() {
+            &self.chooser_list_columns
+        } else {
+            &self.list_columns
+        }
+    }
+
+    pub fn active_list_columns_mut(&mut self) -> &mut ListViewColumns {
+        if self.file_chooser.is_some() {
+            if self.perf_settings.chooser_share_main_settings {
+                self.perf_settings.chooser_share_main_settings = false;
+                self.save_perf_settings();
+            }
+            &mut self.chooser_list_columns
+        } else {
+            &mut self.list_columns
+        }
+    }
+
+    pub fn save_active_list_columns(&self) {
+        if self.file_chooser.is_some() {
+            self.save_chooser_list_columns();
+        } else {
+            self.save_list_columns();
+        }
+    }
+
+    pub fn active_sticky_list_headers(&self) -> bool {
+        if self.is_independent_chooser() {
+            self.perf_settings.chooser_sticky_list_headers
+        } else {
+            self.perf_settings.sticky_list_headers
+        }
     }
 
     pub fn save_preview_settings(&self) {

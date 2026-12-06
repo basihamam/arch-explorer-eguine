@@ -5917,18 +5917,26 @@ mod tests {
         use crate::ui::file_chooser::{format_chooser_titlebar_name, handle_dropped_paths_in_chooser};
         use crate::ui::file_grid::ListTableLayout;
 
-        // 1. Geniş ekrandan kalan büyük kilitli Ad sütunu dar pencerede metadata sütunlarını gizlememeli
+        // 1. Sütun genişlikleri pencere boyutuna göre bozulmamalı ve sütun büyütülünce sola değil sağa uzamalı
         let mut cols = ListViewColumns::default();
         cols.name_col_locked = true;
-        cols.name_col_min_w = 950.0;
-        let layout = ListTableLayout::compute_with_columns(690.0, 38.0, &cols);
-        assert!(layout.name_x_end < 690.0, "Ad sütunu dar alanda ekranı tamamen kaplamamalı: {}", layout.name_x_end);
-        assert_eq!(layout.columns.len(), 4, "Tür, Boyut, İzinler, Değiştirilme sütunları yer almalı");
-        assert!(
-            layout.columns.iter().all(|c| c.x_end <= 690.0),
-            "Tüm sütunlar görünür genişlikte yer almalı: {:?}",
-            layout.columns.iter().map(|c| (&c.key, c.x_start, c.x_end)).collect::<Vec<_>>()
-        );
+        cols.name_col_min_w = 450.0;
+        let layout_narrow = ListTableLayout::compute_with_columns(690.0, 38.0, &cols);
+        let layout_wide = ListTableLayout::compute_with_columns(1400.0, 38.0, &cols);
+        assert!((layout_narrow.name_x_end - (38.0 + 450.0)).abs() < 0.01, "Ad sütunu dar pencerede küçülmemeli");
+        assert!((layout_narrow.columns[0].x_start - layout_wide.columns[0].x_start).abs() < 0.01);
+        assert!((layout_narrow.columns[0].width - layout_wide.columns[0].width).abs() < 0.01);
+        assert!(layout_narrow.total_w > 690.0, "Dar alanda yatay kaydırma alanı açılmalı: {}", layout_narrow.total_w);
+
+        // Sütun büyütülünce x_start sabit kalmalı, x_end ve sonraki sütunlar sağa doğru genişlemeli
+        let old_start = layout_narrow.columns[0].x_start;
+        let old_end = layout_narrow.columns[0].x_end;
+        let old_next_start = layout_narrow.columns[1].x_start;
+        cols.type_w += 65.0;
+        let layout_grown = ListTableLayout::compute_with_columns(690.0, 38.0, &cols);
+        assert!((layout_grown.columns[0].x_start - old_start).abs() < 0.01, "Büyüyen sütun sola doğru uzamamalı");
+        assert!((layout_grown.columns[0].x_end - (old_end + 65.0)).abs() < 0.01, "Büyüyen sütun sağa doğru uzamalı");
+        assert!((layout_grown.columns[1].x_start - (old_next_start + 65.0)).abs() < 0.01);
 
         // 2. SVG rasterizasyonu (rsvg-convert / resvg)
         let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#89b4fa"/><circle cx="60" cy="40" r="24" fill="#1e1e2e"/></svg>"##;
@@ -6019,6 +6027,35 @@ mod tests {
         let (dir_only, dir_sel) = resolve_open_dir_and_select(&tmp_dir.to_string_lossy());
         assert_eq!(dir_only, tmp_dir.to_string_lossy());
         assert_eq!(dir_sel, None);
+
+        // 8. File Chooser bağımsız sütun profili: ana pencereden bağımsız ve pencere genişliğinden etkilenmez
+        st.list_columns.type_w = 188.0;
+        st.chooser_list_columns = ListViewColumns::chooser_default();
+        st.chooser_list_columns.type_w = 132.0;
+        st.perf_settings.chooser_share_main_settings = false;
+        let fc_layout_small = ListTableLayout::compute(580.0, 38.0, &st);
+        let fc_layout_large = ListTableLayout::compute(1280.0, 38.0, &st);
+        assert!((fc_layout_small.columns[0].width - 132.0).abs() < 0.01, "Dosya Seçici sütun genişliği pencere daralsa bile bozulmamalı");
+        assert!((fc_layout_large.columns[0].width - 132.0).abs() < 0.01);
+        st.active_list_columns_mut().size_w = 210.0;
+        assert!((st.chooser_list_columns.size_w - 210.0).abs() < 0.01);
+        assert!((st.list_columns.type_w - 188.0).abs() < 0.01, "Dosya Seçici değişikliği ana pencere sütununu bozmamalı");
+
+        // 9. Dosya Seçici açıkken Settings paneli yalnızca Dosya Seçiciye özel başlık/sekmeler çizer
+        st.panels.open_settings();
+        let fc_ctx = egui::Context::default();
+        let fc_theme = crate::theme::defaults::default_theme();
+        let mut fc_engine = crate::theme::ThemeEngine::init();
+        fc_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tab"), crate::ui::settings::SettingsTab::Keybinds));
+        let mut raw_in = egui::RawInput::default();
+        raw_in.screen_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(860.0, 580.0)));
+        let out = fc_ctx.run(raw_in, |c| {
+            crate::ui::settings::render(c, &fc_theme, &mut st, &mut fc_engine);
+        });
+        assert!(!out.shapes.is_empty());
+        let rendered_tab: Option<crate::ui::settings::SettingsTab> =
+            fc_ctx.data_mut(|d| d.get_temp(egui::Id::new("settings_tab")));
+        assert_eq!(rendered_tab, Some(crate::ui::settings::SettingsTab::Layout), "Keybinds gibi ana sekmeler Dosya Seçicide Görünüm & Sütunlar sekmesine yönlenmeli");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

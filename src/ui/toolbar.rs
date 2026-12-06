@@ -435,15 +435,18 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                                 ui.add_space(3.0);
 
                                 let mut cols_changed = false;
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_created, RichText::new("Oluşturulma (Created)").size(10.0).color(c.text_secondary())).changed();
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_accessed, RichText::new("Son Erişim (Accessed)").size(10.0).color(c.text_secondary())).changed();
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_modified, RichText::new("Değiştirilme (Modified)").size(10.0).color(c.text_secondary())).changed();
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_size, RichText::new("Boyut (Size)").size(10.0).color(c.text_secondary())).changed();
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_type, RichText::new("Tür (Type)").size(10.0).color(c.text_secondary())).changed();
-                                cols_changed |= ui.checkbox(&mut state.list_columns.show_perm, RichText::new("İzinler (Perm)").size(10.0).color(c.text_secondary())).changed();
+                                {
+                                    let cols = state.active_list_columns_mut();
+                                    cols_changed |= ui.checkbox(&mut cols.show_created, RichText::new("Oluşturulma (Created)").size(10.0).color(c.text_secondary())).changed();
+                                    cols_changed |= ui.checkbox(&mut cols.show_accessed, RichText::new("Son Erişim (Accessed)").size(10.0).color(c.text_secondary())).changed();
+                                    cols_changed |= ui.checkbox(&mut cols.show_modified, RichText::new("Değiştirilme (Modified)").size(10.0).color(c.text_secondary())).changed();
+                                    cols_changed |= ui.checkbox(&mut cols.show_size, RichText::new("Boyut (Size)").size(10.0).color(c.text_secondary())).changed();
+                                    cols_changed |= ui.checkbox(&mut cols.show_type, RichText::new("Tür (Type)").size(10.0).color(c.text_secondary())).changed();
+                                    cols_changed |= ui.checkbox(&mut cols.show_perm, RichText::new("İzinler (Perm)").size(10.0).color(c.text_secondary())).changed();
+                                }
 
                                 if cols_changed {
-                                    state.save_list_columns();
+                                    state.save_active_list_columns();
                                 }
                                     }); // ScrollArea::vertical
 
