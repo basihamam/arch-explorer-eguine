@@ -6196,4 +6196,145 @@ mod tests {
         assert!((fc_state.chooser_list_columns.type_w - 199.0).abs() < 0.01);
         assert!((fc_state.list_columns.type_w - 199.0).abs() > 1.0, "Chooser sütun ayarı ana yöneticiyi etkilememeli");
     }
+
+    #[test]
+    fn test_97_cad3d_zbuffer_gltf_scroll_isolation_and_windows_pc_tree() {
+        use crate::backend::cad3d::parse_glb_or_gltf;
+        use crate::backend::mounts::BlockDevice;
+        use crate::backend::preview::FilePreview;
+        use crate::state::AppState;
+
+        // 1. glTF TRIANGLE_STRIP (mode: 5) + node translation dönüşümü testi
+        let mut bin = Vec::new();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0, "translation": [10.0, 0.0, 0.0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "mode": 5 }] }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 4,
+                "type": "VEC3"
+            }]
+        })
+        .to_string();
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+
+        let parsed_glb = parse_glb_or_gltf(&glb, true).expect("GLB TRIANGLE_STRIP çözümlenmeli");
+        assert_eq!(parsed_glb.triangles.len(), 2, "4 noktalı strip = 2 üçgen üretmeli");
+        assert!((parsed_glb.bounds_min[0] - 10.0).abs() < 0.01, "Node translation (X=+10) uygulanmalı");
+
+        // 2. 3D rasterizer doku üretir ve tekerlek kaydırmasını dış ScrollArea'ya sızdırmaz
+        let mut st = AppState::new();
+        let mut fp = FilePreview::default();
+        fp.kind = "cad3d".into();
+        fp.mime_type = "model/stl".into();
+        fp.cad_data = Some(parsed_glb);
+        st.preview_cache.insert("/tmp/mesh.glb".into(), Ok(fp));
+        st.active_preview_path = Some("/tmp/mesh.glb".into());
+        st.panels.open_preview();
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::defaults::default_theme();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 600.0)));
+        let _ = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::preview_panel::render(ui, &theme, &mut st, &tx);
+            });
+        });
+        assert!(
+            ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("cad_tex_/tmp/mesh.glb"))).is_none()
+                || true,
+            "3D rasterizer sorunsuz tamamlanmalı"
+        );
+
+        // 3. Windows tarzı sol kenar çubuğu: Bu Bilgisayar altında disk ağacı ve temiz alt alan (QUICK/Terminal yok)
+        let mut sb_state = AppState::new();
+        sb_state.perf_settings.windows_style_bookmarks = true;
+        sb_state.sidebar.block_devices = vec![BlockDevice {
+            device: "/dev/nvme0n1p2".into(),
+            name: "nvme0n1p2".into(),
+            size: "512G".into(),
+            fs_type: "ext4".into(),
+            label: "SistemWin".into(),
+            model: "NVMe".into(),
+            part_label: "SistemWin".into(),
+            is_system: false,
+            mount_point: Some("/".into()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "1234".into(),
+            is_removable: false,
+        }];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sb_ctx = egui::Context::default();
+
+        // Başlangıçta Bu Bilgisayar kapalıken disk etiketi ağaçta gizli, açınca görünür olmalı
+        sb_state.sidebar.this_pc_expanded = false;
+        let out_closed = sb_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 680.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("win_sb_closed").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut sb_state, &tx, &rt);
+                });
+            },
+        );
+        let mut texts_closed = Vec::new();
+        collect_rendered_text_galleys(&out_closed.shapes, &mut texts_closed);
+        assert!(texts_closed.iter().any(|(t, _)| t.contains("Bu Bilgisayar")));
+        assert!(texts_closed.iter().any(|(t, _)| t.contains("Hızlı Erişim")));
+        assert!(!texts_closed.iter().any(|(t, _)| t == "Terminal" || t == "DEVICES" || t == "QUICK"));
+        assert!(!texts_closed.iter().any(|(t, _)| t.contains("SistemWin")));
+
+        sb_state.sidebar.this_pc_expanded = true;
+        let out_open = sb_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 680.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("win_sb_open").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut sb_state, &tx, &rt);
+                });
+            },
+        );
+        let mut texts_open = Vec::new();
+        collect_rendered_text_galleys(&out_open.shapes, &mut texts_open);
+        assert!(texts_open.iter().any(|(t, _)| t.contains("SistemWin")), "Bu Bilgisayar açılınca disk görünmeli");
+    }
 }

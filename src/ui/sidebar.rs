@@ -51,17 +51,63 @@ pub fn render(
         .show(ui, |ui| {
             ui.add_space(sp.sm);
 
-            // ── Bookmarks / Windows Quick Access ──────────────────────────
+            // ── Bookmarks / Windows Explorer Navigation Pane ──────────────
             let effective_bookmarks: Vec<crate::backend::fs_ops::Bookmark> =
                 if state.file_chooser.is_some() && state.perf_settings.chooser_show_standard_places {
                     crate::backend::fs_ops::merge_bookmarks_with_standard_places(&state.sidebar.bookmarks)
                 } else {
                     state.sidebar.bookmarks.clone()
                 };
-            if t.sidebar.show_bookmarks && !effective_bookmarks.is_empty() {
-                if state.perf_settings.windows_style_bookmarks {
+
+            if state.perf_settings.windows_style_bookmarks {
+                if t.sidebar.show_bookmarks && !effective_bookmarks.is_empty() {
                     render_windows_quick_access(ui, t, state, &effective_bookmarks, tx);
+                }
+
+                if t.sidebar.show_drives {
+                    render_windows_this_pc(ui, t, state, tx);
+                }
+
+                // Windows Explorer alt ağaç öğesi: Çöp Kutusu (yalnızca temiz Windows ağacı, alt QUICK/Terminal kalabalığı yok)
+                let trash_dir = crate::backend::fs_ops::resolve_trash_dir().to_string_lossy().to_string();
+                let is_trash_active = state.nav.current_path == trash_dir;
+                let trash_w = (ui.available_width() - sp.sm * 2.0).max(80.0);
+                let trash_resp = ui.add_sized(
+                    Vec2::new(trash_w + sp.sm, 24.0),
+                    egui::Button::new("").fill(Color32::TRANSPARENT).stroke(Stroke::NONE),
+                );
+                let tr = trash_resp.rect;
+                let tr_bg = if is_trash_active {
+                    Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38)
+                } else if trash_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 165)
                 } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(tr.shrink2(Vec2::new(4.0, 1.0)), Rounding::same(s.radius_sm), tr_bg);
+                ui.painter().text(
+                    Pos2::new(tr.min.x + sp.sm + 16.0, tr.center().y),
+                    Align2::LEFT_CENTER,
+                    icon(t, "trash"),
+                    FontId::new(t.icons.size_sm, FontFamily::Monospace),
+                    if is_trash_active { c.accent() } else { c.text_secondary() },
+                );
+                draw_sidebar_text(
+                    ui,
+                    t,
+                    Pos2::new(tr.min.x + sp.sm + 34.0, tr.center().y),
+                    Align2::LEFT_CENTER,
+                    "Çöp Kutusu",
+                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                    if is_trash_active { c.text_primary() } else { c.text_secondary() },
+                );
+                if trash_resp.clicked() {
+                    state.panels.close_modal_or_canvas();
+                    state.navigate(trash_dir);
+                }
+                ui.add_space(sp.sm);
+            } else {
+                if t.sidebar.show_bookmarks && !effective_bookmarks.is_empty() {
                     ui.horizontal(|ui| {
                         ui.add_space(t.spacing.md);
                         ui.label(
@@ -84,120 +130,120 @@ pub fn render(
 
                     ui.add_space(sp.md);
                 }
-            }
 
-            // ── Devices ───────────────────────────────────────────────────
-            if t.sidebar.show_drives {
-                let all_devices = crate::backend::mounts::filter_and_sort_block_devices(
-                    &state.sidebar.block_devices,
-                    state.perf_settings.show_system_disks,
-                    state.perf_settings.show_all_disks,
-                );
-                ui.horizontal(|ui| {
-                    ui.add_space(t.spacing.md);
-                    ui.label(
-                        RichText::new("DEVICES")
-                            .color(c.text_hint())
-                            .size(t.typography.size_xs)
-                            .strong()
+                // ── Devices ───────────────────────────────────────────────────
+                if t.sidebar.show_drives {
+                    let all_devices = crate::backend::mounts::filter_and_sort_block_devices(
+                        &state.sidebar.block_devices,
+                        state.perf_settings.show_system_disks,
+                        state.perf_settings.show_all_disks,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_dev_open = state.panels.active == crate::state::ActivePanel::DevicesView;
-                        let icon_color = if is_dev_open { c.accent() } else { c.text_hint() };
-                        if ui.add(egui::Button::new(RichText::new("◉").color(icon_color).size(12.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                            state.open_devices_page();
-                        }
+                    ui.horizontal(|ui| {
+                        ui.add_space(t.spacing.md);
+                        ui.label(
+                            RichText::new("DEVICES")
+                                .color(c.text_hint())
+                                .size(t.typography.size_xs)
+                                .strong()
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_dev_open = state.panels.active == crate::state::ActivePanel::DevicesView;
+                            let icon_color = if is_dev_open { c.accent() } else { c.text_hint() };
+                            if ui.add(egui::Button::new(RichText::new("◉").color(icon_color).size(12.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                                state.open_devices_page();
+                            }
+                        });
                     });
-                });
+                    ui.add_space(sp.xs);
+
+                    // Devices View shortcut entry ("Bu Bilgisayar")
+                    let is_dev_active = state.panels.active == crate::state::ActivePanel::DevicesView;
+                    let resp = sidebar_row(ui, t, is_dev_active);
+                    let rect = resp.rect;
+                    ui.painter().text(
+                        rect.min + Vec2::new(sp.md + 2.0, rect.height() / 2.0),
+                        Align2::LEFT_CENTER,
+                        "◉",
+                        FontId::new(t.icons.size_sm, FontFamily::Monospace),
+                        if is_dev_active { c.accent() } else { c.text_secondary() },
+                    );
+                    ui.painter().text(
+                        rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
+                        Align2::LEFT_CENTER,
+                        "Devices",
+                        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+                        if is_dev_active { c.text_primary() } else { c.text_secondary() },
+                    );
+                    if resp.clicked() {
+                        state.open_devices_page();
+                    }
+
+                    ui.add_space(2.0);
+
+                    let visible_devices: Vec<_> = if state.sidebar.devices_expanded || all_devices.len() <= 5 {
+                        all_devices.clone()
+                    } else {
+                        all_devices.iter().take(5).cloned().collect()
+                    };
+
+                    // ADB Android Cihazları
+                    let adb_devs = state.sidebar.adb_devices.clone();
+                    for adb_dev in &adb_devs {
+                        adb_sidebar_item(ui, t, state, adb_dev);
+                    }
+
+                    let active_mount_dev = active_mount_device_for_path(&all_devices, &state.nav.current_path);
+
+                    for dev in &visible_devices {
+                        let is_active = active_mount_dev.as_deref() == Some(dev.device.as_str());
+                        device_sidebar_item(ui, t, state, dev, is_active, tx);
+                    }
+
+                    if all_devices.len() > 5 {
+                        let text = if state.sidebar.devices_expanded {
+                            "▲ Daha az".to_string()
+                        } else {
+                            format!("▼ +{} daha", all_devices.len() - 5)
+                        };
+                        let expand_btn = ui.add_sized(
+                            Vec2::new(ui.available_width() - t.spacing.sm * 2.0, 20.0),
+                            egui::Button::new(RichText::new(text).color(c.text_hint()).size(10.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        );
+                        if expand_btn.clicked() {
+                            state.sidebar.devices_expanded = !state.sidebar.devices_expanded;
+                        }
+                    }
+
+                    ui.add_space(sp.md);
+                }
+
+                // ── Quick Actions ─────────────────────────────────────────────
+                section_header(ui, t, "QUICK");
                 ui.add_space(sp.xs);
 
-                // Devices View shortcut entry ("Bu Bilgisayar")
-                let is_dev_active = state.panels.active == crate::state::ActivePanel::DevicesView;
-                let resp = sidebar_row(ui, t, is_dev_active);
-                let rect = resp.rect;
-                ui.painter().text(
-                    rect.min + Vec2::new(sp.md + 2.0, rect.height() / 2.0),
-                    Align2::LEFT_CENTER,
-                    "◉",
-                    FontId::new(t.icons.size_sm, FontFamily::Monospace),
-                    if is_dev_active { c.accent() } else { c.text_secondary() },
-                );
-                ui.painter().text(
-                    rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
-                    Align2::LEFT_CENTER,
-                    "Devices",
-                    FontId::new(t.typography.size_sm, FontFamily::Proportional),
-                    if is_dev_active { c.text_primary() } else { c.text_secondary() },
-                );
-                if resp.clicked() {
-                    state.open_devices_page();
-                }
-
-                ui.add_space(2.0);
-
-                let visible_devices: Vec<_> = if state.sidebar.devices_expanded || all_devices.len() <= 5 {
-                    all_devices.clone()
-                } else {
-                    all_devices.iter().take(5).cloned().collect()
-                };
-
-                // ADB Android Cihazları
-                let adb_devs = state.sidebar.adb_devices.clone();
-                for adb_dev in &adb_devs {
-                    adb_sidebar_item(ui, t, state, adb_dev);
-                }
-
-                let active_mount_dev = active_mount_device_for_path(&all_devices, &state.nav.current_path);
-
-                for dev in &visible_devices {
-                    let is_active = active_mount_dev.as_deref() == Some(dev.device.as_str());
-                    device_sidebar_item(ui, t, state, dev, is_active, tx);
-                }
-
-                if all_devices.len() > 5 {
-                    let text = if state.sidebar.devices_expanded {
-                        "▲ Daha az".to_string()
-                    } else {
-                        format!("▼ +{} daha", all_devices.len() - 5)
-                    };
-                    let expand_btn = ui.add_sized(
-                        Vec2::new(ui.available_width() - t.spacing.sm * 2.0, 20.0),
-                        egui::Button::new(RichText::new(text).color(c.text_hint()).size(10.0))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                    );
-                    if expand_btn.clicked() {
-                        state.sidebar.devices_expanded = !state.sidebar.devices_expanded;
+                quick_item(ui, t, state, icon(t, "drive"), "Devices", None, |s| {
+                    s.open_devices_page();
+                });
+                quick_item(ui, t, state, icon(t, "disk"), "Depolama & Temizlik", None, |s| {
+                    s.open_storage_page(None);
+                });
+                let home_dir = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
+                quick_item(ui, t, state, icon(t, "home"), "Home", home_dir.clone(), move |s| {
+                    if let Some(h) = home_dir {
+                        s.navigate(h);
                     }
-                }
-
-                ui.add_space(sp.md);
+                });
+                let trash_dir = crate::backend::fs_ops::resolve_trash_dir().to_string_lossy().to_string();
+                quick_item(ui, t, state, icon(t, "trash"), "Trash", Some(trash_dir.clone()), move |s| {
+                    s.navigate(trash_dir);
+                });
+                quick_item(ui, t, state, icon(t, "terminal"), "Terminal", None, |s| {
+                    let cur = s.active_context_path();
+                    s.toggle_terminal(Some(cur));
+                });
             }
-
-            // ── Quick Actions ─────────────────────────────────────────────
-            section_header(ui, t, "QUICK");
-            ui.add_space(sp.xs);
-
-            quick_item(ui, t, state, icon(t, "drive"), "Devices", None, |s| {
-                s.open_devices_page();
-            });
-            quick_item(ui, t, state, icon(t, "disk"), "Depolama & Temizlik", None, |s| {
-                s.open_storage_page(None);
-            });
-            let home_dir = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
-            quick_item(ui, t, state, icon(t, "home"), "Home", home_dir.clone(), move |s| {
-                if let Some(h) = home_dir {
-                    s.navigate(h);
-                }
-            });
-            let trash_dir = crate::backend::fs_ops::resolve_trash_dir().to_string_lossy().to_string();
-            quick_item(ui, t, state, icon(t, "trash"), "Trash", Some(trash_dir.clone()), move |s| {
-                s.navigate(trash_dir);
-            });
-            quick_item(ui, t, state, icon(t, "terminal"), "Terminal", None, |s| {
-                let cur = s.active_context_path();
-                s.toggle_terminal(Some(cur));
-            });
 
             // ── Etiketler & Yıldızlılar (SCSS/Lua `show-tags` veya kayıtlı etiket varsa) ─
             if t.sidebar.show_tags || crate::backend::file_tags::has_any_tags() {
@@ -744,6 +790,378 @@ fn render_windows_quick_access(
                         state.navigate(sub.path.clone());
                     }
                     attach_bookmark_dnd_and_menu(ui, &sub_resp, t, state, &sub.path, &sub.name, s_drag, false, tx);
+                }
+            }
+        }
+    }
+
+    ui.add_space(sp.sm);
+}
+
+/// Windows "Bu Bilgisayar" için net monitör + ayak vektör simgesi çizer (fonta bağlı değildir).
+fn draw_pc_monitor_icon(painter: &egui::Painter, center: Pos2, accent: Color32, frame_col: Color32) {
+    let screen_rect = Rect::from_center_size(Pos2::new(center.x, center.y - 1.5), Vec2::new(13.0, 9.0));
+    painter.rect_filled(screen_rect, Rounding::same(1.5), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175));
+    painter.rect_stroke(screen_rect, Rounding::same(1.5), Stroke::new(1.2_f32, frame_col));
+    // Parlak ekran vurgusu
+    painter.line_segment(
+        [Pos2::new(screen_rect.min.x + 2.5, screen_rect.min.y + 2.5), Pos2::new(screen_rect.max.x - 3.5, screen_rect.min.y + 2.5)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+    );
+    // Ayak ve taban
+    painter.line_segment(
+        [Pos2::new(center.x, screen_rect.max.y), Pos2::new(center.x, screen_rect.max.y + 2.5)],
+        Stroke::new(1.5_f32, frame_col),
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - 4.0, screen_rect.max.y + 2.5), Pos2::new(center.x + 4.0, screen_rect.max.y + 2.5)],
+        Stroke::new(1.4_f32, frame_col),
+    );
+}
+
+/// Windows Gezgini sol gezinti bölmesindeki "Bu Bilgisayar" ağacı:
+/// Bilgisayar simgesine tıklayınca diskler altında açılır/kapanır ve doğrudan seçilebilir.
+fn render_windows_this_pc(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    tx: &Sender<BackendMsg>,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    let all_devices = crate::backend::mounts::filter_and_sort_block_devices(
+        &state.sidebar.block_devices,
+        state.perf_settings.show_system_disks,
+        state.perf_settings.show_all_disks,
+    );
+    let adb_devs = state.sidebar.adb_devices.clone();
+
+    let header_w = (ui.available_width() - sp.sm * 2.0).max(80.0);
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(header_w + sp.sm, 26.0), Sense::click());
+    let view_btn_rect = Rect::from_center_size(Pos2::new(hdr_rect.right() - 12.0, hdr_rect.center().y), Vec2::new(20.0, 20.0));
+    let ptr = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
+    let view_btn_hov = ptr.map_or(false, |p| view_btn_rect.contains(p));
+    let is_dev_page_active = state.panels.active == crate::state::ActivePanel::DevicesView;
+
+    let hdr_bg = if is_dev_page_active {
+        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 34)
+    } else if hdr_resp.hovered() && !view_btn_hov {
+        Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 155)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(hdr_rect.shrink2(Vec2::new(4.0, 1.0)), Rounding::same(s.radius_sm), hdr_bg);
+
+    let chevron_center = Pos2::new(hdr_rect.min.x + sp.sm + 4.0, hdr_rect.center().y);
+    draw_tree_chevron(
+        ui.painter(),
+        chevron_center,
+        state.sidebar.this_pc_expanded,
+        if state.sidebar.this_pc_expanded { c.accent() } else { c.text_hint() },
+    );
+
+    let pc_icon_center = Pos2::new(hdr_rect.min.x + sp.sm + 20.0, hdr_rect.center().y);
+    draw_pc_monitor_icon(
+        ui.painter(),
+        pc_icon_center,
+        c.accent(),
+        if state.sidebar.this_pc_expanded || is_dev_page_active { c.text_primary() } else { c.text_secondary() },
+    );
+
+    draw_sidebar_text(
+        ui,
+        t,
+        Pos2::new(hdr_rect.min.x + sp.sm + 34.0, hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Bu Bilgisayar",
+        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+        if state.sidebar.this_pc_expanded || is_dev_page_active { c.text_primary() } else { c.text_secondary() },
+    );
+
+    if view_btn_hov {
+        ui.painter().rect_filled(
+            view_btn_rect,
+            Rounding::same(3.0),
+            Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 200),
+        );
+    }
+    ui.painter().text(
+        view_btn_rect.center(),
+        Align2::CENTER_CENTER,
+        "◫",
+        FontId::new(11.5, FontFamily::Proportional),
+        if view_btn_hov || is_dev_page_active { c.accent() } else { c.text_hint() },
+    );
+
+    let hdr_resp = hdr_resp.on_hover_text("Tıkla: Diskleri aç/kapat · Çift tık / ◫: Tüm Diskler Görünümü");
+    if hdr_resp.double_clicked() {
+        state.sidebar.this_pc_expanded = true;
+        state.open_devices_page();
+    } else if hdr_resp.clicked() {
+        if view_btn_hov {
+            state.sidebar.this_pc_expanded = true;
+            state.open_devices_page();
+        } else {
+            state.sidebar.this_pc_expanded = !state.sidebar.this_pc_expanded;
+        }
+    }
+
+    hdr_resp.context_menu(|ui| {
+        if ui.button(format!("{} Tüm Sürücüler Sayfası", icon(t, "drive"))).clicked() {
+            state.sidebar.this_pc_expanded = true;
+            state.open_devices_page();
+            ui.close_menu();
+        }
+        if ui.button(format!("{} Depolama & Temizlik", icon(t, "disk"))).clicked() {
+            state.open_storage_page(None);
+            ui.close_menu();
+        }
+        if ui.button(format!("{} Diskleri Yenile", icon(t, "refresh"))).clicked() {
+            let tx2 = tx.clone();
+            std::thread::spawn(move || {
+                let devs = crate::backend::mounts::list_block_devices();
+                tx2.send(BackendMsg::BlockDevicesLoaded(devs)).ok();
+            });
+            ui.close_menu();
+        }
+    });
+
+    if state.sidebar.this_pc_expanded {
+        ui.add_space(2.0);
+        let guide_x = chevron_center.x;
+        let row_w = ui.available_width();
+        let active_mount_dev = active_mount_device_for_path(&all_devices, &state.nav.current_path);
+
+        for adb_dev in &adb_devs {
+            let adb_rect_before = ui.cursor().min;
+            adb_sidebar_item(ui, t, state, adb_dev);
+            let adb_rect_after = ui.cursor().min;
+            ui.painter().vline(guide_x, adb_rect_before.y..=adb_rect_after.y, Stroke::new(1.0_f32, c.border()));
+        }
+
+        for dev in &all_devices {
+            let is_active = active_mount_dev.as_deref() == Some(dev.device.as_str());
+            let can_expand = dev.is_mounted && dev.mount_point.is_some();
+            let mp_key = dev.mount_point.clone().unwrap_or_default();
+            let is_sub_expanded = can_expand && state.sidebar.expanded_tree_dirs.contains(&mp_key);
+
+            let drive_info = dev.mount_point.as_ref().and_then(|mp| {
+                state.sidebar.drives.iter().find(|d| &d.mount_point == mp)
+            });
+            let has_usage = drive_info.map(|d| d.total > 0).unwrap_or(false);
+            let h = if has_usage { 32.0_f32 } else { 25.0_f32 };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, h), Sense::click());
+
+            ui.painter().vline(guide_x, rect.top()..=rect.bottom(), Stroke::new(1.0_f32, c.border()));
+            ui.painter().hline(guide_x..=(guide_x + 6.0), rect.center().y, Stroke::new(1.0_f32, c.border()));
+
+            let sub_chev_rect = Rect::from_min_size(Pos2::new(guide_x + 5.0, rect.min.y), Vec2::new(14.0, rect.height()));
+            let p_pos = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
+            let sub_chev_hov = can_expand && p_pos.map_or(false, |p| sub_chev_rect.contains(p));
+            let pointer_over = p_pos.map_or(false, |p| rect.contains(p));
+            let is_drag_over = dev.is_mounted && state.drag.dragging && pointer_over;
+
+            let row_bg_rect = Rect::from_min_max(Pos2::new(guide_x + 6.0, rect.top() + 0.5), Pos2::new(rect.right() - 4.0, rect.bottom() - 0.5));
+            let bg = if is_active {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 38)
+            } else if is_drag_over {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 52)
+            } else if resp.hovered() {
+                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 185)
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(row_bg_rect, Rounding::same(s.radius_sm), bg);
+            if is_active {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(Pos2::new(row_bg_rect.min.x + 1.0, rect.center().y - 7.0), Vec2::new(2.5, 14.0)),
+                    Rounding::same(1.0),
+                    c.accent(),
+                );
+            }
+            if is_drag_over {
+                ui.painter().rect_stroke(row_bg_rect, Rounding::same(s.radius_sm), Stroke::new(1.4_f32, c.accent()));
+            }
+
+            if can_expand {
+                draw_tree_chevron(
+                    ui.painter(),
+                    sub_chev_rect.center(),
+                    is_sub_expanded,
+                    if sub_chev_hov || is_active { c.accent() } else { c.text_hint() },
+                );
+            }
+
+            let is_ntfs = dev.is_windows || dev.fs_type.to_lowercase().contains("ntfs");
+            let d_icon = if dev.is_removable {
+                icon(t, "usb")
+            } else if is_ntfs {
+                icon(t, "ntfs")
+            } else if dev.mount_point.as_deref() == Some("/") {
+                icon(t, "server")
+            } else if dev.is_mounted {
+                icon(t, "drive")
+            } else {
+                icon(t, "disk")
+            };
+            let d_icon_col = if dev.is_mounted {
+                if is_active { c.accent() } else { c.text_secondary() }
+            } else {
+                c.text_hint()
+            };
+            ui.painter().text(
+                Pos2::new(sub_chev_rect.right() + 2.0, rect.min.y + 12.0),
+                Align2::LEFT_CENTER,
+                d_icon,
+                FontId::new(t.icons.size_sm, FontFamily::Monospace),
+                d_icon_col,
+            );
+
+            let label_max_x = if dev.is_user_unmountable() { rect.right() - 28.0 } else { rect.right() - 8.0 };
+            let name_txt = dev.friendly_name();
+            draw_sidebar_text(
+                ui,
+                t,
+                Pos2::new(sub_chev_rect.right() + 20.0, rect.min.y + 12.0),
+                Align2::LEFT_CENTER,
+                &name_txt,
+                FontId::new((t.typography.size_sm * 0.94).max(10.5), FontFamily::Proportional),
+                if is_active { c.text_primary() } else if dev.is_mounted { c.text_secondary() } else { c.text_hint() },
+            );
+
+            // Sağda kompakt kapasite ve Windows mavi/kırmızı doluluk çubuğu
+            if let Some(d) = drive_info {
+                if d.total > 0 {
+                    let frac = (d.used as f32 / d.total as f32).clamp(0.0, 1.0);
+                    let bar_left = sub_chev_rect.right() + 20.0;
+                    let bar_right = (label_max_x - 44.0).max(bar_left + 30.0);
+                    let bar_y = rect.min.y + 24.0;
+                    let bar_rect = Rect::from_min_max(Pos2::new(bar_left, bar_y - 2.0), Pos2::new(bar_right, bar_y + 2.0));
+                    ui.painter().rect_filled(bar_rect, Rounding::same(2.0), c.bg_crust());
+                    let fill_col = if frac >= 0.90 {
+                        c.danger()
+                    } else {
+                        Color32::from_rgb(38, 160, 218) // Windows Explorer klasik mavi disk çubuğu
+                    };
+                    let fill_w = (bar_rect.width() * frac).min(bar_rect.width());
+                    if fill_w > 0.0 {
+                        ui.painter().rect_filled(Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0)), Rounding::same(2.0), fill_col);
+                    }
+                    ui.painter().text(
+                        Pos2::new(label_max_x, bar_y),
+                        Align2::RIGHT_CENTER,
+                        &dev.pretty_size(),
+                        FontId::new(8.5, FontFamily::Proportional),
+                        c.text_hint(),
+                    );
+                }
+            } else if !dev.pretty_size().is_empty() {
+                ui.painter().text(
+                    Pos2::new(label_max_x, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    &dev.pretty_size(),
+                    FontId::new(8.5, FontFamily::Proportional),
+                    c.text_hint(),
+                );
+            }
+
+            if dev.is_user_unmountable() {
+                let eject_rect = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.min.y + 12.0), Vec2::splat(18.0));
+                let eject_resp = ui.interact(eject_rect, ui.id().with(format!("win_eject_{}", dev.device)), Sense::click())
+                    .on_hover_text("Sürücüyü Çıkar / Unmount");
+                let e_col = if eject_resp.hovered() { c.warning() } else { c.text_hint() };
+                ui.painter().text(eject_rect.center(), Align2::CENTER_CENTER, "⏏", FontId::new(11.0, FontFamily::Proportional), e_col);
+                if eject_resp.clicked() {
+                    spawn_unmount_device(dev.device.clone(), tx);
+                }
+            }
+
+            let tip = match &dev.mount_point {
+                Some(mp) => format!("{}\n{} · {} · {}", dev.friendly_name(), dev.device, dev.pretty_size(), mp),
+                None => format!("{}\n{} · {} (Bağlamak için tıkla)", dev.friendly_name(), dev.device, dev.pretty_size()),
+            };
+            let resp = resp.on_hover_text(tip);
+            if resp.clicked() {
+                if sub_chev_hov && can_expand {
+                    if is_sub_expanded {
+                        state.sidebar.expanded_tree_dirs.remove(&mp_key);
+                    } else {
+                        state.sidebar.expanded_tree_dirs.insert(mp_key.clone());
+                        state.sidebar.tree_children_cache.remove(&mp_key);
+                    }
+                } else if dev.is_mounted {
+                    if let Some(ref mp) = dev.mount_point {
+                        state.panels.close_modal_or_canvas();
+                        state.navigate(mp.clone());
+                    }
+                } else {
+                    trigger_direct_mount_and_open(state, dev, tx);
+                }
+            }
+            resp.context_menu(|ui| {
+                render_disk_context_menu(ui, t, state, dev, tx);
+            });
+
+            if dev.is_mounted && state.drag.dragging && pointer_over {
+                if let Some(ref mp) = dev.mount_point {
+                    state.drag.target_dir = Some(mp.clone());
+                }
+                if ui.input(|i| i.pointer.any_released()) {
+                    if let Some(ref mp) = dev.mount_point {
+                        let dest = mp.clone();
+                        let sources = state.drag.sources.clone();
+                        let copy = state.drag.copy_mode;
+                        state.drag.cancel();
+                        state.start_transfer_drag(sources, dest, copy);
+                    }
+                }
+            }
+
+            // Bağlı diskin alt klasörleri ağaç görünümüyle açılmışsa çiz
+            if is_sub_expanded {
+                let subdirs = load_cached_quick_subdirs(state, &mp_key);
+                let sub_guide_x = sub_chev_rect.center().x;
+                for sub in subdirs {
+                    let sub_resp = ui.add_sized(
+                        Vec2::new(row_w, 21.0),
+                        egui::Button::new("").fill(Color32::TRANSPARENT).stroke(Stroke::NONE),
+                    );
+                    let sr = sub_resp.rect;
+                    ui.painter().vline(guide_x, sr.top()..=sr.bottom(), Stroke::new(1.0_f32, c.border()));
+                    ui.painter().vline(sub_guide_x, sr.top()..=sr.bottom(), Stroke::new(1.0_f32, c.border()));
+                    let s_active = state.nav.current_path == sub.path;
+                    let c_rect = Rect::from_min_max(Pos2::new(sub_guide_x + 6.0, sr.top() + 0.5), Pos2::new(sr.right() - 4.0, sr.bottom() - 0.5));
+                    let s_bg = if s_active {
+                        Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 34)
+                    } else if sub_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 165)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(c_rect, Rounding::same(s.radius_sm), s_bg);
+                    ui.painter().text(
+                        Pos2::new(sub_guide_x + 12.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        icon(t, "folder"),
+                        FontId::new((t.icons.size_sm * 0.88).max(10.0), FontFamily::Monospace),
+                        if s_active { c.accent() } else { c.text_hint() },
+                    );
+                    draw_sidebar_text(
+                        ui,
+                        t,
+                        Pos2::new(sub_guide_x + 28.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        &sub.name,
+                        FontId::new((t.typography.size_sm * 0.92).max(10.0), FontFamily::Proportional),
+                        if s_active { c.text_primary() } else { c.text_secondary() },
+                    );
+                    if sub_resp.clicked() {
+                        state.panels.close_modal_or_canvas();
+                        state.navigate(sub.path.clone());
+                    }
+                    attach_bookmark_dnd_and_menu(ui, &sub_resp, t, state, &sub.path, &sub.name, false, false, tx);
                 }
             }
         }

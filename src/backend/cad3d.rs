@@ -8,9 +8,9 @@ use std::io::{BufRead, Cursor, Read};
 use std::process::{Command, Stdio};
 
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_VIEW_TRIS: usize = 4500;
-const MAX_VIEW_SEGS: usize = 6500;
-const MAX_VIEW_PTS: usize = 5000;
+const MAX_VIEW_TRIS: usize = 24000;
+const MAX_VIEW_SEGS: usize = 8000;
+const MAX_VIEW_PTS: usize = 6000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CadPreviewData {
@@ -143,8 +143,35 @@ fn subsample_vec<T: Clone>(items: Vec<T>, max_len: usize) -> Vec<T> {
     out
 }
 
+#[inline]
+fn is_sane_point(p: [f32; 3]) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && p[2].is_finite()
+        && p[0].abs() <= 1e12
+        && p[1].abs() <= 1e12
+        && p[2].abs() <= 1e12
+}
+
+#[inline]
+fn is_valid_triangle(tri: &[[f32; 3]; 3]) -> bool {
+    if !is_sane_point(tri[0]) || !is_sane_point(tri[1]) || !is_sane_point(tri[2]) {
+        return false;
+    }
+    let ux = tri[1][0] - tri[0][0];
+    let uy = tri[1][1] - tri[0][1];
+    let uz = tri[1][2] - tri[0][2];
+    let vx = tri[2][0] - tri[0][0];
+    let vy = tri[2][1] - tri[0][1];
+    let vz = tri[2][2] - tri[0][2];
+    let cx = uy * vz - uz * vy;
+    let cy = uz * vx - ux * vz;
+    let cz = ux * vy - uy * vx;
+    (cx * cx + cy * cy + cz * cz) > 1e-18
+}
+
 fn update_bounds(min_b: &mut [f32; 3], max_b: &mut [f32; 3], any: &mut bool, p: [f32; 3]) {
-    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+    if !is_sane_point(p) {
         return;
     }
     if !*any {
@@ -202,30 +229,37 @@ fn normalize_geometry(
     let mut max_b = [0.0f32; 3];
     let mut any = false;
 
-    for tri in &raw_tris {
+    let clean_tris: Vec<[[f32; 3]; 3]> = raw_tris.into_iter().filter(is_valid_triangle).collect();
+    let clean_segs: Vec<([f32; 3], [f32; 3], [u8; 3])> = raw_segs
+        .into_iter()
+        .filter(|(a, b, _)| is_sane_point(*a) && is_sane_point(*b))
+        .collect();
+    let clean_pts: Vec<[f32; 3]> = raw_pts.into_iter().filter(|p| is_sane_point(*p)).collect();
+
+    for tri in &clean_tris {
         for v in tri {
             update_bounds(&mut min_b, &mut max_b, &mut any, *v);
         }
     }
-    for (a, b, _) in &raw_segs {
+    for (a, b, _) in &clean_segs {
         update_bounds(&mut min_b, &mut max_b, &mut any, *a);
         update_bounds(&mut min_b, &mut max_b, &mut any, *b);
     }
-    for p in &raw_pts {
+    for p in &clean_pts {
         update_bounds(&mut min_b, &mut max_b, &mut any, *p);
     }
 
     let (center, scale) = compute_norm_params(min_b, max_b, any);
 
-    let tris = subsample_vec(raw_tris, MAX_VIEW_TRIS)
+    let tris = subsample_vec(clean_tris, MAX_VIEW_TRIS)
         .into_iter()
         .map(|tri| [norm_pt(tri[0], center, scale), norm_pt(tri[1], center, scale), norm_pt(tri[2], center, scale)])
         .collect();
-    let segs = subsample_vec(raw_segs, MAX_VIEW_SEGS)
+    let segs = subsample_vec(clean_segs, MAX_VIEW_SEGS)
         .into_iter()
         .map(|(a, b, col)| (norm_pt(a, center, scale), norm_pt(b, center, scale), col))
         .collect();
-    let pts = subsample_vec(raw_pts, MAX_VIEW_PTS)
+    let pts = subsample_vec(clean_pts, MAX_VIEW_PTS)
         .into_iter()
         .map(|p| norm_pt(p, center, scale))
         .collect();
@@ -652,11 +686,61 @@ pub fn parse_glb_or_gltf(bytes: &[u8], is_glb: bool) -> Option<CadPreviewData> {
     let mut total_faces = 0usize;
     let mut tris: Vec<[[f32; 3]; 3]> = Vec::new();
     let mut fallback_segs: Vec<([f32; 3], [f32; 3], [u8; 3])> = Vec::new();
+    let mut pts_out: Vec<[f32; 3]> = Vec::new();
+
+    // Node dünya dönüşümlerini hesapla (çok parçalı GLB/glTF modellerin merkezde üst üste binmesini önler)
+    let mut mesh_instances: Vec<(usize, [f32; 16])> = Vec::new();
+    if let Some(node_arr) = nodes {
+        let mut roots: Vec<usize> = Vec::new();
+        if let Some(scenes) = json_val.get("scenes").and_then(|v| v.as_array()) {
+            let def_scene = json_val.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if let Some(sc) = scenes.get(def_scene) {
+                if let Some(rn) = sc.get("nodes").and_then(|v| v.as_array()) {
+                    for v in rn {
+                        if let Some(idx) = v.as_u64() {
+                            roots.push(idx as usize);
+                        }
+                    }
+                }
+            }
+        }
+        if roots.is_empty() && !node_arr.is_empty() {
+            let mut has_parent = vec![false; node_arr.len()];
+            for n in node_arr {
+                if let Some(ch) = n.get("children").and_then(|v| v.as_array()) {
+                    for c in ch {
+                        if let Some(ci) = c.as_u64() {
+                            if (ci as usize) < has_parent.len() {
+                                has_parent[ci as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (idx, hp) in has_parent.into_iter().enumerate() {
+                if !hp {
+                    roots.push(idx);
+                }
+            }
+        }
+        for r_idx in roots {
+            collect_gltf_node_instances(node_arr, r_idx, mat4_identity(), &mut mesh_instances, 0);
+        }
+    }
+    if mesh_instances.is_empty() {
+        if let Some(mesh_arr) = meshes {
+            for idx in 0..mesh_arr.len() {
+                mesh_instances.push((idx, mat4_identity()));
+            }
+        }
+    }
 
     if let Some(mesh_arr) = meshes {
-        for m in mesh_arr {
+        for (mesh_idx, world_mat) in mesh_instances {
+            let Some(m) = mesh_arr.get(mesh_idx) else { continue };
             if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
                 for prim in prims {
+                    let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
                     let pos_idx = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()).map(|u| u as usize);
                     let idx_acc = prim.get("indices").and_then(|v| v.as_u64()).map(|u| u as usize);
 
@@ -670,33 +754,97 @@ pub fn parse_glb_or_gltf(bytes: &[u8], is_glb: bool) -> Option<CadPreviewData> {
                                 .and_then(|a| a.get("count"))
                                 .and_then(|c| c.as_u64())
                                 .unwrap_or(0) as usize;
-                            total_faces += if i_cnt > 0 { i_cnt / 3 } else { v_cnt / 3 };
+                            let count_src = if i_cnt > 0 { i_cnt } else { v_cnt };
+                            let face_est = match mode {
+                                4 => count_src / 3,
+                                5 | 6 => count_src.saturating_sub(2),
+                                _ => 0,
+                            };
+                            total_faces += face_est;
 
-                            // GLB binary buffer içinden VEC3 f32 pozisyonları ve üçgenleri oku
+                            // GLB binary buffer içinden VEC3 f32 pozisyonları ve gerçek primitive modunu oku
                             let mut extracted_mesh = false;
                             if let (Some(bin), Some(bvs)) = (bin_slice, buffer_views) {
-                                if let Some(positions) = read_gltf_vec3_positions(pos_acc, bvs, bin) {
-                                    if let Some(ii) = idx_acc {
+                                if let Some(mut positions) = read_gltf_vec3_positions(pos_acc, bvs, bin) {
+                                    for p in &mut positions {
+                                        *p = mat4_transform_point(&world_mat, *p);
+                                    }
+                                    let seq: Vec<usize> = if let Some(ii) = idx_acc {
                                         if let Some(ind_acc) = accs.get(ii) {
-                                            if let Some(indices) = read_gltf_indices(ind_acc, bvs, bin) {
-                                                for chunk in indices.chunks_exact(3) {
-                                                    if chunk[0] < positions.len()
-                                                        && chunk[1] < positions.len()
-                                                        && chunk[2] < positions.len()
-                                                    {
-                                                        tris.push([
-                                                            positions[chunk[0]],
-                                                            positions[chunk[1]],
-                                                            positions[chunk[2]],
-                                                        ]);
+                                            read_gltf_indices(ind_acc, bvs, bin).unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    } else {
+                                        (0..positions.len()).collect()
+                                    };
+
+                                    if !seq.is_empty() {
+                                        match mode {
+                                            4 => {
+                                                // TRIANGLES
+                                                for ch in seq.chunks_exact(3) {
+                                                    if ch[0] < positions.len() && ch[1] < positions.len() && ch[2] < positions.len() {
+                                                        tris.push([positions[ch[0]], positions[ch[1]], positions[ch[2]]]);
                                                     }
                                                 }
-                                                extracted_mesh = true;
                                             }
-                                        }
-                                    } else if positions.len() >= 3 {
-                                        for chunk in positions.chunks_exact(3) {
-                                            tris.push([chunk[0], chunk[1], chunk[2]]);
+                                            5 => {
+                                                // TRIANGLE_STRIP
+                                                for w_idx in 0..seq.len().saturating_sub(2) {
+                                                    let (a, b, c) = if w_idx % 2 == 0 {
+                                                        (seq[w_idx], seq[w_idx + 1], seq[w_idx + 2])
+                                                    } else {
+                                                        (seq[w_idx + 1], seq[w_idx], seq[w_idx + 2])
+                                                    };
+                                                    if a < positions.len() && b < positions.len() && c < positions.len() && a != b && b != c && a != c {
+                                                        tris.push([positions[a], positions[b], positions[c]]);
+                                                    }
+                                                }
+                                            }
+                                            6 => {
+                                                // TRIANGLE_FAN
+                                                let a = seq[0];
+                                                if a < positions.len() {
+                                                    for i in 1..seq.len().saturating_sub(1) {
+                                                        let (b, c) = (seq[i], seq[i + 1]);
+                                                        if b < positions.len() && c < positions.len() {
+                                                            tris.push([positions[a], positions[b], positions[c]]);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            1 => {
+                                                // LINES
+                                                for ch in seq.chunks_exact(2) {
+                                                    if ch[0] < positions.len() && ch[1] < positions.len() {
+                                                        fallback_segs.push((positions[ch[0]], positions[ch[1]], [137, 180, 250]));
+                                                    }
+                                                }
+                                            }
+                                            2 | 3 => {
+                                                // LINE_LOOP / LINE_STRIP
+                                                for w in seq.windows(2) {
+                                                    if w[0] < positions.len() && w[1] < positions.len() {
+                                                        fallback_segs.push((positions[w[0]], positions[w[1]], [137, 180, 250]));
+                                                    }
+                                                }
+                                                if mode == 2 && seq.len() >= 3 {
+                                                    let (last, first) = (seq[seq.len() - 1], seq[0]);
+                                                    if last < positions.len() && first < positions.len() {
+                                                        fallback_segs.push((positions[last], positions[first], [137, 180, 250]));
+                                                    }
+                                                }
+                                            }
+                                            0 => {
+                                                // POINTS
+                                                for idx in seq {
+                                                    if idx < positions.len() {
+                                                        pts_out.push(positions[idx]);
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                         extracted_mesh = true;
                                     }
@@ -710,17 +858,19 @@ pub fn parse_glb_or_gltf(bytes: &[u8], is_glb: bool) -> Option<CadPreviewData> {
                                     pos_acc.get("max").and_then(|v| v.as_array()),
                                 ) {
                                     if min_a.len() >= 3 && max_a.len() >= 3 {
-                                        let lo = [
+                                        let lo = mat4_transform_point(&world_mat, [
                                             min_a[0].as_f64().unwrap_or(0.0) as f32,
                                             min_a[1].as_f64().unwrap_or(0.0) as f32,
                                             min_a[2].as_f64().unwrap_or(0.0) as f32,
-                                        ];
-                                        let hi = [
+                                        ]);
+                                        let hi = mat4_transform_point(&world_mat, [
                                             max_a[0].as_f64().unwrap_or(0.0) as f32,
                                             max_a[1].as_f64().unwrap_or(0.0) as f32,
                                             max_a[2].as_f64().unwrap_or(0.0) as f32,
-                                        ];
-                                        push_aabb_wireframe(&mut fallback_segs, lo, hi, [137, 180, 250]);
+                                        ]);
+                                        let real_lo = [lo[0].min(hi[0]), lo[1].min(hi[1]), lo[2].min(hi[2])];
+                                        let real_hi = [lo[0].max(hi[0]), lo[1].max(hi[1]), lo[2].max(hi[2])];
+                                        push_aabb_wireframe(&mut fallback_segs, real_lo, real_hi, [137, 180, 250]);
                                     }
                                 }
                             }
@@ -744,7 +894,7 @@ pub fn parse_glb_or_gltf(bytes: &[u8], is_glb: bool) -> Option<CadPreviewData> {
         .unwrap_or("2.0")
         .to_string();
 
-    let (bmin, bmax, norm_tris, norm_segs, _) = normalize_geometry(tris, fallback_segs, Vec::new());
+    let (bmin, bmax, norm_tris, norm_segs, norm_pts) = normalize_geometry(tris, fallback_segs, pts_out);
     let mut details = vec![("glTF Sürümü".into(), version)];
     if !generator.is_empty() {
         details.push(("Üretici".into(), generator));
@@ -766,8 +916,122 @@ pub fn parse_glb_or_gltf(bytes: &[u8], is_glb: bool) -> Option<CadPreviewData> {
         details,
         triangles: norm_tris,
         segments: norm_segs,
-        points: Vec::new(),
+        points: norm_pts,
     })
+}
+
+fn mat4_identity() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] =
+                a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+fn mat4_from_gltf_node(node: &serde_json::Value) -> [f32; 16] {
+    if let Some(m_arr) = node.get("matrix").and_then(|v| v.as_array()) {
+        if m_arr.len() == 16 {
+            let mut m = [0.0f32; 16];
+            for i in 0..16 {
+                m[i] = m_arr[i].as_f64().unwrap_or(0.0) as f32;
+            }
+            return m;
+        }
+    }
+    let t = node.get("translation").and_then(|v| v.as_array()).map(|a| [
+        a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+    ]).unwrap_or([0.0, 0.0, 0.0]);
+    let s = node.get("scale").and_then(|v| v.as_array()).map(|a| [
+        a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        a.get(1).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+    ]).unwrap_or([1.0, 1.0, 1.0]);
+    let q = node.get("rotation").and_then(|v| v.as_array()).map(|a| [
+        a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+    ]).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+
+    [
+        (1.0 - 2.0 * (yy + zz)) * s[0],
+        (2.0 * (xy + wz)) * s[0],
+        (2.0 * (xz - wy)) * s[0],
+        0.0,
+        (2.0 * (xy - wz)) * s[1],
+        (1.0 - 2.0 * (xx + zz)) * s[1],
+        (2.0 * (yz + wx)) * s[1],
+        0.0,
+        (2.0 * (xz + wy)) * s[2],
+        (2.0 * (yz - wx)) * s[2],
+        (1.0 - 2.0 * (xx + yy)) * s[2],
+        0.0,
+        t[0],
+        t[1],
+        t[2],
+        1.0,
+    ]
+}
+
+fn collect_gltf_node_instances(
+    nodes: &[serde_json::Value],
+    node_idx: usize,
+    parent_mat: [f32; 16],
+    out: &mut Vec<(usize, [f32; 16])>,
+    depth: usize,
+) {
+    if depth > 48 {
+        return;
+    }
+    let Some(node) = nodes.get(node_idx) else { return };
+    let local = mat4_from_gltf_node(node);
+    let world = mat4_mul(&parent_mat, &local);
+    if let Some(m_idx) = node.get("mesh").and_then(|v| v.as_u64()) {
+        out.push((m_idx as usize, world));
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for c in children {
+            if let Some(ci) = c.as_u64() {
+                collect_gltf_node_instances(nodes, ci as usize, world, out, depth + 1);
+            }
+        }
+    }
 }
 
 fn read_gltf_vec3_positions(
@@ -1686,19 +1950,30 @@ objs = []
 total_v = 0
 total_f = 0
 tris = []
-limit = 2200
+limit = 16000
 depsgraph = bpy.context.evaluated_depsgraph_get()
-for obj in bpy.data.objects:
+vis_meshes = [
+    o for o in bpy.context.view_layer.objects
+    if o.type == 'MESH' and not o.hide_viewport and o.display_type not in ('WIRE', 'BOUNDS')
+]
+for obj in bpy.context.view_layer.objects:
     if len(objs) < 24:
         objs.append(f"{obj.name} ({obj.type})")
-    if obj.type == 'MESH':
-        me = obj.data
+mesh_quota_div = max(1, len(vis_meshes))
+for obj in vis_meshes:
+    eval_obj = obj.evaluated_get(depsgraph)
+    me = None
+    try:
+        me = eval_obj.to_mesh()
+        if me is None:
+            continue
         total_v += len(me.vertices)
         total_f += len(me.polygons)
-        if len(tris) < limit:
+        if len(tris) < limit and len(me.polygons) > 0:
             me.calc_loop_triangles()
             lt = me.loop_triangles
-            step = max(1, len(lt) // max(1, (limit - len(tris)) // max(1, len(bpy.data.objects))))
+            budget = max(64, (limit - len(tris)) // max(1, mesh_quota_div))
+            step = max(1, len(lt) // budget)
             mat = obj.matrix_world
             verts = me.vertices
             for i in range(0, len(lt), step):
@@ -1709,9 +1984,12 @@ for obj in bpy.data.objects:
                 p1 = mat @ verts[t.vertices[1]].co
                 p2 = mat @ verts[t.vertices[2]].co
                 tris.append([[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z], [p2.x, p2.y, p2.z]])
+    finally:
+        if me is not None:
+            eval_obj.to_mesh_clear()
 print("AEX_BLEND_JSON:" + json.dumps({
     "objs": objs,
-    "obj_count": len(bpy.data.objects),
+    "obj_count": len(bpy.context.view_layer.objects),
     "verts": total_v,
     "faces": total_f,
     "tris": tris,

@@ -131,6 +131,7 @@ pub(crate) fn render_path_preview_into_ui(
                 d.remove::<Vec<DecodedGifFrame>>(Id::new(format!("gif_pending_{}", lp)));
                 d.remove::<PdfViewerState>(Id::new(format!("pdf_viewer_{}", lp)));
                 d.remove::<CadViewportState>(Id::new(format!("cad_vp_{}", lp)));
+                d.remove::<CadRasterCache>(Id::new(format!("cad_tex_{}", lp)));
             }
             d.insert_temp(tex_path_id, path.to_string());
             d.remove::<egui::TextureHandle>(Id::new("preview_tex_handle"));
@@ -1352,6 +1353,12 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
 // ── 3D / Blender / CAD Viewport & Metadata ─────────────────────────────────
 
 #[derive(Clone)]
+struct CadRasterCache {
+    sig: (i32, i32, i32, i32, i32, u32, u32, [u8; 3]),
+    tex: egui::TextureHandle,
+}
+
+#[derive(Clone)]
 struct CadViewportState {
     yaw: f32,
     pitch: f32,
@@ -1359,6 +1366,111 @@ struct CadViewportState {
     pan: Vec2,
     wireframe: bool,
     initialized: bool,
+}
+
+/// Piksel tabanlı Z-buffer 3D üçgen rasterizer:
+/// Poligon stroke miter patlaması ("her yerden ip uzaması") veya yanlış derinlik sıralaması oluşturmaz.
+fn rasterize_cad_triangles(
+    triangles: &[[[f32; 3]; 3]],
+    is_2d: bool,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan_norm: Vec2,
+    accent: Color32,
+    rw: usize,
+    rh: usize,
+) -> egui::ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; rw * rh];
+    let mut zbuf = vec![f32::NEG_INFINITY; rw * rh];
+
+    let cx = rw as f32 * 0.5 + pan_norm.x;
+    let cy = rh as f32 * 0.5 + pan_norm.y;
+    let base_scale = (rw.min(rh) as f32 * 0.44) * zoom;
+    let center = Pos2::new(cx, cy);
+
+    let (sy, cy_rot) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+
+    let proj = |p: [f32; 3]| -> (f32, f32, f32) {
+        if is_2d {
+            return (center.x + p[0] * base_scale, center.y - p[1] * base_scale, p[2]);
+        }
+        let x1 = p[0] * cy_rot - p[1] * sy;
+        let y1 = p[0] * sy + p[1] * cy_rot;
+        let z1 = p[2];
+        let sx = x1;
+        let sy_cam = z1 * cp + y1 * sp;
+        let depth = y1 * cp - z1 * sp;
+        (center.x + sx * base_scale, center.y - sy_cam * base_scale, depth)
+    };
+
+    for tri in triangles {
+        let (x0, y0, d0) = proj(tri[0]);
+        let (x1, y1, d1) = proj(tri[1]);
+        let (x2, y2, d2) = proj(tri[2]);
+
+        let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if area2.abs() < 0.05 {
+            continue;
+        }
+
+        // Dünya/ekran normali ile stüdyo çift taraflı gölgeleme
+        let ux = tri[1][0] - tri[0][0];
+        let uy = tri[1][1] - tri[0][1];
+        let uz = tri[1][2] - tri[0][2];
+        let vx = tri[2][0] - tri[0][0];
+        let vy = tri[2][1] - tri[0][1];
+        let vz = tri[2][2] - tri[0][2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        let (nx, ny, nz) = (nx / n_len, ny / n_len, nz / n_len);
+
+        // Kamera uzayındaki normal yönü (iki taraflı ışık + hafif kenar vurgusu)
+        let n_cam_z = (nx * 0.42 + ny * 0.34 + nz * 0.84).abs();
+        let n_cam_rim = (nx * 0.72 - ny * 0.65 + nz * 0.22).abs();
+        let shade = (0.24 + 0.62 * n_cam_z + 0.14 * n_cam_rim).clamp(0.18, 1.0);
+
+        let r = ((accent.r() as f32 * 0.55 + 95.0) * shade).clamp(24.0, 245.0) as u8;
+        let g = ((accent.g() as f32 * 0.55 + 105.0) * shade).clamp(28.0, 245.0) as u8;
+        let b = ((accent.b() as f32 * 0.55 + 120.0) * shade).clamp(36.0, 255.0) as u8;
+        let col = Color32::from_rgb(r, g, b);
+
+        let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+        let max_x = x0.max(x1).max(x2).ceil().min((rw - 1) as f32) as usize;
+        let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+        let max_y = y0.max(y1).max(y2).ceil().min((rh - 1) as f32) as usize;
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let inv_area = 1.0 / area2;
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * rw;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv_area;
+                let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    let z = w0 * d0 + w1 * d1 + w2 * d2;
+                    let idx = row_off + px;
+                    if z > zbuf[idx] {
+                        zbuf[idx] = z;
+                        pixels[idx] = col;
+                    }
+                }
+            }
+        }
+    }
+
+    egui::ColorImage {
+        size: [rw, rh],
+        pixels,
+    }
 }
 
 impl Default for CadViewportState {
@@ -1590,10 +1702,21 @@ fn render_cad3d(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
         let (vp_rect, vp_resp) = ui.allocate_exact_size(Vec2::new(avail_w, vp_h), Sense::click_and_drag());
 
         if vp_resp.hovered() {
-            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                let factor = if scroll_y > 0.0 { 1.08 } else { 0.92 };
-                vp.zoom = (vp.zoom * factor).clamp(0.25, 6.0);
+            let scroll_y = ui.input(|i| {
+                if i.raw_scroll_delta.y.abs() > 0.01 {
+                    i.raw_scroll_delta.y
+                } else {
+                    i.smooth_scroll_delta.y
+                }
+            });
+            if scroll_y.abs() > 0.05 {
+                let factor = (1.0 + (scroll_y * 0.0022)).clamp(0.75, 1.35);
+                vp.zoom = (vp.zoom * factor).clamp(0.25, 8.0);
+                // Fare 3D/CAD alanının üzerindeyken kaydırma olayı dış önizleme kaydırma çubuğuna gitmesin!
+                ui.ctx().input_mut(|i| {
+                    i.raw_scroll_delta = Vec2::ZERO;
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                });
             }
             if cad.is_2d_drawing {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
@@ -1636,7 +1759,7 @@ fn render_cad3d(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
         let view_center = vp_rect.center() + vp.pan;
         let base_scale = (vp_rect.width().min(vp_rect.height()) * 0.44) * vp.zoom;
 
-        // 1. Üçgen mesh çizimi (derinlik sıralı gölgeli + kenar veya tel kafes)
+        // 1. Üçgen mesh çizimi (Katı Z-buffer doku veya Tel Kafes çizgi)
         if !cad.triangles.is_empty() {
             let ac = c.accent();
             if vp.wireframe {
@@ -1656,39 +1779,60 @@ fn render_cad3d(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str) {
                     painter.line_segment([p2, p0], stroke);
                 }
             } else {
-                let mut proj_tris: Vec<([Pos2; 3], f32, Color32)> = Vec::with_capacity(cad.triangles.len());
-                for tri in &cad.triangles {
-                    let (p0, d0) = project_cad_point(tri[0], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
-                    let (p1, d1) = project_cad_point(tri[1], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
-                    let (p2, d2) = project_cad_point(tri[2], cad.is_2d_drawing, vp.yaw, vp.pitch, view_center, base_scale);
-
-                    // Dünya normali ile basit yönlü aydınlatma
-                    let ux = tri[1][0] - tri[0][0];
-                    let uy = tri[1][1] - tri[0][1];
-                    let uz = tri[1][2] - tri[0][2];
-                    let vx = tri[2][0] - tri[0][0];
-                    let vy = tri[2][1] - tri[0][1];
-                    let vz = tri[2][2] - tri[0][2];
-                    let nx = uy * vz - uz * vy;
-                    let ny = uz * vx - ux * vz;
-                    let nz = ux * vy - uy * vx;
-                    let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                    let dot = ((nx / n_len) * 0.45 + (ny / n_len) * 0.35 + (nz / n_len) * 0.82).abs();
-                    let shade = 0.28 + 0.72 * dot.clamp(0.0, 1.0);
-
-                    let fill_col = Color32::from_rgb(
-                        ((ac.r() as f32 * 0.65 + 70.0) * shade).clamp(24.0, 245.0) as u8,
-                        ((ac.g() as f32 * 0.65 + 80.0) * shade).clamp(28.0, 245.0) as u8,
-                        ((ac.b() as f32 * 0.65 + 95.0) * shade).clamp(36.0, 255.0) as u8,
-                    );
-                    proj_tris.push(([p0, p1, p2], (d0 + d1 + d2) / 3.0, fill_col));
-                }
-                // Uzaktan yakına sırala (Painter's algorithm)
-                proj_tris.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                let edge_stroke = Stroke::new(0.45_f32, Color32::from_rgba_unmultiplied(15, 20, 30, 110));
-                for (pts, _, col) in proj_tris {
-                    painter.add(epaint::Shape::convex_polygon(pts.to_vec(), col, edge_stroke));
-                }
+                let rw = (vp_rect.width().round() as usize).clamp(240, 620);
+                let rh = (vp_rect.height().round() as usize).clamp(180, 520);
+                let sx_ratio = rw as f32 / vp_rect.width().max(1.0);
+                let sy_ratio = rh as f32 / vp_rect.height().max(1.0);
+                let scaled_pan = Vec2::new(vp.pan.x * sx_ratio, vp.pan.y * sy_ratio);
+                let sig = (
+                    (vp.yaw * 500.0).round() as i32,
+                    (vp.pitch * 500.0).round() as i32,
+                    (vp.zoom * 500.0).round() as i32,
+                    scaled_pan.x.round() as i32,
+                    scaled_pan.y.round() as i32,
+                    rw as u32,
+                    rh as u32,
+                    [ac.r(), ac.g(), ac.b()],
+                );
+                let tex_cache_id = egui::Id::new(format!("cad_tex_{}", path));
+                let cached: Option<CadRasterCache> = ui.ctx().data_mut(|d| d.get_temp(tex_cache_id));
+                let tex_handle = match cached {
+                    Some(c_hit) if c_hit.sig == sig => c_hit.tex,
+                    _ => {
+                        let img = rasterize_cad_triangles(
+                            &cad.triangles,
+                            cad.is_2d_drawing,
+                            vp.yaw,
+                            vp.pitch,
+                            vp.zoom,
+                            scaled_pan,
+                            ac,
+                            rw,
+                            rh,
+                        );
+                        let tex = ui.ctx().load_texture(
+                            format!("cad_raster_{}", path),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                tex_cache_id,
+                                CadRasterCache {
+                                    sig,
+                                    tex: tex.clone(),
+                                },
+                            )
+                        });
+                        tex
+                    }
+                };
+                painter.image(
+                    tex_handle.id(),
+                    vp_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
         }
 
