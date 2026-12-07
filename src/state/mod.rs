@@ -1234,8 +1234,16 @@ pub struct SidebarState {
     pub devices_expanded: bool,
     pub this_pc_expanded: bool,
     pub quick_access_expanded: bool,
+    pub windows_tools_expanded: bool,
+    pub modern_bookmarks_expanded: bool,
+    pub modern_computer_expanded: bool,
+    pub modern_recent_expanded: bool,
+    pub modern_quick_expanded: bool,
+    pub modern_tags_expanded: bool,
     pub expanded_tree_dirs: HashSet<String>,
     pub tree_children_cache: std::collections::HashMap<String, Vec<crate::backend::fs_ops::FileEntry>>,
+    pub tree_has_children_cache: std::collections::HashMap<String, bool>,
+    pub recent_dirs: Vec<String>,
 }
 
 impl SidebarState {
@@ -1249,9 +1257,57 @@ impl SidebarState {
             devices_expanded: false,
             this_pc_expanded: false,
             quick_access_expanded: true,
+            windows_tools_expanded: true,
+            modern_bookmarks_expanded: true,
+            modern_computer_expanded: true,
+            modern_recent_expanded: true,
+            modern_quick_expanded: true,
+            modern_tags_expanded: true,
             expanded_tree_dirs: HashSet::new(),
             tree_children_cache: std::collections::HashMap::new(),
+            tree_has_children_cache: std::collections::HashMap::new(),
+            recent_dirs: Vec::new(),
         }
+    }
+
+    pub fn tree_scope_key(scope: &str, path: &str) -> String {
+        format!("{scope}::{path}")
+    }
+
+    pub fn is_tree_expanded(&self, scope: &str, path: &str, allow_legacy: bool) -> bool {
+        let scoped = Self::tree_scope_key(scope, path);
+        self.expanded_tree_dirs.contains(&scoped)
+            || (allow_legacy && self.expanded_tree_dirs.contains(path))
+    }
+
+    pub fn toggle_tree_dir(&mut self, scope: &str, path: &str, allow_legacy: bool) {
+        let scoped = Self::tree_scope_key(scope, path);
+        let was_expanded = self.expanded_tree_dirs.contains(&scoped)
+            || (allow_legacy && self.expanded_tree_dirs.contains(path));
+        if was_expanded {
+            self.expanded_tree_dirs.remove(&scoped);
+            if allow_legacy {
+                self.expanded_tree_dirs.remove(path);
+            }
+        } else {
+            self.expanded_tree_dirs.insert(scoped);
+        }
+    }
+
+    pub fn push_recent_dir(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("__arch_")
+            || trimmed.starts_with("aex://")
+            || trimmed.starts_with("devices://")
+            || trimmed.starts_with("trash://")
+            || trimmed.starts_with("network://")
+        {
+            return;
+        }
+        self.recent_dirs.retain(|p| p != trimmed);
+        self.recent_dirs.insert(0, trimmed.to_string());
+        self.recent_dirs.truncate(8);
     }
 }
 
@@ -3006,6 +3062,7 @@ impl AppState {
             self.needs_reload = false;
             return;
         }
+        self.sidebar.push_recent_dir(&path);
         self.apply_dir_view_settings(&path);
         self.dir.type_filter = self.search.type_filter;
         if self.panels.active.is_canvas_view() {

@@ -6280,7 +6280,7 @@ mod tests {
             "3D rasterizer sorunsuz tamamlanmalı"
         );
 
-        // 3. Windows tarzı sol kenar çubuğu: Bu Bilgisayar altında disk ağacı ve temiz alt alan (QUICK/Terminal yok)
+        // 3. Windows tarzı sol kenar çubuğu: Bu Bilgisayar altında disk ağacı, Ağ, Çöp Kutusu ve alt ARAÇLAR grubu
         let mut sb_state = AppState::new();
         sb_state.perf_settings.windows_style_bookmarks = true;
         sb_state.sidebar.block_devices = vec![BlockDevice {
@@ -6301,11 +6301,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let sb_ctx = egui::Context::default();
 
-        // Başlangıçta Bu Bilgisayar kapalıken disk etiketi ağaçta gizli, açınca görünür olmalı
+        // Başlangıçta Bu Bilgisayar kapalıken disk etiketi ağaçta gizli, açınca görünür olmalı;
+        // alt ARAÇLAR (Terminal / Devices / Depolama / Network) ise silinmemiş olmalı
         sb_state.sidebar.this_pc_expanded = false;
         let out_closed = sb_ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 680.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1200.0))),
                 ..Default::default()
             },
             |c| {
@@ -6318,13 +6319,15 @@ mod tests {
         collect_rendered_text_galleys(&out_closed.shapes, &mut texts_closed);
         assert!(texts_closed.iter().any(|(t, _)| t.contains("Bu Bilgisayar")));
         assert!(texts_closed.iter().any(|(t, _)| t.contains("Hızlı Erişim")));
-        assert!(!texts_closed.iter().any(|(t, _)| t == "Terminal" || t == "DEVICES" || t == "QUICK"));
+        assert!(texts_closed.iter().any(|(t, _)| t == "Ağ"));
+        assert!(texts_closed.iter().any(|(t, _)| t == "ARAÇLAR"));
+        assert!(texts_closed.iter().any(|(t, _)| t == "Terminal"));
         assert!(!texts_closed.iter().any(|(t, _)| t.contains("SistemWin")));
 
         sb_state.sidebar.this_pc_expanded = true;
         let out_open = sb_ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 680.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1200.0))),
                 ..Default::default()
             },
             |c| {
@@ -6336,5 +6339,149 @@ mod tests {
         let mut texts_open = Vec::new();
         collect_rendered_text_galleys(&out_open.shapes, &mut texts_open);
         assert!(texts_open.iter().any(|(t, _)| t.contains("SistemWin")), "Bu Bilgisayar açılınca disk görünmeli");
+    }
+
+    #[test]
+    fn test_98_windows_recursive_tree_scope_isolation_and_modern_groups() {
+        use crate::state::AppState;
+        let theme = crate::theme::types::AexTheme::default();
+        let (tx, _rx) = std::sync::mpsc::channel::<crate::app::BackendMsg>();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let root_dir = std::env::temp_dir().join(format!("aex_tree_iso_{}", stamp));
+        let l1 = root_dir.join("Level1");
+        let l2 = l1.join("Level2");
+        let l3 = l2.join("Level3");
+        let l4 = l3.join("LeafInside");
+        std::fs::create_dir_all(&l4).unwrap();
+
+        let root_s = root_dir.to_string_lossy().to_string();
+        let l1_s = l1.to_string_lossy().to_string();
+        let l2_s = l2.to_string_lossy().to_string();
+
+        // 1. Scope isolation + multi-depth Windows tree expansion
+        let mut st = AppState::new();
+        st.perf_settings.windows_style_bookmarks = true;
+        st.sidebar.quick_access_expanded = true;
+        st.sidebar.this_pc_expanded = true;
+        st.sidebar.bookmarks.insert(
+            0,
+            crate::backend::fs_ops::Bookmark {
+                name: "IsoRoot".into(),
+                path: root_s.clone(),
+                icon: "folder".into(),
+                pinned: true,
+                order: 0,
+                color: String::new(),
+            },
+        );
+        st.sidebar.block_devices = vec![crate::backend::mounts::BlockDevice {
+            device: "/dev/sdb1".into(),
+            name: "sdb1".into(),
+            size: "64G".into(),
+            fs_type: "ext4".into(),
+            label: "IsoDisk".into(),
+            model: "USB".into(),
+            part_label: "IsoDisk".into(),
+            is_system: false,
+            mount_point: Some(root_s.clone()),
+            is_mounted: true,
+            is_windows: false,
+            uuid: "iso1".into(),
+            is_removable: true,
+        }];
+
+        // Yalnızca Bu Bilgisayar ("pc") ağacında root_s genişletilirse Hızlı Erişim ("qa") bundan etkilenmemeli
+        st.sidebar.toggle_tree_dir("pc", &root_s, false);
+        assert!(st.sidebar.is_tree_expanded("pc", &root_s, false));
+        assert!(!st.sidebar.is_tree_expanded("qa", &root_s, true));
+
+        let ctx = egui::Context::default();
+        let out_pc_only = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1400.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("win_iso_1").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+                });
+            },
+        );
+        let mut texts_pc_only = Vec::new();
+        collect_rendered_text_galleys(&out_pc_only.shapes, &mut texts_pc_only);
+        let level1_count = texts_pc_only.iter().filter(|(t, _)| t == "Level1").count();
+        assert_eq!(level1_count, 1, "Yalnızca Bu Bilgisayar açıldığında Level1 tam olarak 1 kez görünmeli");
+
+        // Şimdi "qa" altında 3 seviye birden açalım -> Level1, Level2 ve Level3 birlikte çizilmeli
+        st.sidebar.toggle_tree_dir("qa", &root_s, true);
+        st.sidebar.toggle_tree_dir("qa", &l1_s, false);
+        st.sidebar.toggle_tree_dir("qa", &l2_s, false);
+        let out_deep = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1400.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("win_iso_deep").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+                });
+            },
+        );
+        let mut texts_deep = Vec::new();
+        collect_rendered_text_galleys(&out_deep.shapes, &mut texts_deep);
+        assert!(texts_deep.iter().any(|(t, _)| t == "Level1"));
+        assert!(texts_deep.iter().any(|(t, _)| t == "Level2"));
+        assert!(texts_deep.iter().any(|(t, _)| t == "Level3"), "Derin alt klasör Level3 özyinelemeli görünmeli");
+
+        // 2. Modern tasarım katlanabilir gruplar (BOOKMARKS, COMPUTER, RECENT, QUICK + Network)
+        st.perf_settings.windows_style_bookmarks = false;
+        st.sidebar.push_recent_dir(&l2_s);
+        let mctx = egui::Context::default();
+        let out_mod = mctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1400.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("mod_open").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+                });
+            },
+        );
+        let mut mod_texts = Vec::new();
+        collect_rendered_text_galleys(&out_mod.shapes, &mut mod_texts);
+        assert!(mod_texts.iter().any(|(t, _)| t == "BOOKMARKS"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "COMPUTER"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "RECENT"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "QUICK"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "Network"), "Modern sol kenar çubuğunda Network olmalı");
+        assert!(mod_texts.iter().any(|(t, _)| t == "Level2"), "RECENT grubunda son klasör görünmeli");
+
+        // RECENT & COMPUTER katlanınca içerikleri gizlenmeli
+        st.sidebar.modern_recent_expanded = false;
+        st.sidebar.modern_computer_expanded = false;
+        let out_mod_collapsed = mctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1400.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("mod_collapsed").exact_width(240.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+                });
+            },
+        );
+        let mut mod_coll_texts = Vec::new();
+        collect_rendered_text_galleys(&out_mod_collapsed.shapes, &mut mod_coll_texts);
+        assert!(mod_coll_texts.iter().any(|(t, _)| t == "RECENT"));
+        assert!(!mod_coll_texts.iter().any(|(t, _)| t == "Level2"), "RECENT kapatılınca içeriği gizlenmeli");
+        assert!(!mod_coll_texts.iter().any(|(t, _)| t.contains("IsoDisk")), "COMPUTER kapatılınca diskler gizlenmeli");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }
