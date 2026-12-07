@@ -13,31 +13,61 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &Sender<Backe
     let c  = &t.colors;
     let sp = &t.spacing;
 
-    // Başlık + Disk Filtre Seçenekleri
+    // Başlık + Disk Filtre Seçenekleri (dar pencerede iç içe geçmeyi önleyen uyumlu yerleşim)
     ui.add_space(sp.lg);
-    ui.horizontal(|ui| {
-        ui.add_space(sp.xl);
-        ui.label(
-            RichText::new(format!("{} Diskler & Cihazlar", icon(t, "drive")))
-                .color(c.text_primary())
-                .size(t.typography.size_xl)
-                .strong()
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let wide_header = ui.available_width() >= 760.0;
+    if wide_header {
+        ui.horizontal(|ui| {
             ui.add_space(sp.xl);
-            let mut all_d = state.perf_settings.show_all_disks;
-            if ui.checkbox(&mut all_d, RichText::new("Tüm Gizli Bölümler (EFI/Swap)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                state.perf_settings.show_all_disks = all_d;
-                state.save_perf_settings();
-            }
-            ui.add_space(sp.md);
-            let mut sys_d = state.perf_settings.show_system_disks;
-            if ui.checkbox(&mut sys_d, RichText::new("Sistem Diskleri (/)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
-                state.perf_settings.show_system_disks = sys_d;
-                state.save_perf_settings();
-            }
+            ui.label(
+                RichText::new(format!("{} Diskler & Cihazlar", icon(t, "drive")))
+                    .color(c.text_primary())
+                    .size(t.typography.size_xl)
+                    .strong()
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(sp.xl);
+                let mut all_d = state.perf_settings.show_all_disks;
+                if ui.checkbox(&mut all_d, RichText::new("Tüm Gizli Bölümler (EFI/Swap)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                    state.perf_settings.show_all_disks = all_d;
+                    state.save_perf_settings();
+                }
+                ui.add_space(sp.md);
+                let mut sys_d = state.perf_settings.show_system_disks;
+                if ui.checkbox(&mut sys_d, RichText::new("Sistem Diskleri (/)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                    state.perf_settings.show_system_disks = sys_d;
+                    state.save_perf_settings();
+                }
+            });
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(sp.xl);
+            ui.label(
+                RichText::new(format!("{} Diskler & Cihazlar", icon(t, "drive")))
+                    .color(c.text_primary())
+                    .size(t.typography.size_xl)
+                    .strong()
+            );
+        });
+        ui.add_space(sp.xs);
+        ui.horizontal(|ui| {
+            ui.add_space(sp.xl);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(sp.md, sp.xs);
+                let mut sys_d = state.perf_settings.show_system_disks;
+                if ui.checkbox(&mut sys_d, RichText::new("Sistem Diskleri (/)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                    state.perf_settings.show_system_disks = sys_d;
+                    state.save_perf_settings();
+                }
+                let mut all_d = state.perf_settings.show_all_disks;
+                if ui.checkbox(&mut all_d, RichText::new("Tüm Gizli Bölümler (EFI/Swap)").color(c.text_secondary()).size(t.typography.size_xs)).changed() {
+                    state.perf_settings.show_all_disks = all_d;
+                    state.save_perf_settings();
+                }
+            });
+        });
+    }
     ui.add_space(sp.md);
 
     let show_sys = state.perf_settings.show_system_disks;

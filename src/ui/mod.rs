@@ -68,6 +68,7 @@ pub fn icon(t: &AexTheme, name: &str) -> &'static str {
             "up"           => "\u{f062}",
             "preview"      => "\u{f15c}",
             "network"      => "\u{f6ff}",
+            "recent"       => "\u{f017}",
             "plugin"       => "\u{f12e}",
             "mount"        => "\u{f0a0}",
             "list"         => "\u{f03a}",
@@ -131,6 +132,7 @@ pub fn icon(t: &AexTheme, name: &str) -> &'static str {
             "settings"     => "⚙",
             "search"       => "🔍",
             "home"         => "🏠",
+            "recent"       => "🕒",
             "drive"        => "💾",
             "ntfs"         => "⊞", // Windows window symbol
             "windows"      => "⊞",
@@ -172,6 +174,7 @@ pub fn icon(t: &AexTheme, name: &str) -> &'static str {
             "back"        => "[<]",
             "forward"     => "[>]",
             "up"          => "[^]",
+            "recent"      => "[R]",
             "ntfs"        => "[W]",
             "windows"     => "[W]",
             "check" | "success" => "[V]",

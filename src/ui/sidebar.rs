@@ -98,6 +98,123 @@ pub fn render(
                     render_shared_quick_items(ui, t, state);
                 }
             } else {
+                // ── My Computer (Nemo tarzı temel yerler) ─────────────────────
+                let (comp_open, _) = collapsible_section_header(
+                    ui,
+                    t,
+                    "mod_my_computer",
+                    "MY COMPUTER",
+                    &mut state.sidebar.modern_computer_expanded,
+                    None,
+                );
+                if comp_open {
+                    ui.add_space(sp.xs);
+
+                    if let Some(home_pb) = dirs::home_dir() {
+                        let home_str = home_pb.to_string_lossy().to_string();
+                        let home_nav = home_str.clone();
+                        let is_home_active = state.nav.current_path == home_str
+                            && state.panels.active == crate::state::ActivePanel::None;
+                        let home_usage = drive_usage_frac(state, &home_str);
+                        nemo_place_row(
+                            ui,
+                            t,
+                            state,
+                            icon(t, "home"),
+                            "Home",
+                            Some(home_str),
+                            is_home_active,
+                            home_usage,
+                            move |s| {
+                                s.active_tag_filter = None;
+                                s.panels.close_modal_or_canvas();
+                                s.navigate(home_nav);
+                            },
+                        );
+                    }
+
+                    if let Some(desk_pb) = dirs::desktop_dir().or_else(|| dirs::home_dir().map(|h| h.join("Desktop"))) {
+                        if desk_pb.exists() {
+                            let desk_str = desk_pb.to_string_lossy().to_string();
+                            let desk_nav = desk_str.clone();
+                            let is_desk_active = state.nav.current_path == desk_str
+                                && state.panels.active == crate::state::ActivePanel::None;
+                            nemo_place_row(
+                                ui,
+                                t,
+                                state,
+                                icon(t, "desktop"),
+                                "Desktop",
+                                Some(desk_str),
+                                is_desk_active,
+                                None,
+                                move |s| {
+                                    s.active_tag_filter = None;
+                                    s.panels.close_modal_or_canvas();
+                                    s.navigate(desk_nav);
+                                },
+                            );
+                        }
+                    }
+
+                    let is_fav_active = state.active_tag_filter.as_deref() == Some("starred");
+                    nemo_place_row(
+                        ui,
+                        t,
+                        state,
+                        icon(t, "star"),
+                        "Favorites",
+                        None,
+                        is_fav_active,
+                        None,
+                        |s| {
+                            s.panels.close_modal_or_canvas();
+                            s.open_tag_filter("starred");
+                        },
+                    );
+
+                    let is_root_active = state.nav.current_path == "/"
+                        && state.panels.active == crate::state::ActivePanel::None;
+                    let root_usage = drive_usage_frac(state, "/");
+                    nemo_place_row(
+                        ui,
+                        t,
+                        state,
+                        icon(t, "drive"),
+                        "Dosya Sistemi (/)",
+                        Some("/".to_string()),
+                        is_root_active,
+                        root_usage,
+                        |s| {
+                            s.active_tag_filter = None;
+                            s.panels.close_modal_or_canvas();
+                            s.navigate("/".to_string());
+                        },
+                    );
+
+                    let trash_dir = crate::backend::fs_ops::resolve_trash_dir().to_string_lossy().to_string();
+                    let is_trash_active = state.nav.current_path == trash_dir
+                        && state.panels.active == crate::state::ActivePanel::None;
+                    let trash_nav = trash_dir.clone();
+                    nemo_place_row(
+                        ui,
+                        t,
+                        state,
+                        icon(t, "trash"),
+                        "Trash",
+                        Some(trash_dir),
+                        is_trash_active,
+                        None,
+                        move |s| {
+                            s.active_tag_filter = None;
+                            s.panels.close_modal_or_canvas();
+                            s.navigate(trash_nav);
+                        },
+                    );
+                }
+                ui.add_space(sp.md);
+
+                // ── Bookmarks ─────────────────────────────────────────────────
                 if t.sidebar.show_bookmarks && !effective_bookmarks.is_empty() {
                     let (bm_open, plus_clicked) = collapsible_section_header(
                         ui,
@@ -105,7 +222,7 @@ pub fn render(
                         "mod_bookmarks",
                         "BOOKMARKS",
                         &mut state.sidebar.modern_bookmarks_expanded,
-                        Some("Mevcut klasörü yer imlerine ekle"),
+                        Some(("+", "Mevcut klasörü yer imlerine ekle")),
                     );
                     if plus_clicked {
                         pin_current_dir_to_bookmarks(state);
@@ -119,46 +236,26 @@ pub fn render(
                     ui.add_space(sp.md);
                 }
 
-                // ── Computer / Devices ────────────────────────────────────────
+                // ── Devices ───────────────────────────────────────────────────
                 if t.sidebar.show_drives {
                     let all_devices = crate::backend::mounts::filter_and_sort_block_devices(
                         &state.sidebar.block_devices,
                         state.perf_settings.show_system_disks,
                         state.perf_settings.show_all_disks,
                     );
-                    let (comp_open, _) = collapsible_section_header(
+                    let (dev_open, hub_clicked) = collapsible_section_header(
                         ui,
                         t,
-                        "mod_computer",
-                        "COMPUTER",
-                        &mut state.sidebar.modern_computer_expanded,
-                        None,
+                        "mod_devices",
+                        "DEVICES",
+                        &mut state.sidebar.modern_devices_expanded,
+                        Some(("◉", "Diskler & Aygıtlar görünümünü aç")),
                     );
-                    if comp_open {
+                    if hub_clicked {
+                        state.open_devices_page();
+                    }
+                    if dev_open {
                         ui.add_space(sp.xs);
-
-                        let is_dev_active = state.panels.active == crate::state::ActivePanel::DevicesView;
-                        let resp = sidebar_row(ui, t, is_dev_active);
-                        let rect = resp.rect;
-                        ui.painter().text(
-                            rect.min + Vec2::new(sp.md + 2.0, rect.height() / 2.0),
-                            Align2::LEFT_CENTER,
-                            "◉",
-                            FontId::new(t.icons.size_sm, FontFamily::Monospace),
-                            if is_dev_active { c.accent() } else { c.text_secondary() },
-                        );
-                        ui.painter().text(
-                            rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
-                            Align2::LEFT_CENTER,
-                            "Bu Bilgisayar & Diskler",
-                            FontId::new(t.typography.size_sm, FontFamily::Proportional),
-                            if is_dev_active { c.text_primary() } else { c.text_secondary() },
-                        );
-                        if resp.clicked() {
-                            state.open_devices_page();
-                        }
-
-                        ui.add_space(2.0);
 
                         let visible_devices: Vec<_> = if state.sidebar.devices_expanded || all_devices.len() <= 5 {
                             all_devices.clone()
@@ -183,8 +280,9 @@ pub fn render(
                             } else {
                                 format!("▼ +{} daha", all_devices.len() - 5)
                             };
+                            let btn_w = (ui.available_width() - t.spacing.sm * 2.0).max(48.0);
                             let expand_btn = ui.add_sized(
-                                Vec2::new(ui.available_width() - t.spacing.sm * 2.0, 20.0),
+                                Vec2::new(btn_w, 20.0),
                                 egui::Button::new(RichText::new(text).color(c.text_hint()).size(10.0))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE),
@@ -227,17 +325,59 @@ pub fn render(
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(&rpath)
                                 .to_string();
+                            let is_r_active = state.nav.current_path == rpath
+                                && state.panels.active == crate::state::ActivePanel::None;
                             let r_nav = rpath.clone();
-                            quick_item(ui, t, state, icon(t, "folder"), &label, Some(rpath.clone()), move |s| {
-                                s.panels.close_modal_or_canvas();
-                                s.navigate(r_nav);
-                            });
+                            nemo_place_row(
+                                ui,
+                                t,
+                                state,
+                                icon(t, "recent"),
+                                &label,
+                                Some(rpath.clone()),
+                                is_r_active,
+                                None,
+                                move |s| {
+                                    s.active_tag_filter = None;
+                                    s.panels.close_modal_or_canvas();
+                                    s.navigate(r_nav);
+                                },
+                            );
                         }
                     }
                 }
                 ui.add_space(sp.md);
 
-                // ── Quick Actions ─────────────────────────────────────────────
+                // ── Network (Nemo tarzı) ──────────────────────────────────────
+                if collapsible_section_header(
+                    ui,
+                    t,
+                    "mod_network",
+                    "NETWORK",
+                    &mut state.sidebar.modern_network_expanded,
+                    None,
+                )
+                .0
+                {
+                    ui.add_space(sp.xs);
+                    let is_net_active = state.panels.active == crate::state::ActivePanel::Network;
+                    nemo_place_row(
+                        ui,
+                        t,
+                        state,
+                        icon(t, "network"),
+                        "Network",
+                        None,
+                        is_net_active,
+                        None,
+                        |s| {
+                            s.panels.open_network();
+                        },
+                    );
+                }
+                ui.add_space(sp.md);
+
+                // ── Quick Tools ───────────────────────────────────────────────
                 if collapsible_section_header(
                     ui,
                     t,
@@ -249,7 +389,16 @@ pub fn render(
                 .0
                 {
                     ui.add_space(sp.xs);
-                    render_shared_quick_items(ui, t, state);
+                    quick_item(ui, t, state, icon(t, "drive"), "Devices", None, |s| {
+                        s.open_devices_page();
+                    });
+                    quick_item(ui, t, state, icon(t, "disk"), "Depolama & Temizlik", None, |s| {
+                        s.open_storage_page(None);
+                    });
+                    quick_item(ui, t, state, icon(t, "terminal"), "Terminal", None, |s| {
+                        let cur = s.active_context_path();
+                        s.toggle_terminal(Some(cur));
+                    });
                 }
             }
 
@@ -298,6 +447,33 @@ pub fn render(
 // ── Section header ─────────────────────────────────────────────────────────
 
 /// Harici SCSS/Lua teması `text-shadow: true` açarsa resimli arkaplanda okunabilirlik gölgesi çizer.
+/// Piksel genişliğine göre metni taşmadan üç nokta (`…`) ile kırpar.
+fn truncate_sidebar_text_to_width(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    if max_w <= 6.0 {
+        return String::new();
+    }
+    ui.fonts(|fonts| {
+        let full_w = fonts.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).rect.width();
+        if full_w <= max_w {
+            return text.to_string();
+        }
+        let ell_w = fonts.layout_no_wrap("…".to_string(), font.clone(), Color32::WHITE).rect.width();
+        let target = (max_w - ell_w).max(0.0);
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut cand = out.clone();
+            cand.push(ch);
+            let cw = fonts.layout_no_wrap(cand, font.clone(), Color32::WHITE).rect.width();
+            if cw > target {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    })
+}
+
 fn draw_sidebar_text(
     ui: &Ui,
     t: &AexTheme,
@@ -318,6 +494,185 @@ fn draw_sidebar_text(
         );
     }
     ui.painter().text(pos, align, text, font, color);
+}
+
+fn draw_sidebar_text_truncated(
+    ui: &Ui,
+    t: &AexTheme,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) {
+    let fitted = truncate_sidebar_text_to_width(ui, text, &font, max_w);
+    draw_sidebar_text(ui, t, pos, align, &fitted, font, color);
+}
+
+fn drive_usage_frac(state: &AppState, mount_point: &str) -> Option<f32> {
+    let mp = mount_point.trim_end_matches('/');
+    let matched = state.sidebar.drives.iter().find(|d| {
+        let dm = d.mount_point.trim_end_matches('/');
+        (mp.is_empty() && dm.is_empty()) || (!mp.is_empty() && dm == mp)
+    }).or_else(|| {
+        if mount_point.starts_with("/home") {
+            state.sidebar.drives.iter().find(|d| d.mount_point == "/")
+        } else {
+            None
+        }
+    });
+    matched.and_then(|d| if d.total > 0 { Some((d.used as f32 / d.total as f32).clamp(0.0, 1.0)) } else { None })
+}
+
+fn resolve_bookmark_icon(t: &AexTheme, bm_path: &str, bm_icon: &str) -> &'static str {
+    if bm_path == "/" && bm_icon == "server" {
+        icon(t, "drive")
+    } else {
+        sidebar_icon(t, bm_icon)
+    }
+}
+
+fn nemo_place_row(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    icon_str: &str,
+    label: &str,
+    drop_or_nav_path: Option<String>,
+    is_active: bool,
+    usage_frac: Option<f32>,
+    on_click: impl FnOnce(&mut AppState),
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+
+    let resp = sidebar_row(ui, t, is_active);
+    let rect = resp.rect;
+
+    let pointer_over = ui.ctx().pointer_interact_pos()
+        .or_else(|| ui.ctx().pointer_hover_pos())
+        .map(|p| rect.contains(p))
+        .unwrap_or(false);
+    let is_self_dragged = if let Some(ref target) = drop_or_nav_path {
+        state.drag.sources.iter().any(|src| {
+            src == target || std::path::Path::new(target.as_str()).starts_with(std::path::Path::new(src))
+        })
+    } else {
+        false
+    };
+    let is_drag_over = state.drag.dragging && drop_or_nav_path.is_some() && pointer_over && !is_self_dragged;
+
+    if is_drag_over {
+        if let Some(ref target) = drop_or_nav_path {
+            state.drag.target_dir = Some(target.clone());
+        }
+        ui.painter().rect_filled(
+            rect,
+            Rounding::same(s.radius_sm),
+            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 45),
+        );
+        ui.painter().rect_stroke(rect, Rounding::same(s.radius_sm), Stroke::new(1.5_f32, c.accent()));
+    }
+
+    let text_x = rect.min.x + sp.md + 22.0;
+    let max_w = (rect.right() - sp.sm - text_x).max(16.0);
+    let text_y = if usage_frac.is_some() { rect.center().y - 1.5 } else { rect.center().y };
+
+    ui.painter().text(
+        Pos2::new(rect.min.x + sp.md + 2.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        icon_str,
+        FontId::new(t.icons.size_sm, FontFamily::Monospace),
+        if is_active || is_drag_over { c.accent() } else { c.text_secondary() },
+    );
+    draw_sidebar_text_truncated(
+        ui,
+        t,
+        Pos2::new(text_x, text_y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(t.typography.size_sm, FontFamily::Proportional),
+        if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() },
+        max_w,
+    );
+
+    if let Some(frac) = usage_frac {
+        let track_w = max_w.min(96.0);
+        if track_w >= 18.0 {
+            let track_rect = Rect::from_min_size(
+                Pos2::new(text_x, rect.bottom() - 4.0),
+                Vec2::new(track_w, 2.0),
+            );
+            ui.painter().rect_filled(track_rect, Rounding::same(1.0), c.bg_surface1());
+            let fill_col = if frac >= 0.90 {
+                c.danger()
+            } else if frac >= 0.75 {
+                c.warning()
+            } else {
+                c.accent()
+            };
+            if frac > 0.0 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track_rect.min, Vec2::new(track_w * frac, 2.0)),
+                    Rounding::same(1.0),
+                    fill_col,
+                );
+            }
+        }
+    }
+
+    let resp = if let Some(ref p) = drop_or_nav_path {
+        if p != label {
+            resp.on_hover_text(p)
+        } else {
+            resp
+        }
+    } else {
+        resp
+    };
+
+    if resp.clicked() {
+        on_click(state);
+    }
+
+    if let Some(ref target_path) = drop_or_nav_path {
+        let tp = target_path.clone();
+        resp.context_menu(|ui| {
+            if ui.button("Yeni Sekmede Aç / Open in New Tab").clicked() {
+                state.panels.close_modal_or_canvas();
+                state.open_in_new_tab(tp.clone());
+                ui.close_menu();
+            }
+            if ui.button("Open").clicked() {
+                state.panels.close_modal_or_canvas();
+                state.navigate(tp.clone());
+                ui.close_menu();
+            }
+        });
+    }
+
+    if is_drag_over && ui.input(|i| i.pointer.any_released()) {
+        if let Some(dest) = drop_or_nav_path {
+            let is_trash = dest == "trash:" || dest == "trash:///"
+                || dest == crate::backend::fs_ops::resolve_trash_dir().to_string_lossy().as_ref()
+                || dest.contains("/.local/share/Trash");
+            if is_trash {
+                let paths = state.drag.sources.clone();
+                state.drag.cancel();
+                for p in paths {
+                    crate::backend::fs_ops::delete_item(p, false).ok();
+                }
+                state.refresh();
+            } else {
+                let sources = state.drag.sources.clone();
+                let copy = state.drag.copy_mode;
+                state.drag.cancel();
+                state.start_transfer_drag(sources, dest, copy);
+            }
+        }
+    }
 }
 
 fn tag_filter_row(
@@ -362,18 +717,18 @@ fn collapsible_section_header(
     id_salt: &str,
     label: &str,
     expanded: &mut bool,
-    plus_tooltip: Option<&str>,
+    action_btn: Option<(&str, &str)>,
 ) -> (bool, bool) {
     let c = &t.colors;
     let sp = &t.spacing;
     let s = &t.shape;
-    let w = (ui.available_width() - sp.sm * 2.0).max(80.0);
+    let w = (ui.available_width() - sp.sm * 2.0).max(48.0);
     let (hdr_rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(w + sp.sm, 21.0), Sense::click());
-    let plus_rect = Rect::from_center_size(Pos2::new(hdr_rect.right() - 12.0, hdr_rect.center().y), Vec2::new(18.0, 18.0));
+    let btn_rect = Rect::from_center_size(Pos2::new(hdr_rect.right() - 12.0, hdr_rect.center().y), Vec2::new(18.0, 18.0));
     let ptr = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos());
-    let plus_hov = plus_tooltip.is_some() && ptr.map_or(false, |p| plus_rect.contains(p));
+    let btn_hov = action_btn.is_some() && ptr.map_or(false, |p| btn_rect.contains(p));
 
-    if hdr_resp.hovered() && !plus_hov {
+    if hdr_resp.hovered() && !btn_hov {
         ui.painter().rect_filled(
             hdr_rect.shrink2(Vec2::new(4.0, 1.0)),
             Rounding::same(s.radius_sm),
@@ -385,43 +740,52 @@ fn collapsible_section_header(
         ui.painter(),
         Pos2::new(hdr_rect.min.x + sp.sm + 5.0, hdr_rect.center().y),
         *expanded,
-        if hdr_resp.hovered() { c.accent() } else { c.text_hint() },
+        if hdr_resp.hovered() && !btn_hov { c.accent() } else { c.text_hint() },
     );
-    ui.painter().text(
+    let hdr_max_w = (hdr_rect.right() - if action_btn.is_some() { 26.0 } else { 8.0 } - (hdr_rect.min.x + sp.sm + 16.0)).max(16.0);
+    draw_sidebar_text_truncated(
+        ui,
+        t,
         Pos2::new(hdr_rect.min.x + sp.sm + 16.0, hdr_rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(t.typography.size_xs, FontFamily::Proportional),
         if *expanded { c.text_hint() } else { c.text_secondary() },
+        hdr_max_w,
     );
 
-    if let Some(_tip) = plus_tooltip {
-        if plus_hov {
+    if let Some((glyph, _tip)) = action_btn {
+        if btn_hov {
             ui.painter().rect_filled(
-                plus_rect,
+                btn_rect,
                 Rounding::same(3.0),
                 Color32::from_rgba_unmultiplied(c.bg_surface1().r(), c.bg_surface1().g(), c.bg_surface1().b(), 190),
             );
         }
         ui.painter().text(
-            plus_rect.center(),
+            btn_rect.center(),
             Align2::CENTER_CENTER,
-            "+",
-            FontId::new(13.0, FontFamily::Proportional),
-            if plus_hov { c.accent() } else { c.text_hint() },
+            glyph,
+            FontId::new(12.5, FontFamily::Proportional),
+            if btn_hov { c.accent() } else { c.text_hint() },
         );
     }
 
     let _ = id_salt;
-    let mut plus_clicked = false;
+    let hdr_resp = if let Some((_, tip)) = action_btn {
+        if btn_hov { hdr_resp.on_hover_text(tip) } else { hdr_resp }
+    } else {
+        hdr_resp
+    };
+    let mut action_clicked = false;
     if hdr_resp.clicked() {
-        if plus_hov {
-            plus_clicked = true;
+        if btn_hov {
+            action_clicked = true;
         } else {
             *expanded = !*expanded;
         }
     }
-    (*expanded, plus_clicked)
+    (*expanded, action_clicked)
 }
 
 fn render_windows_nav_row(ui: &mut Ui, t: &AexTheme, glyph: &str, label: &str, is_active: bool) -> Response {
@@ -997,7 +1361,7 @@ fn render_windows_quick_access(
             ui.painter().text(
                 Pos2::new(chevron_rect.right() + 4.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                sidebar_icon(t, &bm.icon),
+                resolve_bookmark_icon(t, &bm.path, &bm.icon),
                 FontId::new(t.icons.size_sm, FontFamily::Monospace),
                 icon_col,
             );
@@ -1257,7 +1621,7 @@ fn render_windows_this_pc(
             } else if is_ntfs {
                 icon(t, "ntfs")
             } else if dev.mount_point.as_deref() == Some("/") {
-                icon(t, "server")
+                icon(t, "drive")
             } else if dev.is_mounted {
                 icon(t, "drive")
             } else {
@@ -1468,7 +1832,7 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark,
     }
 
     // Icon
-    let icon_str = sidebar_icon(t, &bm_icon);
+    let icon_str = resolve_bookmark_icon(t, &bm_path, &bm_icon);
     let icon_color = if bm_color.is_empty() {
         if is_active || is_drag_over { c.accent() } else { c.text_secondary() }
     } else {
@@ -1485,14 +1849,17 @@ fn bookmark_item(ui: &mut Ui, t: &AexTheme, state: &mut AppState, bm: &Bookmark,
 
     // Label
     let text_color = if is_active || is_drag_over { c.text_primary() } else { c.text_secondary() };
-    draw_sidebar_text(
+    let bm_text_x = item_rect.min.x + sp.md + 22.0;
+    let bm_max_w = (item_rect.right() - sp.sm - bm_text_x).max(16.0);
+    draw_sidebar_text_truncated(
         ui,
         t,
-        item_rect.min + Vec2::new(sp.md + 22.0, item_rect.height() / 2.0),
+        Pos2::new(bm_text_x, item_rect.center().y),
         Align2::LEFT_CENTER,
         &bm_name,
         FontId::new(t.typography.size_sm, FontFamily::Proportional),
         text_color,
+        bm_max_w,
     );
 
     if resp.clicked() {
@@ -1560,7 +1927,7 @@ fn device_sidebar_item(
         state.sidebar.drives.iter().find(|d| &d.mount_point == mp || &d.device == &dev.device)
     });
 
-    let w = ui.available_width() - t.spacing.sm * 2.0;
+    let w = (ui.available_width() - t.spacing.sm * 2.0).max(48.0);
     let has_usage = drive_info.is_some() && dev.is_mounted;
     let h = if has_usage { 38.0_f32 } else { 34.0_f32 };
 
@@ -1591,7 +1958,7 @@ fn device_sidebar_item(
         let dev_icon = if is_ntfs {
             icon(t, "ntfs")
         } else if dev.mount_point.as_deref() == Some("/") {
-            icon(t, "server")
+            icon(t, "drive")
         } else if dev.is_mounted {
             icon(t, "drive")
         } else {
@@ -1614,13 +1981,9 @@ fn device_sidebar_item(
             icon_color,
         );
 
-        // Label (name) — uzun adları yapay 21 karakterde kesme, tam genişliğe göre kırp
-        let friendly = dev.friendly_name();
-        let display_name = if friendly.chars().count() > 28 {
-            format!("{}…", friendly.chars().take(27).collect::<String>())
-        } else {
-            friendly.clone()
-        };
+        let right_pad = if dev.is_user_unmountable() { sp.md + 20.0 } else { sp.sm + 6.0 };
+        let text_x = rect.min.x + sp.md + 22.0;
+        let text_max_w = (rect.right() - right_pad - text_x).max(16.0);
 
         let name_color = if is_active || dev.is_mounted || resp.hovered() {
             c.text_primary()
@@ -1630,23 +1993,20 @@ fn device_sidebar_item(
             c.text_secondary()
         };
 
-        let label_clip = Rect::from_min_max(
-            Pos2::new(rect.min.x + sp.md + 20.0, rect.min.y),
-            Pos2::new(rect.right() - sp.sm - 10.0, rect.max.y),
-        );
-        let lp = ui.painter().with_clip_rect(label_clip.intersect(ui.clip_rect()));
-        lp.text(
-            rect.min + Vec2::new(sp.md + 22.0, 9.0),
+        let name_font = FontId::new(t.typography.size_sm, FontFamily::Proportional);
+        let fitted_name = truncate_sidebar_text_to_width(ui, &dev.friendly_name(), &name_font, text_max_w);
+        ui.painter().text(
+            Pos2::new(text_x, rect.min.y + 9.0),
             Align2::LEFT_CENTER,
-            &display_name,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional),
+            &fitted_name,
+            name_font,
             name_color,
         );
 
-        // Subtitle (size · fstype · status)
+        // Subtitle (size · fstype · status) — dar ekranda otomatik sadeleşir ve kırpılır
         let fs_str = if dev.fs_type.is_empty() { "?" } else { &dev.fs_type };
         let pretty_sz = dev.pretty_size();
-        let sub_text = if dev.is_mounted {
+        let sub_text = if dev.is_mounted || text_max_w < 86.0 {
             format!("{} · {}", pretty_sz, fs_str)
         } else if dev.is_hidden_utility() {
             format!("{} · {} · sistem", pretty_sz, fs_str)
@@ -1654,39 +2014,43 @@ fn device_sidebar_item(
             format!("{} · {} · bağla", pretty_sz, fs_str)
         };
 
-        lp.text(
-            rect.min + Vec2::new(sp.md + 22.0, 22.0),
+        let sub_font = FontId::new(9.0, FontFamily::Proportional);
+        let fitted_sub = truncate_sidebar_text_to_width(ui, &sub_text, &sub_font, text_max_w);
+        ui.painter().text(
+            Pos2::new(text_x, rect.min.y + 22.0),
             Align2::LEFT_CENTER,
-            &sub_text,
-            FontId::new(9.0, FontFamily::Proportional),
+            &fitted_sub,
+            sub_font,
             c.text_secondary(),
         );
 
-        // Usage bar (eğer mounted ise ve drive_info varsa)
+        // Usage bar (eğer mounted ise ve drive_info varsa; dar alanda asla taşmaz)
         if let Some(d) = drive_info {
             let bar_y = rect.min.y + 32.0;
-            let bar_w = (rect.width() - (sp.md + 48.0)).max(30.0);
-            let bar_rect = Rect::from_min_size(
-                Pos2::new(rect.min.x + sp.md + 22.0, bar_y),
-                Vec2::new(bar_w, 2.5),
-            );
-            let used_frac = if d.total > 0 { (d.used as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
-            let bar_color = if used_frac > 0.90 {
-                c.danger()
-            } else if used_frac > 0.75 {
-                c.warning()
-            } else {
-                c.accent()
-            };
-
-            ui.painter().rect_filled(bar_rect, Rounding::same(1.5), c.bg_surface1());
-            if used_frac > 0.0 {
-                let fill_w = bar_rect.width() * used_frac;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
-                    Rounding::same(1.5),
-                    bar_color,
+            let bar_w = (rect.right() - right_pad - text_x).max(0.0);
+            if bar_w >= 14.0 {
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(text_x, bar_y),
+                    Vec2::new(bar_w, 2.5),
                 );
+                let used_frac = if d.total > 0 { (d.used as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let bar_color = if used_frac > 0.90 {
+                    c.danger()
+                } else if used_frac > 0.75 {
+                    c.warning()
+                } else {
+                    c.accent()
+                };
+
+                ui.painter().rect_filled(bar_rect, Rounding::same(1.5), c.bg_surface1());
+                if used_frac > 0.0 {
+                    let fill_w = bar_rect.width() * used_frac;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                        Rounding::same(1.5),
+                        bar_color,
+                    );
+                }
             }
         }
 
@@ -1792,7 +2156,7 @@ fn adb_sidebar_item(
     let target_path = crate::backend::adb::make_adb_path(&adb_dev.serial, "/sdcard");
     let is_active = state.nav.current_path.starts_with(&format!("adb://{}", adb_dev.serial));
 
-    let w = ui.available_width() - t.spacing.sm * 2.0;
+    let w = (ui.available_width() - t.spacing.sm * 2.0).max(48.0);
     let has_usage = adb_dev.is_authorized && adb_dev.total_storage > 0;
     let h = if has_usage { 38.0_f32 } else { 34.0_f32 };
 
@@ -1836,7 +2200,9 @@ fn adb_sidebar_item(
             icon_color,
         );
 
-        // Display Name
+        // Display Name (piksel genişliğine göre taşmadan kırp)
+        let adb_text_x = rect.min.x + sp.md + 22.0;
+        let adb_max_w = (rect.right() - sp.sm - 6.0 - adb_text_x).max(16.0);
         let display_name = adb_dev.display_name();
         let name_color = if is_active {
             c.text_primary()
@@ -1846,11 +2212,13 @@ fn adb_sidebar_item(
             c.text_hint()
         };
 
+        let name_font = FontId::new(t.typography.size_sm, FontFamily::Proportional);
+        let fitted_name = truncate_sidebar_text_to_width(ui, &display_name, &name_font, adb_max_w);
         ui.painter().text(
-            rect.min + Vec2::new(sp.md + 22.0, 9.0),
+            Pos2::new(adb_text_x, rect.min.y + 9.0),
             Align2::LEFT_CENTER,
-            &display_name,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional),
+            &fitted_name,
+            name_font,
             name_color,
         );
 
@@ -1866,39 +2234,43 @@ fn adb_sidebar_item(
             format!("{} (check phone)", adb_dev.state)
         };
 
+        let sub_font = FontId::new(9.0, FontFamily::Proportional);
+        let fitted_sub = truncate_sidebar_text_to_width(ui, &sub_text, &sub_font, adb_max_w);
         ui.painter().text(
-            rect.min + Vec2::new(sp.md + 22.0, 22.0),
+            Pos2::new(adb_text_x, rect.min.y + 22.0),
             Align2::LEFT_CENTER,
-            &sub_text,
-            FontId::new(9.0, FontFamily::Proportional),
+            &fitted_sub,
+            sub_font,
             if adb_dev.is_authorized { c.text_disabled() } else { c.warning() },
         );
 
-        // Usage bar (eğer yetkili ve alan bilgisi varsa)
+        // Usage bar (eğer yetkili ve alan bilgisi varsa; dar alanda taşmaz)
         if has_usage {
             let bar_y = rect.min.y + 32.0;
-            let bar_w = (rect.width() - (sp.md + 24.0)).max(30.0);
-            let bar_rect = Rect::from_min_size(
-                Pos2::new(rect.min.x + sp.md + 22.0, bar_y),
-                Vec2::new(bar_w, 2.5),
-            );
-            let used_frac = (adb_dev.used_storage as f32 / adb_dev.total_storage as f32).clamp(0.0, 1.0);
-            let bar_color = if used_frac > 0.90 {
-                c.danger()
-            } else if used_frac > 0.75 {
-                c.warning()
-            } else {
-                Color32::from_rgb(164, 198, 57)
-            };
-
-            ui.painter().rect_filled(bar_rect, Rounding::same(1.5), c.bg_surface1());
-            if used_frac > 0.0 {
-                let fill_w = bar_rect.width() * used_frac;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
-                    Rounding::same(1.5),
-                    bar_color,
+            let bar_w = adb_max_w.max(0.0);
+            if bar_w >= 14.0 {
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(adb_text_x, bar_y),
+                    Vec2::new(bar_w, 2.5),
                 );
+                let used_frac = (adb_dev.used_storage as f32 / adb_dev.total_storage as f32).clamp(0.0, 1.0);
+                let bar_color = if used_frac > 0.90 {
+                    c.danger()
+                } else if used_frac > 0.75 {
+                    c.warning()
+                } else {
+                    Color32::from_rgb(164, 198, 57)
+                };
+
+                ui.painter().rect_filled(bar_rect, Rounding::same(1.5), c.bg_surface1());
+                if used_frac > 0.0 {
+                    let fill_w = bar_rect.width() * used_frac;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                        Rounding::same(1.5),
+                        bar_color,
+                    );
+                }
             }
         }
     }
@@ -2006,14 +2378,17 @@ fn quick_item(
         FontId::new(t.icons.size_sm, FontFamily::Monospace),
         if is_drag_over { c.accent() } else { c.text_secondary() },
     );
-    draw_sidebar_text(
+    let q_text_x = rect.min.x + sp.md + 22.0;
+    let q_max_w = (rect.right() - sp.sm - q_text_x).max(16.0);
+    draw_sidebar_text_truncated(
         ui,
         t,
-        rect.min + Vec2::new(sp.md + 22.0, rect.height() / 2.0),
+        Pos2::new(q_text_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(t.typography.size_sm, FontFamily::Proportional),
         if is_drag_over { c.text_primary() } else { c.text_secondary() },
+        q_max_w,
     );
 
     if resp.clicked() { on_click(state); }
@@ -2062,7 +2437,7 @@ fn quick_item(
 fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
     let c = &t.colors;
     let s = &t.shape;
-    let w = ui.available_width() - t.spacing.sm * 2.0;
+    let w = (ui.available_width() - t.spacing.sm * 2.0).max(48.0);
     let h = t.layout.item_height;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());

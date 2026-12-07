@@ -2174,7 +2174,7 @@ fn default_bookmarks() -> Vec<Bookmark> {
         Bookmark {
             name: "Root".into(),
             path: "/".into(),
-            icon: "server".into(),
+            icon: "hdd".into(),
             pinned: false,
             order: 7,
             color: String::new(),

@@ -6438,7 +6438,7 @@ mod tests {
         assert!(texts_deep.iter().any(|(t, _)| t == "Level2"));
         assert!(texts_deep.iter().any(|(t, _)| t == "Level3"), "Derin alt klasör Level3 özyinelemeli görünmeli");
 
-        // 2. Modern tasarım katlanabilir gruplar (BOOKMARKS, COMPUTER, RECENT, QUICK + Network)
+        // 2. Modern tasarım Nemo esintili katlanabilir gruplar (MY COMPUTER, BOOKMARKS, DEVICES, RECENT, NETWORK, QUICK)
         st.perf_settings.windows_style_bookmarks = false;
         st.sidebar.push_recent_dir(&l2_s);
         let mctx = egui::Context::default();
@@ -6455,16 +6455,19 @@ mod tests {
         );
         let mut mod_texts = Vec::new();
         collect_rendered_text_galleys(&out_mod.shapes, &mut mod_texts);
+        assert!(mod_texts.iter().any(|(t, _)| t == "MY COMPUTER"));
         assert!(mod_texts.iter().any(|(t, _)| t == "BOOKMARKS"));
-        assert!(mod_texts.iter().any(|(t, _)| t == "COMPUTER"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "DEVICES"));
         assert!(mod_texts.iter().any(|(t, _)| t == "RECENT"));
+        assert!(mod_texts.iter().any(|(t, _)| t == "NETWORK"));
         assert!(mod_texts.iter().any(|(t, _)| t == "QUICK"));
         assert!(mod_texts.iter().any(|(t, _)| t == "Network"), "Modern sol kenar çubuğunda Network olmalı");
         assert!(mod_texts.iter().any(|(t, _)| t == "Level2"), "RECENT grubunda son klasör görünmeli");
+        assert!(mod_texts.iter().any(|(t, _)| t.contains("Dosya Sistemi")));
 
-        // RECENT & COMPUTER katlanınca içerikleri gizlenmeli
+        // RECENT & DEVICES katlanınca içerikleri gizlenmeli
         st.sidebar.modern_recent_expanded = false;
-        st.sidebar.modern_computer_expanded = false;
+        st.sidebar.modern_devices_expanded = false;
         let out_mod_collapsed = mctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 1400.0))),
@@ -6479,8 +6482,46 @@ mod tests {
         let mut mod_coll_texts = Vec::new();
         collect_rendered_text_galleys(&out_mod_collapsed.shapes, &mut mod_coll_texts);
         assert!(mod_coll_texts.iter().any(|(t, _)| t == "RECENT"));
+        assert!(mod_coll_texts.iter().any(|(t, _)| t == "DEVICES"));
         assert!(!mod_coll_texts.iter().any(|(t, _)| t == "Level2"), "RECENT kapatılınca içeriği gizlenmeli");
-        assert!(!mod_coll_texts.iter().any(|(t, _)| t.contains("IsoDisk")), "COMPUTER kapatılınca diskler gizlenmeli");
+        assert!(!mod_coll_texts.iter().any(|(t, _)| t.contains("IsoDisk")), "DEVICES kapatılınca diskler gizlenmeli");
+
+        // 3. Dar ekran: 130px yan çubukta cihazlar taşmadan kısaltılmalı ve Diskler sayfasında filtreler iç içe girmemeli
+        st.sidebar.modern_devices_expanded = true;
+        let out_narrow_sb = mctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 900.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::left("mod_narrow_sb").exact_width(130.0).show(c, |ui| {
+                    crate::ui::sidebar::render(ui, &theme, &mut st, &tx, &rt);
+                });
+                egui::CentralPanel::default().show(c, |ui| {
+                    crate::ui::devices_view::render(ui, &theme, &mut st, &tx);
+                });
+            },
+        );
+        let mut narrow_texts = Vec::new();
+        collect_rendered_text_galleys(&out_narrow_sb.shapes, &mut narrow_texts);
+        let mut narrow_y_pos: Vec<(String, f32)> = Vec::new();
+        fn visit_y(s: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                egui::Shape::Text(ts) => out.push((ts.galley.job.text.clone(), ts.pos.y)),
+                egui::Shape::Vec(v) => v.iter().for_each(|x| visit_y(x, out)),
+                _ => {}
+            }
+        }
+        for cs in &out_narrow_sb.shapes {
+            visit_y(&cs.shape, &mut narrow_y_pos);
+        }
+        let title_y = narrow_y_pos.iter().find(|(t, _)| t.contains("Diskler & Cihazlar")).map(|(_, y)| *y).unwrap_or(0.0);
+        let sys_y = narrow_y_pos.iter().find(|(t, _)| t.contains("Sistem Diskleri")).map(|(_, y)| *y).unwrap_or(0.0);
+        assert!(sys_y > title_y + 12.0, "Dar pencerede checkbox satırı başlığın altına inmeli (title_y={}, sys_y={})", title_y, sys_y);
+        assert!(
+            narrow_texts.iter().filter(|(t, _)| t.contains("IsoDisk")).all(|(_, w)| *w <= 120.0),
+            "Dar 130px kenar çubuğunda cihaz etiketi taşmamalı"
+        );
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }
