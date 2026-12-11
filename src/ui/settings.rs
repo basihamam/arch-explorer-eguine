@@ -2183,6 +2183,40 @@ fn studio_bootstrap_css_template(accent_hex: &str) -> String {
     )
 }
 
+fn studio_apply_imported_bundle(
+    ctx: &Context,
+    state: &mut AppState,
+    engine: &mut ThemeEngine,
+    bundle_path: &std::path::Path,
+    edit_chooser: bool,
+    is_chooser_mode: bool,
+    draft_id: Id,
+) {
+    match crate::theme::import_theme_bundle(bundle_path) {
+        Ok((new_id, _dir)) => {
+            engine.refresh_available();
+            ctx.data_mut(|d| {
+                d.remove::<Vec<crate::theme::ThemeMeta>>(Id::new("settings_themes_cache"));
+                d.remove_by_type::<Vec<crate::theme::ThemeMeta>>();
+                d.remove_temp::<(String, AexTheme)>(draft_id);
+            });
+            if edit_chooser {
+                state.perf_settings.chooser_theme_id = new_id.clone();
+                engine.invalidate_chooser_theme_cache();
+                state.save_perf_settings();
+                if is_chooser_mode {
+                    let resolved = engine.resolve_chooser_theme(&new_id);
+                    ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&resolved));
+                }
+            } else {
+                engine.switch_to(&new_id, ctx);
+            }
+            state.notify.success(format!("Tema paketi içe aktarıldı ve uygulandı: {}", new_id));
+        }
+        Err(err) => state.notify.error(err),
+    }
+}
+
 fn tab_theme_studio(
     ui: &mut Ui,
     t: &AexTheme,
@@ -2565,6 +2599,259 @@ fn tab_theme_studio(
                 }
             });
     });
+    ui.add_space(sp.md);
+
+    // 5. Extension Badge & Color Rules
+    section(ui, t, "UZANTI BAZLI ÖZEL ROZET & RENK KURALLARI (.ext-*)");
+    ui.add_space(sp.xs);
+    ui.label(
+        RichText::new("Örnek: .rs -> #dea584 / RUST, .blend -> #ea7600 / 3D. CSS kutusunda `.ext-rs { color: #...; badge: \"RUST\"; }` de yazılabilir.")
+            .color(c.text_hint())
+            .size(10.5),
+    );
+    ui.add_space(sp.xs);
+
+    let ext_draft_id = Id::new("studio_ext_rule_draft");
+    let (mut new_ext, mut new_col, mut new_badge): (String, String, String) = ctx.data_mut(|d| {
+        d.get_temp(ext_draft_id)
+            .unwrap_or_else(|| (String::new(), working.colors.accent.clone(), String::new()))
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Uzantı:").color(c.text_secondary()).size(t.typography.size_xs));
+        ui.add(egui::TextEdit::singleline(&mut new_ext).desired_width(64.0).hint_text("rs"));
+
+        let mut pick_col = crate::theme::types::hex_to_color32(&new_col);
+        if ui.color_edit_button_srgba(&mut pick_col).changed() {
+            new_col = format_color32_hex(pick_col);
+        }
+        ui.add(egui::TextEdit::singleline(&mut new_col).desired_width(76.0).font(FontId::monospace(11.0)));
+
+        ui.label(RichText::new("Rozet:").color(c.text_secondary()).size(t.typography.size_xs));
+        ui.add(egui::TextEdit::singleline(&mut new_badge).desired_width(72.0).hint_text("RUST"));
+
+        if ui
+            .add(
+                egui::Button::new(RichText::new("+ Kural Ekle").size(11.0).color(Color32::WHITE))
+                    .fill(c.accent())
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            let clean_e = crate::theme::types::AexComponents::normalize_ext_key(&new_ext);
+            if !clean_e.is_empty() {
+                let col_norm = crate::theme::external_style::normalize_color_token(&new_col)
+                    .unwrap_or_else(|| new_col.clone());
+                let badge_val = if new_badge.trim().is_empty() {
+                    clean_e.to_uppercase()
+                } else {
+                    new_badge.trim().to_string()
+                };
+                working.components.upsert_extension_rule(&clean_e, &col_norm, &badge_val);
+                new_ext.clear();
+                new_badge.clear();
+                dirty = true;
+                save_now = true;
+            }
+        }
+
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Örnek Kurallar (rs/py/blend)").size(11.0).color(c.text_secondary()))
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            working.components.upsert_extension_rule("rs", "#dea584", "RUST");
+            working.components.upsert_extension_rule("py", "#4b8bbe", "PY");
+            working.components.upsert_extension_rule("blend", "#f5792a", "3D");
+            working.components.upsert_extension_rule("stl", "#2de2cf", "CAD");
+            dirty = true;
+            save_now = true;
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(ext_draft_id, (new_ext, new_col, new_badge)));
+
+    if !working.components.extension_rules.is_empty() {
+        ui.add_space(sp.xs);
+        let mut to_remove: Option<String> = None;
+        for rule in &mut working.components.extension_rules {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(".{}", rule.extension))
+                        .color(c.accent())
+                        .size(t.typography.size_xs)
+                        .monospace()
+                        .strong(),
+                );
+                let mut rc = if rule.color.trim().is_empty() {
+                    c.text_secondary()
+                } else {
+                    crate::theme::types::hex_to_color32(&rule.color)
+                };
+                let sw = ui.color_edit_button_srgba(&mut rc);
+                if sw.changed() {
+                    rule.color = format_color32_hex(rc);
+                    dirty = true;
+                    if !sw.dragged() {
+                        save_now = true;
+                    }
+                }
+                if sw.drag_stopped() {
+                    save_now = true;
+                }
+                if ui.add(egui::TextEdit::singleline(&mut rule.color).desired_width(74.0).font(FontId::monospace(10.5))).changed() {
+                    dirty = true;
+                }
+                if ui.add(egui::TextEdit::singleline(&mut rule.badge).desired_width(72.0).hint_text("ROZET")).changed() {
+                    dirty = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").size(11.0).color(c.danger()))
+                            .fill(c.bg_surface0())
+                            .stroke(Stroke::new(1.0_f32, c.border()))
+                            .rounding(Rounding::same(s.radius_sm)),
+                    )
+                    .clicked()
+                {
+                    to_remove = Some(rule.extension.clone());
+                }
+            });
+        }
+        if let Some(rm_ext) = to_remove {
+            working.components.remove_extension_rule(&rm_ext);
+            dirty = true;
+            save_now = true;
+        }
+    }
+    ui.add_space(sp.md);
+
+    // 6. Theme Bundle (.aexpack) Export / Import with Assets
+    section(ui, t, "HAZIR TEMA PAKETİ DIŞA / İÇE AKTAR (.aexpack + VARLIKLAR)");
+    ui.add_space(sp.xs);
+
+    let bundle_id = if edit_chooser {
+        crate::theme::chooser_theme_id_for(&chooser_base)
+    } else {
+        engine.active_id.trim_end_matches(".aex").to_string()
+    };
+    let suggested_out = crate::theme::default_bundle_export_path(&bundle_id);
+
+    let import_path_id = Id::new("studio_bundle_import_path");
+    let mut import_path_str: String = ctx.data_mut(|d| d.get_temp(import_path_id).unwrap_or_default());
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Bu Temayı Paketle & Dışa Aktar (.aexpack)").size(11.0).color(Color32::WHITE))
+                    .fill(c.accent())
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .on_hover_text(format!("Tüm renkler, CSS kuralları ve duvar kağıdı/GIF varlıklarını paketler:\n{}", suggested_out.display()))
+            .clicked()
+        {
+            match crate::theme::export_theme_bundle(&bundle_id, &working, &suggested_out) {
+                Ok(written) => {
+                    import_path_str = written.to_string_lossy().to_string();
+                    state.notify.success(format!("Tema paketi dışa aktarıldı: {}", written.display()));
+                }
+                Err(err) => {
+                    state.notify.error(err);
+                }
+            }
+        }
+        if let Some(parent_dir) = suggested_out.parent() {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Çıktı Klasörünü Aç").size(11.0).color(c.text_secondary()))
+                        .fill(c.bg_surface0())
+                        .stroke(Stroke::new(1.0_f32, c.border()))
+                        .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                let _ = std::fs::create_dir_all(parent_dir);
+                let _ = std::process::Command::new("xdg-open")
+                    .env("GTK_USE_PORTAL", "1")
+                    .arg(parent_dir)
+                    .spawn();
+            }
+        }
+    });
+
+    ui.add_space(sp.xs);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Paket Yolu:").color(c.text_secondary()).size(t.typography.size_xs));
+        ui.add(
+            egui::TextEdit::singleline(&mut import_path_str)
+                .desired_width(320.0)
+                .hint_text("/home/.../tema.aexpack veya .zip"),
+        );
+        if ui
+            .add(
+                egui::Button::new(RichText::new("İçe Aktar & Uygula").size(11.0).color(Color32::WHITE))
+                    .fill(c.accent_dim())
+                    .stroke(Stroke::new(1.0_f32, c.accent()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            let trimmed = import_path_str.trim();
+            if trimmed.is_empty() {
+                state.notify.error("Önce bir .aexpack veya .zip dosya yolu girin".to_string());
+            } else {
+                studio_apply_imported_bundle(
+                    &ctx,
+                    state,
+                    engine,
+                    std::path::Path::new(trimmed),
+                    edit_chooser,
+                    is_chooser_mode,
+                    draft_id,
+                );
+            }
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(import_path_id, import_path_str));
+
+    let discovered = crate::theme::discover_importable_bundles();
+    if !discovered.is_empty() {
+        ui.add_space(sp.xs);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Bulunan Paketler:").color(c.text_hint()).size(10.5));
+            for bundle_p in discovered.iter().take(6) {
+                let lbl = bundle_p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).size(10.5).color(c.accent()))
+                            .fill(c.bg_surface0())
+                            .stroke(Stroke::new(1.0_f32, c.border()))
+                            .rounding(Rounding::same(s.radius_sm)),
+                    )
+                    .on_hover_text(bundle_p.to_string_lossy().to_string())
+                    .clicked()
+                {
+                    studio_apply_imported_bundle(
+                        &ctx,
+                        state,
+                        engine,
+                        bundle_p,
+                        edit_chooser,
+                        is_chooser_mode,
+                        draft_id,
+                    );
+                }
+            }
+        });
+    }
 
     if dirty {
         if edit_chooser {

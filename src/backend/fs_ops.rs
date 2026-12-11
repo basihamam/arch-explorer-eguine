@@ -6,7 +6,7 @@ use chrono::{DateTime, Local};
 use walkdir::WalkDir;
 use anyhow::Result;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,

@@ -5173,6 +5173,7 @@ mod tests {
             language: None,
             dir_entries: None,
             cad_data: None,
+            ..Default::default()
         }));
         assert_eq!(state.preview_cache.len(), 1);
         state.preview_cache.clear();

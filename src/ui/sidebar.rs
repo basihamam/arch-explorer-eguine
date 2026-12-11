@@ -590,12 +590,22 @@ fn nemo_place_row(
     let max_w = (rect.right() - sp.sm - text_x).max(16.0);
     let text_y = if usage_frac.is_some() { rect.center().y - 1.5 } else { rect.center().y };
 
+    let tagged_ico_col = drop_or_nav_path
+        .as_deref()
+        .and_then(|p| crate::backend::file_tags::get_tag(p))
+        .and_then(|m| m.color_tag)
+        .map(|tn| c.tag_color_by_name(&tn));
+    let ico_col = if is_active || is_drag_over {
+        tagged_ico_col.unwrap_or_else(|| c.accent())
+    } else {
+        tagged_ico_col.unwrap_or_else(|| c.text_secondary())
+    };
     ui.painter().text(
         Pos2::new(rect.min.x + sp.md + 2.0, rect.center().y),
         Align2::LEFT_CENTER,
         icon_str,
         FontId::new(t.icons.size_sm, FontFamily::Monospace),
-        if is_active || is_drag_over { c.accent() } else { c.text_secondary() },
+        ico_col,
     );
     draw_sidebar_text_truncated(
         ui,
@@ -1183,12 +1193,19 @@ fn render_windows_tree_children(
             );
         }
 
+        let tree_ico_col = if let Some(ref tn) = crate::backend::file_tags::get_tag(&sub.path).and_then(|m| m.color_tag) {
+            c.tag_color_by_name(tn)
+        } else if s_active || s_drag {
+            c.accent()
+        } else {
+            c.text_hint()
+        };
         ui.painter().text(
             Pos2::new(sub_chev_rect.right() + 2.0, sr.center().y),
             Align2::LEFT_CENTER,
             icon(t, "folder"),
             FontId::new((t.icons.size_sm * 0.90).max(10.0), FontFamily::Monospace),
-            if s_active || s_drag { c.accent() } else { c.text_hint() },
+            tree_ico_col,
         );
         draw_sidebar_text(
             ui,

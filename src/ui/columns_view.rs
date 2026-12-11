@@ -454,7 +454,7 @@ fn render_file_inspector_column(
                     ui.label(
                         RichText::new(file_icon(t, entry))
                             .size(40.0)
-                            .color(c.accent()),
+                            .color(super::icon_color_for_entry(t, entry)),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -463,12 +463,15 @@ fn render_file_inspector_column(
                             .size(t.typography.size_sm)
                             .strong(),
                     );
+                    let ext_type_lbl = if let Some((ref badge_lbl, _)) = super::extension_badge_for_entry(t, &entry.extension) {
+                        badge_lbl.clone()
+                    } else if entry.extension.is_empty() {
+                        "Dosya".to_string()
+                    } else {
+                        entry.extension.to_uppercase()
+                    };
                     ui.label(
-                        RichText::new(if entry.extension.is_empty() {
-                            "Dosya".to_string()
-                        } else {
-                            entry.extension.to_uppercase()
-                        })
+                        RichText::new(ext_type_lbl)
                         .color(c.text_hint())
                         .size(10.0),
                     );
@@ -574,7 +577,7 @@ fn draw_column_row(
     }
 
     let ico = file_icon(t, entry);
-    let ico_col = if entry.is_dir { c.accent() } else { c.text_secondary() };
+    let ico_col = super::icon_color_for_entry(t, entry);
     ui.painter().text(
         Pos2::new(rect.min.x + 8.0, rect.center().y),
         Align2::LEFT_CENTER,

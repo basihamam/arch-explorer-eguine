@@ -1607,6 +1607,301 @@ pub mod egui_bridge {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Hazır Tema Paketi Dışa / İçe Aktarma (.aexpack — .aex + assets + SCSS/Lua)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn sanitize_theme_slug(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(".aex");
+    let cleaned: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed_dashes = cleaned.trim_matches('-').to_string();
+    if trimmed_dashes.is_empty() {
+        "custom-theme".to_string()
+    } else {
+        trimmed_dashes
+    }
+}
+
+pub fn default_bundle_export_path(theme_id: &str) -> PathBuf {
+    let slug = sanitize_theme_slug(theme_id);
+    if let Some(dl) = dirs::download_dir().filter(|d| d.is_dir()) {
+        return dl.join(format!("{}.aexpack", slug));
+    }
+    let exp = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join("exports");
+    let _ = fs::create_dir_all(&exp);
+    exp.join(format!("{}.aexpack", slug))
+}
+
+pub fn discover_importable_bundles() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs_to_scan = Vec::new();
+    if let Some(d) = dirs::download_dir() {
+        dirs_to_scan.push(d);
+    }
+    if let Some(d) = dirs::desktop_dir() {
+        dirs_to_scan.push(d);
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        dirs_to_scan.push(cfg.join("arch-explorer").join("exports"));
+        dirs_to_scan.push(cfg.join("arch-explorer").join("themes"));
+    }
+    for dir in dirs_to_scan {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if lower.ends_with(".aexpack") || lower.ends_with(".zip") {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+pub fn export_theme_bundle(
+    theme_id: &str,
+    theme: &AexTheme,
+    out_bundle_path: &Path,
+) -> Result<PathBuf, String> {
+    let slug = sanitize_theme_slug(theme_id);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_root = std::env::temp_dir().join(format!("ae_bundle_exp_{}_{}", std::process::id(), nonce));
+    let pack_dir = stage_root.join(&slug);
+    let assets_dir = pack_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("Paket dizini oluşturulamadı: {}", e))?;
+
+    let mut bundled = theme.clone();
+    external_style::apply_custom_css_rules(&mut bundled);
+
+    let copy_asset = |slot: &mut String, idx: usize| -> Result<(), String> {
+        if slot.trim().is_empty() {
+            return Ok(());
+        }
+        let Some(src) = theme.assets.resolve_path(slot) else {
+            return Ok(());
+        };
+        if !src.is_file() {
+            return Ok(());
+        }
+        let leaf = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("asset_{}", idx));
+        let mut dst = assets_dir.join(&leaf);
+        let mut final_name = leaf.clone();
+        if dst.exists() {
+            final_name = format!("{}_{}", idx, leaf);
+            dst = assets_dir.join(&final_name);
+        }
+        fs::copy(&src, &dst).map_err(|e| format!("Varlık kopyalanamadı ({}): {}", leaf, e))?;
+        *slot = format!("assets/{}", final_name);
+        Ok(())
+    };
+
+    copy_asset(&mut bundled.assets.wallpaper, 1)?;
+    copy_asset(&mut bundled.assets.sidebar_image, 2)?;
+    copy_asset(&mut bundled.assets.preview_image, 3)?;
+    copy_asset(&mut bundled.assets.mascot_gif, 4)?;
+    copy_asset(&mut bundled.assets.banner_image, 5)?;
+    bundled.assets.base_dir = None;
+
+    if let Some(ref src_base) = theme.assets.base_dir {
+        for extra in ["theme.scss", "style.scss", "style.css", "theme.lua", "init.lua"] {
+            let src_extra = src_base.join(extra);
+            if src_extra.is_file() {
+                let _ = fs::copy(&src_extra, pack_dir.join(extra));
+            }
+        }
+    }
+
+    let aex_toml = toml::to_string_pretty(&bundled)
+        .map_err(|e| format!("Tema serialize edilemedi: {}", e))?;
+    fs::write(pack_dir.join(format!("{}.aex", slug)), aex_toml)
+        .map_err(|e| format!(".aex dosyası yazılamadı: {}", e))?;
+
+    let manifest = serde_json::json!({
+        "format": "aexpack-v1",
+        "id": slug,
+        "name": bundled.meta.name,
+        "author": bundled.meta.author,
+    });
+    if let Ok(m_str) = serde_json::to_string_pretty(&manifest) {
+        let _ = fs::write(pack_dir.join("manifest.json"), m_str);
+    }
+
+    if let Some(parent) = out_bundle_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Çıktı klasörü oluşturulamadı: {}", e))?;
+    }
+
+    let out_str = out_bundle_path.to_string_lossy().to_string();
+    let stage_str = stage_root.to_string_lossy().to_string();
+    let is_zip = out_str.to_lowercase().ends_with(".zip");
+    let packed_ok = if is_zip {
+        std::process::Command::new("bsdtar")
+            .args(["-a", "-cf", &out_str, "-C", &stage_str, &slug])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        std::process::Command::new("tar")
+            .args(["-czf", &out_str, "-C", &stage_str, &slug])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let _ = fs::remove_dir_all(&stage_root);
+    if !packed_ok {
+        return Err("Tema paketi arşivlenemedi".to_string());
+    }
+    Ok(out_bundle_path.to_path_buf())
+}
+
+pub fn import_theme_bundle(bundle_path: &Path) -> Result<(String, PathBuf), String> {
+    if !bundle_path.is_file() {
+        return Err(format!("Paket bulunamadı: {}", bundle_path.display()));
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unpack_root = std::env::temp_dir().join(format!("ae_bundle_imp_{}_{}", std::process::id(), nonce));
+    fs::create_dir_all(&unpack_root).map_err(|e| format!("Geçici dizin açılamadı: {}", e))?;
+
+    let b_str = bundle_path.to_string_lossy().to_string();
+    let u_str = unpack_root.to_string_lossy().to_string();
+    let lower = b_str.to_lowercase();
+    let unpacked_ok = if lower.ends_with(".zip") {
+        std::process::Command::new("unzip")
+            .args(["-o", "-qq", &b_str, "-d", &u_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || std::process::Command::new("bsdtar")
+                .args(["-xf", &b_str, "-C", &u_str])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else {
+        std::process::Command::new("tar")
+            .args(["-xzf", &b_str, "-C", &u_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || std::process::Command::new("bsdtar")
+                .args(["-xf", &b_str, "-C", &u_str])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    };
+
+    if !unpacked_ok {
+        let _ = fs::remove_dir_all(&unpack_root);
+        return Err("Tema paketi açılamadı (geçersiz .aexpack/.zip arşivi)".to_string());
+    }
+
+    // Paket içindeki .aex dosyasını bul (sembolik linklere izin verme)
+    let mut found_aex: Option<PathBuf> = None;
+    for ent in walkdir::WalkDir::new(&unpack_root).into_iter().flatten() {
+        if ent.path_is_symlink() || !ent.file_type().is_file() {
+            continue;
+        }
+        if ent.path().extension().and_then(|e| e.to_str()) == Some("aex") {
+            found_aex = Some(ent.into_path());
+            break;
+        }
+    }
+
+    let Some(aex_src) = found_aex else {
+        let _ = fs::remove_dir_all(&unpack_root);
+        return Err("Paket içinde .aex tema tanımı bulunamadı".to_string());
+    };
+
+    let parsed = load_theme_file(&aex_src).map_err(|e| {
+        let _ = fs::remove_dir_all(&unpack_root);
+        format!("Tema okunamadı: {}", e)
+    })?;
+
+    let raw_id = aex_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&parsed.meta.name);
+    let theme_id = sanitize_theme_slug(raw_id);
+    let themes_dir = custom_themes_dir()
+        .ok_or_else(|| {
+            let _ = fs::remove_dir_all(&unpack_root);
+            "Kullanıcı tema dizini bulunamadı".to_string()
+        })?;
+    let dest_dir = themes_dir.join(&theme_id);
+    let dest_assets = dest_dir.join("assets");
+    fs::create_dir_all(&dest_assets).map_err(|e| {
+        let _ = fs::remove_dir_all(&unpack_root);
+        format!("Hedef tema klasörü oluşturulamadı: {}", e)
+    })?;
+
+    let pack_root = aex_src.parent().unwrap_or(&unpack_root);
+    for ent in walkdir::WalkDir::new(pack_root).into_iter().flatten() {
+        if ent.path_is_symlink() || !ent.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = ent.path().strip_prefix(pack_root) else {
+            continue;
+        };
+        if rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            continue;
+        }
+        let target = if ent.path() == aex_src {
+            dest_dir.join(format!("{}.aex", theme_id))
+        } else {
+            dest_dir.join(rel)
+        };
+        if let Some(p) = target.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(ent.path(), &target);
+    }
+
+    // Eski override yan dosyasını sıfırla ki yeni içe aktarılan paket tam uygulansın
+    if let Some(ov_path) = theme_override_path(&theme_id) {
+        let _ = fs::remove_file(ov_path);
+    }
+    let flat_stale = themes_dir.join(format!("{}.aex", theme_id));
+    if flat_stale.is_file() {
+        let _ = fs::remove_file(flat_stale);
+    }
+
+    let _ = fs::remove_dir_all(&unpack_root);
+    Ok((theme_id, dest_dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

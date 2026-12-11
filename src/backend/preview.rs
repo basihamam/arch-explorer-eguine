@@ -14,9 +14,16 @@ const MAX_TEXT_BYTES:  u64 =   2 * 1024 * 1024; //   2 MB
 const PREVIEW_LINES:   usize = 100;
 const HEX_BYTES:       usize = 512;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchivePreviewEntry {
+    pub inner_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FilePreview {
-    /// "image" | "text" | "video" | "audio" | "dir" | "cad3d" | "pdf" | "binary"
+    /// "image" | "text" | "video" | "audio" | "dir" | "cad3d" | "pdf" | "archive" | "binary"
     pub kind:         String,
     pub mime_type:    String,
     pub size:         u64,
@@ -29,6 +36,8 @@ pub struct FilePreview {
     pub language:     Option<String>, // text highlight hint
     pub dir_entries:  Option<Vec<(String, bool)>>, // Pre-collected first 10 entries in background
     pub cad_data:     Option<crate::backend::cad3d::CadPreviewData>,
+    #[serde(default)]
+    pub archive_entries: Option<Vec<ArchivePreviewEntry>>,
 }
 
 pub fn get_file_preview(path: String) -> Result<FilePreview, String> {
@@ -226,6 +235,7 @@ except Exception as e:
             language: None,
             dir_entries: None,
             cad_data: None,
+            ..Default::default()
         });
     }
 
@@ -252,6 +262,7 @@ except Exception as e:
                 language: if ext_lower == "scad" { Some("scad".into()) } else { None },
                 dir_entries: None,
                 cad_data: Some(cad_info),
+                ..Default::default()
             });
         }
     }
@@ -277,6 +288,7 @@ except Exception as e:
                 language: None,
                 dir_entries: None,
                 cad_data: None,
+                ..Default::default()
             });
         }
         let bytes = fs::read(&p).or_else(|_| crate::backend::fs_ops::read_file_bytes_elevated(&path))
@@ -319,7 +331,28 @@ except Exception as e:
             language: None,
             dir_entries: None,
             cad_data: None,
+            ..Default::default()
         });
+    }
+
+    // ── Arşiv (ZIP / RAR / 7z / TAR*) — çıkarmadan içerik listesi ──
+    if crate::app::ArchExplorer::is_supported_archive(&path) {
+        if let Some((entries, total_count, uncompressed_bytes)) = list_archive_entries(&path) {
+            let truncated = total_count > entries.len();
+            return Ok(FilePreview {
+                kind: "archive".into(),
+                mime_type: mime,
+                size,
+                media_info: Some(serde_json::json!({
+                    "entry_count": total_count,
+                    "uncompressed_bytes": uncompressed_bytes,
+                })),
+                line_count: Some(total_count),
+                is_truncated: truncated,
+                archive_entries: Some(entries),
+                ..Default::default()
+            });
+        }
     }
 
     // ── Video / Audio — zaman aşımlı ffprobe + thumbnail çıkarma ──────
@@ -359,6 +392,7 @@ except Exception as e:
             language: None,
             dir_entries: None,
             cad_data: None,
+            ..Default::default()
         });
     }
 
@@ -404,6 +438,7 @@ except Exception as e:
                     is_truncated: truncated,
                     language: lang,
                     cad_data: None,
+                    ..Default::default()
                 });
             }
             Err(_) => { /* binary'ye düş */ }
@@ -452,6 +487,7 @@ except Exception as e:
         is_truncated: size > HEX_BYTES as u64,
         language: Some("hex".into()),
         cad_data: None,
+        ..Default::default()
     })
 }
 
@@ -866,4 +902,294 @@ fn extract_audio_cover(path: &str) -> Option<Vec<u8>> {
             "pipe:1",
         ])
     }
+}
+
+// ── Arşiv İçerik Listeleme & Tek Dosya Çıkarma (Çıkarmadan Hızlı Önizleme) ─
+
+const MAX_ARCHIVE_PREVIEW_ENTRIES: usize = 2000;
+
+fn parse_7z_slt_entries(output: &str) -> Vec<ArchivePreviewEntry> {
+    let mut entries = Vec::new();
+    let Some((_, body)) = output.split_once("----------") else {
+        return entries;
+    };
+    let mut cur_path = String::new();
+    let mut cur_size: u64 = 0;
+    let mut cur_dir = false;
+    let flush = |cur_path: &mut String, cur_size: &mut u64, cur_dir: &mut bool, out: &mut Vec<ArchivePreviewEntry>| {
+        let p = cur_path.trim().trim_start_matches("./").trim_end_matches('/').to_string();
+        if !p.is_empty() && p != "." {
+            out.push(ArchivePreviewEntry {
+                inner_path: p,
+                is_dir: *cur_dir,
+                size: *cur_size,
+            });
+        }
+        cur_path.clear();
+        *cur_size = 0;
+        *cur_dir = false;
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush(&mut cur_path, &mut cur_size, &mut cur_dir, &mut entries);
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("Path = ") {
+            cur_path = val.to_string();
+        } else if let Some(val) = line.strip_prefix("Size = ") {
+            cur_size = val.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(val) = line.strip_prefix("Folder = ") {
+            cur_dir = val.trim() == "+";
+        } else if let Some(val) = line.strip_prefix("Attributes = ") {
+            if val.trim_start().starts_with('D') {
+                cur_dir = true;
+            }
+        }
+    }
+    flush(&mut cur_path, &mut cur_size, &mut cur_dir, &mut entries);
+    entries
+}
+
+fn parse_tar_tvf_entries(output: &str) -> Vec<ArchivePreviewEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_dir = trimmed.starts_with('d');
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() < 6 {
+            continue;
+        }
+        let size = tokens[2].parse::<u64>().unwrap_or(0);
+        let mut path_start = None;
+        for idx in 3..tokens.len().saturating_sub(1) {
+            if tokens[idx].contains(':') && tokens[idx].len() <= 8 {
+                if let Some(byte_idx) = trimmed.find(tokens[idx]) {
+                    let after = &trimmed[byte_idx + tokens[idx].len()..];
+                    path_start = Some(after.trim_start());
+                    break;
+                }
+            }
+        }
+        let Some(raw_name) = path_start else { continue };
+        let clean = raw_name
+            .split(" -> ")
+            .next()
+            .unwrap_or(raw_name)
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if clean.is_empty() || clean == "." {
+            continue;
+        }
+        entries.push(ArchivePreviewEntry {
+            inner_path: clean,
+            is_dir,
+            size,
+        });
+    }
+    entries
+}
+
+pub fn list_archive_entries(archive_path: &str) -> Option<(Vec<ArchivePreviewEntry>, usize, u64)> {
+    let lower = archive_path.to_lowercase();
+    let is_tar_family = [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+        ".tgz", ".tbz2", ".txz", ".tzst", ".tar",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+
+    let raw_entries: Option<Vec<ArchivePreviewEntry>> = if is_tar_family {
+        Command::new("tar")
+            .args(["-tvf", archive_path])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_tar_tvf_entries(&String::from_utf8_lossy(&o.stdout)))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                Command::new("bsdtar")
+                    .args(["-tvf", archive_path])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| parse_tar_tvf_entries(&String::from_utf8_lossy(&o.stdout)))
+                    .filter(|v| !v.is_empty())
+            })
+    } else {
+        Command::new("7z")
+            .args(["l", "-slt", "-p", archive_path])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_7z_slt_entries(&String::from_utf8_lossy(&o.stdout)))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                Command::new("bsdtar")
+                    .args(["-tvf", archive_path])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| parse_tar_tvf_entries(&String::from_utf8_lossy(&o.stdout)))
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| {
+                if lower.ends_with(".rar") {
+                    Command::new("unrar")
+                        .args(["lb", "-p-", archive_path])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .map(|l| l.trim().trim_end_matches('/').to_string())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| ArchivePreviewEntry {
+                                    is_dir: false,
+                                    size: 0,
+                                    inner_path: s,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|v| !v.is_empty())
+                } else {
+                    None
+                }
+            })
+    };
+
+    let mut list = raw_entries?;
+    let total_count = list.len();
+    let total_bytes: u64 = list.iter().map(|e| e.size).sum();
+    list.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.inner_path.to_lowercase().cmp(&b.inner_path.to_lowercase()),
+    });
+    if list.len() > MAX_ARCHIVE_PREVIEW_ENTRIES {
+        list.truncate(MAX_ARCHIVE_PREVIEW_ENTRIES);
+    }
+    Some((list, total_count, total_bytes))
+}
+
+fn is_safe_archive_inner_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    for comp in std::path::Path::new(trimmed).components() {
+        if matches!(comp, std::path::Component::ParentDir | std::path::Component::RootDir) {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn extract_single_archive_entry(
+    archive_path: &str,
+    inner_path: &str,
+    dest_dir: &str,
+) -> Result<PathBuf, String> {
+    let safe_inner = is_safe_archive_inner_path(inner_path)
+        .ok_or_else(|| "Geçersiz arşiv dosya yolu".to_string())?;
+    let leaf_name = std::path::Path::new(&safe_inner)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Hedef dosya adı bulunamadı".to_string())?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = std::env::temp_dir().join(format!("ae_single_ext_{}_{}", std::process::id(), nonce));
+    fs::create_dir_all(&staging).map_err(|e| format!("Geçici dizin oluşturulamadı: {}", e))?;
+    let staging_str = staging.to_string_lossy().to_string();
+
+    let lower = archive_path.to_lowercase();
+    let is_tar_family = [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+        ".tgz", ".tbz2", ".txz", ".tzst", ".tar",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+
+    let ok = if lower.ends_with(".rar") {
+        Command::new("unrar")
+            .args(["x", "-y", "-o+", archive_path, &safe_inner, &format!("{}/", staging_str)])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || Command::new("7z")
+                .args(["x", "-y", "-p", &format!("-o{}", staging_str), archive_path, &safe_inner])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else if lower.ends_with(".zip") {
+        Command::new("unzip")
+            .args(["-o", "-qq", archive_path, &safe_inner, "-d", &staging_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || Command::new("7z")
+                .args(["x", "-y", "-p", &format!("-o{}", staging_str), archive_path, &safe_inner])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else if is_tar_family {
+        Command::new("tar")
+            .args(["-xf", archive_path, "-C", &staging_str, &safe_inner])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || Command::new("tar")
+                .args(["-xf", archive_path, "-C", &staging_str, &format!("./{}", safe_inner)])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else {
+        Command::new("7z")
+            .args(["x", "-y", "-p", &format!("-o{}", staging_str), archive_path, &safe_inner])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } || Command::new("bsdtar")
+        .args(["-xf", archive_path, "-C", &staging_str, &safe_inner])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !ok {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Arşivden çıkarılamadı: {}", safe_inner));
+    }
+
+    let extracted = walkdir::WalkDir::new(&staging)
+        .into_iter()
+        .flatten()
+        .find(|e| e.file_type().is_file())
+        .map(|e| e.into_path());
+
+    let Some(src_file) = extracted else {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Çıkarılan dosya bulunamadı: {}", safe_inner));
+    };
+
+    let dest_root = PathBuf::from(dest_dir);
+    fs::create_dir_all(&dest_root).map_err(|e| format!("Hedef klasör oluşturulamadı: {}", e))?;
+    let target_path = crate::backend::clipboard::resolve_conflict(&dest_root, &leaf_name);
+
+    let move_res = fs::rename(&src_file, &target_path).or_else(|_| {
+        fs::copy(&src_file, &target_path)?;
+        Ok::<(), std::io::Error>(())
+    });
+    let _ = fs::remove_dir_all(&staging);
+    move_res.map_err(|e| format!("Dosya hedefe yazılamadı: {}", e))?;
+    Ok(target_path)
 }

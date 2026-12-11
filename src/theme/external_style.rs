@@ -266,10 +266,50 @@ pub fn apply_custom_css_rules(theme: &mut AexTheme) {
     apply_scss_str(theme, &css);
 }
 
+fn parse_extension_selector(section: &str) -> Option<String> {
+    let raw = section.trim().to_lowercase();
+    if let Some(ext) = raw.strip_prefix(".ext-").or_else(|| raw.strip_prefix("ext-")) {
+        let key = ext.trim().trim_start_matches('.').to_string();
+        if !key.is_empty() {
+            return Some(key);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("[data-ext=") {
+        let trimmed = rest
+            .trim_end_matches(']')
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim_start_matches('.')
+            .trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 fn apply_property(theme: &mut AexTheme, section: &str, key_raw: &str, val_raw: &str) {
     let sec = section.trim().trim_start_matches('.').trim_start_matches('#').to_lowercase();
     let key = key_raw.trim().to_lowercase().replace('_', "-");
     let cleaned = clean_str_val(val_raw);
+
+    // Uzantı bazlı CSS kuralı: `.ext-rs { color: #ff6b9d; badge: "RUST"; }`
+    if let Some(ext_key) = parse_extension_selector(section) {
+        match key.as_str() {
+            "color" | "background" | "background-color" | "border-color" => {
+                if let Some(col) = normalize_color_token(&cleaned) {
+                    theme.components.upsert_extension_rule(&ext_key, &col, "");
+                }
+            }
+            "badge" | "content" | "label" => {
+                if !cleaned.is_empty() {
+                    theme.components.upsert_extension_rule(&ext_key, "", &cleaned);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
 
     // Ortak renk alanları (`@section` / top-level fark etmeksizin tanınanlar)
     let color_opt = || normalize_color_token(&cleaned);

@@ -387,7 +387,12 @@ pub fn render(
                             if is_cur {
                                 ui.painter().circle_stroke(dr.center(), 7.5, Stroke::new(1.2_f32, Color32::WHITE));
                             }
-                            if dresp.on_hover_text(crate::backend::file_tags::tag_label_tr(tag_name)).clicked() {
+                            let tag_hover = if entry.is_dir {
+                                format!("Klasör İkonu & Etiket Rengi: {}", crate::backend::file_tags::tag_label_tr(tag_name))
+                            } else {
+                                crate::backend::file_tags::tag_label_tr(tag_name).to_string()
+                            };
+                            if dresp.on_hover_text(tag_hover).clicked() {
                                 let new_tag = if is_cur { None } else { Some(tag_name) };
                                 for p in &selected {
                                     crate::backend::file_tags::set_color_tag(p, new_tag);

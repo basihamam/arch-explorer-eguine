@@ -149,7 +149,7 @@ pub(crate) fn render_path_preview_into_ui(
     if let Some(cached_res) = state.preview_cache.remove(path) {
         match cached_res {
             Ok(preview) => {
-                render_preview(ui, t, path, &preview, state, show_sidebar_chrome);
+                render_preview(ui, t, path, &preview, state, tx, show_sidebar_chrome);
                 if show_sidebar_chrome {
                     ui.add_space(sp.md);
                     render_current_disk_info_box(ui, t, state);
@@ -312,14 +312,15 @@ fn kind_icon_str(kind: &str, is_dir: bool) -> &'static str {
         "📁"
     } else {
         match kind {
-            "image"  => "🖼",
-            "video"  => "🎬",
-            "audio"  => "🎵",
-            "text"   => "📝",
-            "cad3d"  => "🧊",
-            "binary" => "⬡",
-            "dir"    => "📁",
-            _        => "📄",
+            "image"   => "🖼",
+            "video"   => "🎬",
+            "audio"   => "🎵",
+            "text"    => "📝",
+            "cad3d"   => "🧊",
+            "archive" => "🗜",
+            "binary"  => "⬡",
+            "dir"     => "📁",
+            _         => "📄",
         }
     }
 }
@@ -386,7 +387,15 @@ fn badge_widget(ui: &mut Ui, t: &AexTheme, text: &str, is_accent: bool) {
 
 // ── Render Preview ────────────────────────────────────────────────────────────
 
-fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, state: &mut AppState, show_header_bar: bool) {
+fn render_preview(
+    ui: &mut Ui,
+    t: &AexTheme,
+    path: &str,
+    preview: &FilePreview,
+    state: &mut AppState,
+    tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
+    show_header_bar: bool,
+) {
     if ui.available_width() < 10.0 { return; }
 
     let c  = &t.colors;
@@ -481,7 +490,10 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
                     badge_widget(ui, t, "EXEC", true);
                 }
 
-                let badge_text = if !file_ext.is_empty() {
+                let custom_ext_badge = crate::ui::extension_badge_for_entry(t, &file_ext);
+                let badge_text = if let Some((ref custom_lbl, _)) = custom_ext_badge {
+                    custom_lbl.clone()
+                } else if !file_ext.is_empty() {
                     file_ext.to_uppercase()
                 } else if is_dir {
                     "DIR".to_string()
@@ -491,7 +503,20 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
                     let sub = preview.mime_type.split('/').nth(1).unwrap_or("FILE");
                     sub.to_uppercase()
                 };
-                badge_widget(ui, t, &badge_text, false);
+                if let Some((_, Some(bcol))) = custom_ext_badge {
+                    egui::Frame {
+                        fill: Color32::from_rgba_unmultiplied(bcol.r(), bcol.g(), bcol.b(), 38),
+                        rounding: Rounding::same(t.shape.radius_sm),
+                        stroke: Stroke::new(1.0_f32, bcol),
+                        inner_margin: Margin::symmetric(5.0, 1.5),
+                        ..Default::default()
+                    }
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&badge_text).color(bcol).size(9.0).strong());
+                    });
+                } else {
+                    badge_widget(ui, t, &badge_text, false);
+                }
 
                 if let Some(ref lang) = preview.language {
                     badge_widget(ui, t, &lang.to_uppercase(), true);
@@ -534,7 +559,7 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
             meta_row(ui, t, "Perms", &permissions, true);
         }
 
-        // Dir item count / PDF page count
+        // Dir item count / PDF page count / Archive entry count
         if is_dir {
             if let Some(cnt) = preview.line_count {
                 meta_row(ui, t, "İçerik", &format!("{} öğe", cnt), false);
@@ -542,6 +567,13 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
         } else if preview.kind == "pdf" {
             if let Some(pages) = preview.line_count {
                 meta_row(ui, t, "Sayfa", &format!("{} sayfa", pages), false);
+            }
+        } else if preview.kind == "archive" {
+            if let Some(cnt) = preview.line_count {
+                meta_row(ui, t, "Arşiv", &format!("{} öğe", cnt), false);
+            }
+            if let Some(uncomp) = preview.media_info.as_ref().and_then(|v| v.get("uncompressed_bytes")).and_then(|v| v.as_u64()) {
+                meta_row(ui, t, "Açık Boyut", &human_size(uncomp), false);
             }
         }
     });
@@ -595,15 +627,16 @@ fn render_preview(ui: &mut Ui, t: &AexTheme, path: &str, preview: &FilePreview, 
     }
 
     match preview.kind.as_str() {
-        "image"  => render_image(ui, t, preview),
-        "pdf"    => render_pdf(ui, t, preview, path),
-        "cad3d"  => render_cad3d(ui, t, preview, path),
-        "text"   => render_text(ui, t, preview),
-        "dir"    => render_dir(ui, t, preview, path, state),
-        "video"  => render_media(ui, t, preview, "video", path, state),
-        "audio"  => render_media(ui, t, preview, "audio", path, state),
-        "binary" => render_binary(ui, t, preview),
-        _        => render_generic(ui, t, preview),
+        "image"   => render_image(ui, t, preview),
+        "pdf"     => render_pdf(ui, t, preview, path),
+        "cad3d"   => render_cad3d(ui, t, preview, path),
+        "archive" => render_archive(ui, t, preview, path, state, tx),
+        "text"    => render_text(ui, t, preview),
+        "dir"     => render_dir(ui, t, preview, path, state),
+        "video"   => render_media(ui, t, preview, "video", path, state),
+        "audio"   => render_media(ui, t, preview, "audio", path, state),
+        "binary"  => render_binary(ui, t, preview),
+        _         => render_generic(ui, t, preview),
     }
 }
 
@@ -1260,7 +1293,8 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
     };
 
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(icon(t, "folder_open")).color(t.colors.accent()).size(42.0));
+        let dir_col = crate::ui::folder_color_for_path(t, path);
+        ui.label(RichText::new(icon(t, "folder_open")).color(dir_col).size(42.0));
         ui.add_space(sp.xs);
         ui.label(
             RichText::new(format!("{} öğe{}", display_count, size_str))
@@ -1296,7 +1330,12 @@ fn render_dir(ui: &mut Ui, t: &AexTheme, preview: &FilePreview, path: &str, stat
             }
 
             let icon_str = if *is_sub_dir { icon(t, "folder") } else { icon(t, "file") };
-            let icon_col = if *is_sub_dir { c.accent() } else { c.text_hint() };
+            let child_full_path = format!("{}/{}", path.trim_end_matches('/'), name);
+            let icon_col = if *is_sub_dir {
+                crate::ui::folder_color_for_path(t, &child_full_path)
+            } else {
+                c.text_hint()
+            };
 
             let icon_pos = Pos2::new(rect.min.x + 4.0, rect.center().y);
             ui.painter().text(
@@ -2807,6 +2846,177 @@ fn render_generic(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
     });
 }
 
+// ── Archive Inspector & Single-File Extraction ───────────────────────────────
+
+fn render_archive(
+    ui: &mut Ui,
+    t: &AexTheme,
+    preview: &FilePreview,
+    path: &str,
+    state: &mut AppState,
+    tx: &std::sync::mpsc::Sender<crate::app::BackendMsg>,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let entries = preview.archive_entries.as_deref().unwrap_or(&[]);
+    let total_count = preview.line_count.unwrap_or(entries.len());
+
+    let filter_id = Id::new(("archive_preview_filter", path));
+    let mut filter_txt: String = ui.ctx().data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("ARŞİV İÇERİĞİ ({} öğe)", total_count))
+                .color(c.text_hint())
+                .size(t.typography.size_xs)
+                .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let stem = crate::app::ArchExplorer::archive_folder_stem(path);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(format!("Klasöre Çıkart ({}/)", stem)).size(10.0).color(Color32::WHITE))
+                        .fill(c.accent())
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                let dest = std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| state.active_context_path());
+                state.pending_extract = Some(crate::state::ExtractRequest {
+                    archive_path: path.to_string(),
+                    dest_dir: dest,
+                    into_subfolder: true,
+                });
+            }
+        });
+    });
+
+    ui.add_space(sp.xs);
+    let te = ui.add_sized(
+        [ui.available_width(), 22.0],
+        egui::TextEdit::singleline(&mut filter_txt).hint_text("Arşiv içinde dosya ara..."),
+    );
+    if te.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter_txt.clone()));
+    }
+    ui.add_space(sp.xs);
+
+    let q = filter_txt.trim().to_lowercase();
+    let filtered: Vec<&crate::backend::preview::ArchivePreviewEntry> = entries
+        .iter()
+        .filter(|e| q.is_empty() || e.inner_path.to_lowercase().contains(&q))
+        .collect();
+
+    if filtered.is_empty() {
+        ui.label(RichText::new("Eşleşen arşiv öğesi bulunamadı.").color(c.text_hint()).size(t.typography.size_xs));
+        return;
+    }
+
+    let max_h = (ui.available_height() - 24.0).clamp(160.0, 380.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("archive_entries_scroll", path))
+        .max_height(max_h)
+        .show(ui, |ui| {
+            let dest_dir = std::path::Path::new(path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| state.active_context_path());
+
+            for item in &filtered {
+                let leaf = item.inner_path.rsplit('/').next().unwrap_or(&item.inner_path);
+                let depth = item.inner_path.matches('/').count().min(4);
+                let indent = depth as f32 * 10.0;
+                let ext = std::path::Path::new(leaf)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let dummy = crate::backend::fs_ops::FileEntry {
+                    name: leaf.to_string(),
+                    path: item.inner_path.clone(),
+                    is_dir: item.is_dir,
+                    extension: ext,
+                    ..Default::default()
+                };
+                let ico = crate::ui::file_icon(t, &dummy);
+                let ico_col = crate::ui::icon_color_for_entry(t, &dummy);
+
+                ui.horizontal(|ui| {
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                    }
+                    ui.label(RichText::new(ico).color(ico_col).size(12.0));
+                    let sz_lbl = if item.is_dir {
+                        String::new()
+                    } else {
+                        human_size(item.size)
+                    };
+                    let reserve = if item.is_dir { 20.0 } else { 98.0 };
+                    let name_w = (ui.available_width() - reserve).max(60.0);
+                    ui.allocate_ui(Vec2::new(name_w, 18.0), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(leaf).color(c.text_primary()).size(11.0))
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&item.inner_path);
+                    });
+                    if !sz_lbl.is_empty() {
+                        ui.label(RichText::new(sz_lbl).color(c.text_hint()).size(10.0));
+                    }
+                    if !item.is_dir {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Çıkart").size(9.5).color(c.accent()))
+                                    .fill(c.bg_surface0())
+                                    .stroke(Stroke::new(1.0_f32, c.accent_dim()))
+                                    .rounding(Rounding::same(s.radius_sm)),
+                            )
+                            .on_hover_text(format!("Sadece '{}' dosyasını buraya çıkar", item.inner_path))
+                            .clicked()
+                        {
+                            let arch_p = path.to_string();
+                            let inner_p = item.inner_path.clone();
+                            let out_d = dest_dir.clone();
+                            let tx_bg = tx.clone();
+                            std::thread::spawn(move || {
+                                match crate::backend::preview::extract_single_archive_entry(&arch_p, &inner_p, &out_d) {
+                                    Ok(saved) => {
+                                        let fname = saved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                            success: true,
+                                            message: format!("Dosya çıkarıldı: {}", fname),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                            success: false,
+                                            message: e,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        });
+
+    if preview.is_truncated {
+        ui.add_space(sp.xs);
+        ui.label(
+            RichText::new(format!("İlk {} / {} arşiv öğesi listelendi", entries.len(), total_count))
+                .color(c.text_hint())
+                .size(10.0)
+                .italics(),
+        );
+    }
+}
+
 // ── Empty states ──────────────────────────────────────────────────────────────
 
 /// Bulunulan dizine ait disk kullanım kartını (seçim olsa da olmasa da) önizleme panelinde gösterir.
@@ -3017,6 +3227,7 @@ mod tests {
         assert_eq!(kind_icon_str("video", false), "🎬");
         assert_eq!(kind_icon_str("audio", false), "🎵");
         assert_eq!(kind_icon_str("text", false), "📝");
+        assert_eq!(kind_icon_str("archive", false), "🗜");
         assert_eq!(kind_icon_str("binary", false), "⬡");
         assert_eq!(kind_icon_str("unknown", false), "📄");
     }
@@ -3049,6 +3260,7 @@ mod tests {
                     language: None,
                     dir_entries: None,
                     cad_data: None,
+                    ..Default::default()
                 };
                 let before_y = ui.cursor().top();
                 render_video_sorcerer(ui, &theme, &dummy_preview, "/test/video.mp4", &mut state, false);
@@ -3082,6 +3294,7 @@ mod tests {
                     language: None,
                     dir_entries: None,
                     cad_data: None,
+                    ..Default::default()
                 };
                 render_video_sorcerer(ui, &theme, &preview_7s, "/test/video_7s.mp4", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 7.0, "First video total duration must be 7.0");
@@ -3102,6 +3315,7 @@ mod tests {
                     language: None,
                     dir_entries: None,
                     cad_data: None,
+                    ..Default::default()
                 };
                 render_video_sorcerer(ui, &theme, &preview_36s, "/test/video_36s.mp4", &mut state, false);
                 assert_eq!(
@@ -3140,6 +3354,7 @@ mod tests {
                     language: None,
                     dir_entries: None,
                     cad_data: None,
+                    ..Default::default()
                 };
                 render_audio_sorcerer(ui, &theme, &preview_song1, "/test/song1.mp3", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 180.0);
@@ -3160,6 +3375,7 @@ mod tests {
                     language: None,
                     dir_entries: None,
                     cad_data: None,
+                    ..Default::default()
                 };
                 render_audio_sorcerer(ui, &theme, &preview_song2, "/test/song2.mp3", &mut state, false);
                 assert_eq!(state.media_player.total_duration, 45.0, "New audio duration must update to 45.0!");

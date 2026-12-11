@@ -191,6 +191,14 @@ pub const COMPONENT_META: &[(&str, &str, &str)] = &[
     ("window", "body", "Ana Pencere"),
 ];
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExtensionStyleRule {
+    pub extension: String,
+    pub color: String,
+    pub badge: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AexComponents {
@@ -210,6 +218,8 @@ pub struct AexComponents {
     pub statusbar: ElementStyle,
     pub bootstrap_preset: String,
     pub custom_css: String,
+    #[serde(default)]
+    pub extension_rules: Vec<ExtensionStyleRule>,
 }
 
 impl AexComponents {
@@ -308,9 +318,59 @@ impl AexComponents {
                 }
             }
             _ => {
+                let preserved_rules = std::mem::take(&mut self.extension_rules);
                 *self = Self::default();
+                self.extension_rules = preserved_rules;
             }
         }
+    }
+
+    pub fn normalize_ext_key(ext: &str) -> String {
+        ext.trim().trim_start_matches('.').to_lowercase()
+    }
+
+    pub fn find_extension_rule(&self, ext: &str) -> Option<&ExtensionStyleRule> {
+        let key = Self::normalize_ext_key(ext);
+        if key.is_empty() {
+            return None;
+        }
+        self.extension_rules
+            .iter()
+            .find(|r| Self::normalize_ext_key(&r.extension) == key)
+    }
+
+    pub fn upsert_extension_rule(&mut self, ext: &str, color: &str, badge: &str) {
+        let key = Self::normalize_ext_key(ext);
+        if key.is_empty() {
+            return;
+        }
+        let col = color.trim().to_string();
+        let bdg = badge.trim().to_string();
+        if let Some(existing) = self
+            .extension_rules
+            .iter_mut()
+            .find(|r| Self::normalize_ext_key(&r.extension) == key)
+        {
+            existing.extension = key;
+            if !col.is_empty() {
+                existing.color = col;
+            }
+            if !bdg.is_empty() {
+                existing.badge = bdg;
+            }
+        } else {
+            self.extension_rules.push(ExtensionStyleRule {
+                extension: key,
+                color: col,
+                badge: bdg,
+            });
+        }
+    }
+
+    pub fn remove_extension_rule(&mut self, ext: &str) {
+        let key = Self::normalize_ext_key(ext);
+        self.extension_rules
+            .retain(|r| Self::normalize_ext_key(&r.extension) != key);
     }
 }
 

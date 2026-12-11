@@ -253,14 +253,46 @@ pub fn file_icon(t: &AexTheme, e: &FileEntry) -> &'static str {
     icon(t, "file")
 }
 
+// ── Folder tag color & Custom Extension Badge helpers ─────────────────────────
+
+pub fn folder_color_for_path(t: &AexTheme, path: &str) -> egui::Color32 {
+    if let Some(meta) = crate::backend::file_tags::get_tag(path) {
+        if let Some(ref tag_name) = meta.color_tag {
+            return t.colors.tag_color_by_name(tag_name);
+        }
+    }
+    crate::theme::types::hex_to_color32(&t.colors.accent)
+}
+
+pub fn extension_badge_for_entry(t: &AexTheme, ext: &str) -> Option<(String, Option<egui::Color32>)> {
+    let rule = t.components.find_extension_rule(ext)?;
+    let badge_lbl = if rule.badge.trim().is_empty() {
+        ext.trim().trim_start_matches('.').to_uppercase()
+    } else {
+        rule.badge.trim().to_string()
+    };
+    let col = if rule.color.trim().is_empty() {
+        None
+    } else {
+        Some(crate::theme::types::hex_to_color32(&rule.color))
+    };
+    Some((badge_lbl, col))
+}
+
 // ── Icon color by file type ───────────────────────────────────────────────────
 pub fn icon_color_for_entry(t: &AexTheme, e: &FileEntry) -> egui::Color32 {
     use crate::theme::types::hex_to_color32;
     let c = &t.colors;
-    if e.is_dir { return hex_to_color32(&c.accent); }
+    if e.is_dir { return folder_color_for_path(t, &e.path); }
     let ext = std::path::Path::new(&e.name)
         .extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
     let ext_str = if ext.is_empty() { e.extension.to_lowercase() } else { ext };
+
+    if let Some(rule) = t.components.find_extension_rule(&ext_str) {
+        if !rule.color.trim().is_empty() {
+            return hex_to_color32(&rule.color);
+        }
+    }
 
     match ext_str.as_str() {
         "exe" | "scr"                                      => egui::Color32::from_rgb(0, 180, 240),   // Cyan / Blue

@@ -761,6 +761,7 @@ mod tests {
             language: Some("plaintext".to_string()),
             dir_entries: None,
             cad_data: None,
+            ..Default::default()
         };
 
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2635,6 +2636,7 @@ mod tests {
                 language: None,
                 dir_entries: None,
                 cad_data: None,
+                ..Default::default()
             };
             state.insert_preview_cache(format!("/tmp/big_img_{}.png", i), Ok(fp));
         }
@@ -6722,6 +6724,163 @@ mod tests {
             Some(v) => { let _ = std::fs::write(&ch_ov, v); }
             None => { let _ = std::fs::remove_file(&ch_ov); }
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_100_archive_preview_ext_badges_bundles_and_folder_tag_color() {
+        let _cfg = ThemeCfgGuard::acquire();
+        let tmp_dir = std::env::temp_dir().join("ae_test_100_bundle_archive_tags");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let src_dir = tmp_dir.join("src");
+        let out_dir = tmp_dir.join("out");
+        std::fs::create_dir_all(src_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(src_dir.join("docs/readme.txt"), b"merhaba arsiv onizleme").unwrap();
+        std::fs::write(src_dir.join("bin/hello.py"), b"print('hi')\n").unwrap();
+
+        let tgz_path = tmp_dir.join("paket.tar.gz");
+        let tar_st = std::process::Command::new("tar")
+            .args([
+                "-czf",
+                &tgz_path.to_string_lossy(),
+                "-C",
+                &src_dir.to_string_lossy(),
+                "docs",
+                "bin",
+            ])
+            .status()
+            .expect("tar çalışmalı");
+        assert!(tar_st.success());
+
+        // 1. Arşiv içeriği çıkarmadan önizlenebilmeli ve tek dosya güvenle çıkarılabilmeli
+        let prev = crate::backend::preview::get_file_preview(tgz_path.to_string_lossy().to_string())
+            .expect("Arşiv önizleme başarısız olmamalı");
+        assert_eq!(prev.kind, "archive");
+        let entries = prev.archive_entries.as_ref().expect("Arşiv öğeleri dolu olmalı");
+        assert!(entries.iter().any(|e| e.inner_path.ends_with("docs/readme.txt")));
+        assert!(entries.iter().any(|e| e.inner_path.ends_with("bin/hello.py")));
+
+        // Tek dosya çıkarma + path traversal koruması
+        assert!(
+            crate::backend::preview::extract_single_archive_entry(
+                &tgz_path.to_string_lossy(),
+                "../../etc/passwd",
+                &out_dir.to_string_lossy(),
+            )
+            .is_err(),
+            "Path traversal içeren yol reddedilmeli"
+        );
+        let extracted_one = crate::backend::preview::extract_single_archive_entry(
+            &tgz_path.to_string_lossy(),
+            "docs/readme.txt",
+            &out_dir.to_string_lossy(),
+        )
+        .expect("Tek dosya çıkarılmalı");
+        assert!(extracted_one.exists());
+        assert_eq!(std::fs::read(&extracted_one).unwrap(), b"merhaba arsiv onizleme");
+
+        // Headless arşiv önizleme paneli render doğrulaması
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = crate::state::AppState::new();
+        let tgz_str = tgz_path.to_string_lossy().to_string();
+        st.preview_cache.insert(tgz_str.clone(), Ok(prev));
+        let mut th = crate::theme::defaults::default_theme();
+        let pv_ctx = egui::Context::default();
+        let pv_out = pv_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    crate::ui::preview_panel::render_path_preview_into_ui(ui, &th, &mut st, &tgz_str, &tx, false);
+                });
+            },
+        );
+        let mut pv_texts = Vec::new();
+        collect_rendered_text_galleys(&pv_out.shapes, &mut pv_texts);
+        assert!(pv_texts.iter().any(|(s, _)| s.contains("ARŞİV İÇERİĞİ")));
+        assert!(pv_texts.iter().any(|(s, _)| s == "readme.txt"));
+        assert!(pv_texts.iter().any(|(s, _)| s == "hello.py"));
+
+        // 2. Uzantı bazlı özel rozet ve renk kuralları (CSS + Struct)
+        th.components.custom_css = r#"
+            .ext-rs {
+                color: #dea584;
+                badge: "RUST";
+            }
+        "#
+        .to_string();
+        crate::theme::external_style::apply_custom_css_rules(&mut th);
+        th.components.upsert_extension_rule("blend", "#ea7600", "3D");
+
+        let rs_entry = crate::backend::fs_ops::FileEntry {
+            name: "main.rs".into(),
+            path: "/tmp/main.rs".into(),
+            extension: "rs".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::ui::icon_color_for_entry(&th, &rs_entry),
+            egui::Color32::from_rgb(0xde, 0xa5, 0x84)
+        );
+        assert_eq!(
+            crate::ui::extension_badge_for_entry(&th, "rs"),
+            Some(("RUST".to_string(), Some(egui::Color32::from_rgb(0xde, 0xa5, 0x84))))
+        );
+        assert_eq!(
+            crate::ui::extension_badge_for_entry(&th, "blend"),
+            Some(("3D".to_string(), Some(egui::Color32::from_rgb(0xea, 0x76, 0x00))))
+        );
+
+        // 3. Hazır Tema Paketi (.aexpack) dışa & içe aktarma (varlıklarıyla birlikte)
+        let wall_src = tmp_dir.join("wall.png");
+        std::fs::write(&wall_src, b"fake-png-data").unwrap();
+        let mut bundle_th = th.clone();
+        bundle_th.meta.name = "Pack Test Theme".into();
+        bundle_th.assets.wallpaper = wall_src.to_string_lossy().to_string();
+        let pack_out = tmp_dir.join("packtest100.aexpack");
+        crate::theme::export_theme_bundle("packtest100", &bundle_th, &pack_out)
+            .expect(".aexpack paketi oluşturulmalı");
+        assert!(pack_out.is_file());
+
+        let (imp_id, imp_dir) = crate::theme::import_theme_bundle(&pack_out)
+            .expect(".aexpack paketi içe aktarılmalı");
+        assert_eq!(imp_id, "packtest100");
+        let (loaded_pack, _) = crate::theme::load_theme_with_watches(&imp_id)
+            .expect("İçe aktarılan paket yüklenebilmeli");
+        assert_eq!(loaded_pack.meta.name, "Pack Test Theme");
+        assert_eq!(loaded_pack.assets.wallpaper, "assets/wall.png");
+        assert!(
+            loaded_pack.assets.resolve_path(&loaded_pack.assets.wallpaper).is_some(),
+            "İçe aktarılan pakette duvar kağıdı assets/ altında çözülmeli"
+        );
+        assert_eq!(
+            crate::ui::extension_badge_for_entry(&loaded_pack, "blend"),
+            Some(("3D".to_string(), Some(egui::Color32::from_rgb(0xea, 0x76, 0x00))))
+        );
+        let _ = std::fs::remove_dir_all(&imp_dir);
+
+        // 4. Klasör ikonu / rengi & etiket senkronu
+        let tagged_dir = tmp_dir.join("renkli_klasor");
+        std::fs::create_dir_all(&tagged_dir).unwrap();
+        let tagged_str = tagged_dir.to_string_lossy().to_string();
+        let dir_entry = crate::backend::fs_ops::FileEntry {
+            name: "renkli_klasor".into(),
+            path: tagged_str.clone(),
+            is_dir: true,
+            ..Default::default()
+        };
+        assert_eq!(crate::ui::icon_color_for_entry(&th, &dir_entry), th.colors.accent());
+
+        crate::backend::file_tags::set_color_tag(&tagged_str, Some("purple"));
+        assert_eq!(crate::ui::folder_color_for_path(&th, &tagged_str), th.colors.tag_color_by_name("purple"));
+        assert_eq!(crate::ui::icon_color_for_entry(&th, &dir_entry), th.colors.tag_color_by_name("purple"));
+        crate::backend::file_tags::set_color_tag(&tagged_str, None);
+        assert_eq!(crate::ui::icon_color_for_entry(&th, &dir_entry), th.colors.accent());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

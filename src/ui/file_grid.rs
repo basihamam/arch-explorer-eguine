@@ -1684,6 +1684,7 @@ fn grid_item(
         }
 
         // Git status badge (eğer repo içindeyse ve değiştirildiyse)
+        let has_git_badge = git_badge_for(state, entry).is_some();
         if let Some((b_str, b_col)) = git_badge_for(state, entry) {
             let b_rect = Rect::from_min_size(
                 Pos2::new(rect.max.x - 18.0, rect.min.y + 4.0),
@@ -1697,6 +1698,30 @@ fn grid_item(
                 FontId::new(9.0, FontFamily::Proportional),
                 Color32::from_rgb(15, 15, 20),
             );
+        }
+        // Özel uzantı rozeti (Theme Studio / CSS `.ext-*` kuralı tanımlıysa)
+        if !entry.is_dir && item_w >= 64.0 {
+            if let Some((ref badge_lbl, badge_col_opt)) = super::extension_badge_for_entry(t, &entry.extension) {
+                let badge_col = badge_col_opt.unwrap_or_else(|| c.accent());
+                let badge_font = FontId::new(8.5, FontFamily::Proportional);
+                let bw = ui.ctx().fonts(|f| {
+                    f.layout_no_wrap(badge_lbl.clone(), badge_font.clone(), Color32::WHITE).size().x
+                }) + 8.0;
+                let right_pad = if has_git_badge { 22.0 } else { 5.0 };
+                let b_rect = Rect::from_min_size(
+                    Pos2::new((rect.max.x - right_pad - bw).max(rect.min.x + 20.0), rect.min.y + 4.5),
+                    Vec2::new(bw, 13.0),
+                );
+                let fill = Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), 210);
+                painter.rect_filled(b_rect, Rounding::same(3.0), fill);
+                painter.text(
+                    b_rect.center(),
+                    Align2::CENTER_CENTER,
+                    badge_lbl,
+                    badge_font,
+                    super::readable_on(fill),
+                );
+            }
         }
         draw_entry_tag_badges(&painter, t, &entry.path, rect.min + Vec2::new(6.0, 6.0));
     }
@@ -2190,7 +2215,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     // Dynamically position & STRICTLY CLIP every metadata column so texts never overlap:
                     draw_list_metadata_columns(
                         ui,
-                        c,
+                        t,
                         t.typography.size_sm,
                         rect,
                         row_h,
@@ -3275,7 +3300,7 @@ pub fn build_wayland_drag_card_bgra(
     };
 
     let (icon_str, icon_col) = if is_dir {
-        (super::icon(t, "folder"), Color32::from_rgb(250, 200, 60))
+        (super::icon(t, "folder"), super::folder_color_for_path(t, &first))
     } else {
         let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
         let entry = FileEntry {
@@ -4482,7 +4507,7 @@ pub fn invalidate_elevated_ui_caches(ctx: &egui::Context) {
 
 fn draw_list_metadata_columns(
     ui: &Ui,
-    c: &crate::theme::types::AexColors,
+    t: &AexTheme,
     font_size_sm: f32,
     rect: Rect,
     row_h: f32,
@@ -4490,6 +4515,7 @@ fn draw_list_metadata_columns(
     entry: &FileEntry,
     du_sizes: &std::collections::HashMap<String, u64>,
 ) {
+    let c = &t.colors;
     for col in columns {
         let cell_rect = Rect::from_min_max(
             Pos2::new(rect.min.x + col.x_start + 6.0, rect.min.y),
@@ -4518,6 +4544,8 @@ fn draw_list_metadata_columns(
             "type" => {
                 let type_str = if entry.is_dir {
                     "Klasör".to_string()
+                } else if let Some((ref badge_lbl, _)) = super::extension_badge_for_entry(t, &entry.extension) {
+                    format!("{} ({})", badge_lbl, entry.extension.to_uppercase())
                 } else if !entry.extension.is_empty() {
                     format!("{} Dosyası", entry.extension.to_uppercase())
                 } else {
@@ -5127,7 +5155,7 @@ pub fn render_snapshot_styled(
                                     layout.name_x_end,
                                 );
 
-                                draw_list_metadata_columns(ui, c, t.typography.size_sm, rect, row_h, &layout.columns, entry, &snap.du_sizes);
+                                draw_list_metadata_columns(ui, t, t.typography.size_sm, rect, row_h, &layout.columns, entry, &snap.du_sizes);
 
                                 ui.painter().hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(0.5_f32, c.border()));
                             }
