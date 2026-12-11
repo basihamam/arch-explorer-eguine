@@ -320,13 +320,23 @@ pub fn open_with_app(path: String, desktop_id: String) -> Result<(), String> {
     }
 
     // gtk-launch fallback
-    let status = Command::new("gtk-launch").arg(&desktop_id).arg(&real_path).current_dir(&parent).spawn();
+    let status = Command::new("gtk-launch")
+        .env("GTK_USE_PORTAL", "1")
+        .arg(&desktop_id)
+        .arg(&real_path)
+        .current_dir(&parent)
+        .spawn();
     if let Ok(_) = status {
         return Ok(());
     }
 
     // xdg-open fallback
-    Command::new("xdg-open").arg(&real_path).current_dir(&parent).spawn().map_err(|e| e.to_string())?;
+    Command::new("xdg-open")
+        .env("GTK_USE_PORTAL", "1")
+        .arg(&real_path)
+        .current_dir(&parent)
+        .spawn()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -510,6 +520,7 @@ pub fn open_with_exec(file_path: String, exec: String) -> Result<(), String> {
     let parent = safe_exec_parent(&real_path);
 
     Command::new(program)
+        .env("GTK_USE_PORTAL", "1")
         .args(&args)
         .current_dir(parent)
         .spawn()
@@ -539,6 +550,7 @@ pub fn open_file_smart(path: &str) -> Result<(), String> {
     // Fallback: xdg-open ile güvenli çalışma dizininde başlat
     let parent = safe_exec_parent(&real_path);
     Command::new("xdg-open")
+        .env("GTK_USE_PORTAL", "1")
         .arg(&real_path)
         .current_dir(parent)
         .spawn()

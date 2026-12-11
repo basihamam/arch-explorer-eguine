@@ -19,6 +19,8 @@ struct UiThemeOverrides {
     effects: Option<types::AexEffects>,
     shape: Option<types::AexShape>,
     layout: Option<types::AexLayout>,
+    components: Option<types::AexComponents>,
+    colors: Option<types::AexColors>,
     icons_style: Option<types::IconStyle>,
     accent: Option<String>,
     accent_dim: Option<String>,
@@ -32,6 +34,30 @@ struct UiThemeOverrides {
     mascot_frame: Option<bool>,
 }
 
+/// Ana dosya yöneticisi tema dosya adı: `{id}.aex`
+pub fn main_theme_filename(id: &str) -> String {
+    let clean = id.trim().trim_end_matches(".aex");
+    let clean = clean.strip_prefix("chooser-").unwrap_or(clean);
+    let clean = if clean.is_empty() { "default" } else { clean };
+    format!("{}.aex", clean)
+}
+
+/// Dosya Seçici (File Chooser) için ayrı tema ID'si (`chooser-{id}`)
+pub fn chooser_theme_id_for(base_id: &str) -> String {
+    let clean = base_id.trim().trim_end_matches(".aex");
+    let clean = if clean.is_empty() { "default" } else { clean };
+    if clean.starts_with("chooser-") {
+        clean.to_string()
+    } else {
+        format!("chooser-{}", clean)
+    }
+}
+
+/// Dosya Seçici için ana pencereden farklı tema dosya adı: `chooser-{id}.aex`
+pub fn chooser_theme_filename(base_id: &str) -> String {
+    format!("{}.aex", chooser_theme_id_for(base_id))
+}
+
 fn theme_overrides_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("arch-explorer").join("theme_overrides"))
 }
@@ -40,8 +66,8 @@ fn theme_override_path(clean_id: &str) -> Option<PathBuf> {
     theme_overrides_dir().map(|d| d.join(format!("{}.toml", clean_id)))
 }
 
-fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: Option<SystemTime>) {
-    let Some(ov_path) = theme_override_path(clean_id) else { return; };
+fn apply_ui_overrides_for_key(theme: &mut AexTheme, ov_key: &str, latest_pack_mtime: Option<SystemTime>) {
+    let Some(ov_path) = theme_override_path(ov_key) else { return; };
     if !ov_path.exists() {
         return;
     }
@@ -54,6 +80,9 @@ fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: O
     }
     let Ok(text) = fs::read_to_string(&ov_path) else { return; };
     let Ok(ov) = toml::from_str::<UiThemeOverrides>(&text) else { return; };
+    if let Some(cols) = ov.colors {
+        theme.colors = cols;
+    }
     if let Some(eff) = ov.effects {
         theme.effects = eff;
     }
@@ -62,6 +91,9 @@ fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: O
     }
     if let Some(lay) = ov.layout {
         theme.layout = lay;
+    }
+    if let Some(comp) = ov.components {
+        theme.components = comp;
     }
     if let Some(icon_st) = ov.icons_style {
         theme.icons.style = icon_st;
@@ -76,6 +108,11 @@ fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: O
     if let Some(v) = ov.preview_image_opacity { theme.assets.preview_image_opacity = v.clamp(0.0, 1.0); }
     if let Some(v) = ov.mascot_opacity { theme.assets.mascot_opacity = v.clamp(0.05, 1.0); }
     if let Some(b) = ov.mascot_frame { theme.assets.mascot_frame = b; }
+    external_style::apply_custom_css_rules(theme);
+}
+
+fn apply_ui_overrides(theme: &mut AexTheme, clean_id: &str, latest_pack_mtime: Option<SystemTime>) {
+    apply_ui_overrides_for_key(theme, clean_id, latest_pack_mtime);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -314,7 +351,7 @@ pub fn list_available_themes() -> Vec<ThemeMeta> {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if id.is_empty() || !dir_has_external_theme(&path, &id) || !seen.insert(id.clone()) {
+            if id.is_empty() || id.starts_with("chooser-") || !dir_has_external_theme(&path, &id) || !seen.insert(id.clone()) {
                 continue;
             }
             if let Some((loaded, _)) = load_theme_with_watches(&id) {
@@ -352,6 +389,9 @@ pub fn list_available_themes() -> Vec<ThemeMeta> {
             let id = path.file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if id.starts_with("chooser-") {
+                continue;
+            }
 
             if seen.insert(id.clone()) {
                 if let Ok(theme) = load_theme_file(&path) {
@@ -435,28 +475,131 @@ impl ThemeEngine {
         }
     }
 
-    /// Dosya Seçici için bağımsız tema çözümlemesi (`theme_id` boşsa ana temayı döndürür).
+    /// Dosya Seçici için bağımsız tema ve dosya adı çözümlemesi (`chooser-{id}.aex`).
+    /// `theme_id` boş ve diskte özel `chooser-*` dosyası yoksa ana temayı paylaşır.
     pub fn resolve_chooser_theme(&mut self, theme_id: &str) -> AexTheme {
         let clean = theme_id.trim();
-        if clean.is_empty() || clean == self.active_id {
-            return self.active.clone();
-        }
-        if self.chooser_cached_id.as_deref() == Some(clean) {
-            if let Some(ref th) = self.chooser_cached_theme {
-                return th.clone();
+        if let Some(ref cached) = self.chooser_cached_theme {
+            let expected = if clean.is_empty() {
+                String::new()
+            } else {
+                clean.to_string()
+            };
+            if self.chooser_cached_id.as_deref() == Some(expected.as_str()) {
+                return cached.clone();
             }
         }
-        let loaded = load_theme_with_watches(clean)
+
+        if clean.is_empty() {
+            let saved_ch = load_saved_chooser_theme_name().unwrap_or_default();
+            if !saved_ch.is_empty() {
+                let chooser_key = chooser_theme_id_for(&saved_ch);
+                if let Some((th, _)) = load_theme_with_watches(&chooser_key) {
+                    self.chooser_cached_id = Some(String::new());
+                    self.chooser_cached_theme = Some(th.clone());
+                    return th;
+                }
+            }
+            return self.active.clone();
+        }
+
+        let chooser_key = chooser_theme_id_for(clean);
+        let loaded = load_theme_with_watches(&chooser_key)
             .map(|(th, _)| th)
+            .or_else(|| {
+                load_theme_with_watches(clean).map(|(mut th, _)| {
+                    apply_ui_overrides_for_key(&mut th, &chooser_key, None);
+                    th
+                })
+            })
             .unwrap_or_else(|| self.active.clone());
         self.chooser_cached_id = Some(clean.to_string());
         self.chooser_cached_theme = Some(loaded.clone());
         loaded
     }
 
+    /// Dosya Seçici için doğrudan düzenlenebilir mutable tema örneği döndürür (`chooser-{id}.aex`).
+    pub fn chooser_theme_for_edit(&mut self, base_id: &str) -> AexTheme {
+        let effective = if base_id.trim().is_empty() {
+            self.active_id.clone()
+        } else {
+            base_id.trim().to_string()
+        };
+        self.resolve_chooser_theme(&effective)
+    }
+
+    /// Dosya Seçici tema değişikliklerini ana pencereden tamamen farklı bir dosya adına (`chooser-{id}.aex`) kaydeder.
+    pub fn save_chooser_theme(&mut self, base_id: &str, theme: &AexTheme) {
+        let effective_base = if base_id.trim().is_empty() {
+            self.active_id.trim().trim_end_matches(".aex").to_string()
+        } else {
+            base_id.trim().trim_end_matches(".aex").to_string()
+        };
+        let chooser_key = chooser_theme_id_for(&effective_base);
+        let user_themes_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("arch-explorer")
+            .join("themes");
+        if let Err(e) = fs::create_dir_all(&user_themes_dir) {
+            log::error!("Seçici tema klasörü oluşturulamadı: {}", e);
+            return;
+        }
+        let mut to_save = theme.clone();
+        external_style::apply_custom_css_rules(&mut to_save);
+        let chooser_file = user_themes_dir.join(format!("{}.aex", chooser_key));
+        if let Ok(toml_str) = toml::to_string_pretty(&to_save) {
+            if let Err(e) = fs::write(&chooser_file, toml_str) {
+                log::error!("Seçici tema dosyası yazılamadı {}: {}", chooser_file.display(), e);
+            }
+        }
+        if let Some(ov_path) = theme_override_path(&chooser_key) {
+            if let Some(parent) = ov_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let ov = UiThemeOverrides {
+                colors: Some(to_save.colors.clone()),
+                effects: Some(to_save.effects.clone()),
+                shape: Some(to_save.shape.clone()),
+                layout: Some(to_save.layout.clone()),
+                components: Some(to_save.components.clone()),
+                icons_style: Some(to_save.icons.style.clone()),
+                accent: Some(to_save.colors.accent.clone()),
+                accent_dim: Some(to_save.colors.accent_dim.clone()),
+                bg_base: Some(to_save.colors.bg_base.clone()),
+                text_primary: Some(to_save.colors.text_primary.clone()),
+                wallpaper_opacity: Some(to_save.assets.wallpaper_opacity),
+                wallpaper_tint_opacity: Some(to_save.assets.wallpaper_tint_opacity),
+                sidebar_image_opacity: Some(to_save.assets.sidebar_image_opacity),
+                preview_image_opacity: Some(to_save.assets.preview_image_opacity),
+                mascot_opacity: Some(to_save.assets.mascot_opacity),
+                mascot_frame: Some(to_save.assets.mascot_frame),
+            };
+            if let Ok(ov_str) = toml::to_string_pretty(&ov) {
+                let _ = fs::write(&ov_path, ov_str);
+            }
+        }
+        save_chooser_theme_name(&chooser_key);
+        self.chooser_cached_id = Some(if base_id.trim().is_empty() {
+            String::new()
+        } else {
+            effective_base
+        });
+        self.chooser_cached_theme = Some(to_save);
+    }
+
     pub fn invalidate_chooser_theme_cache(&mut self) {
         self.chooser_cached_id = None;
         self.chooser_cached_theme = None;
+    }
+
+    pub fn set_chooser_preview(&mut self, base_id: &str, theme: AexTheme) {
+        let expected = if base_id.trim().is_empty() {
+            String::new()
+        } else {
+            base_id.trim().to_string()
+        };
+        self.chooser_cached_id = Some(expected);
+        self.chooser_cached_theme = Some(theme);
     }
 
     /// Tema değiştir
@@ -573,15 +716,17 @@ impl ThemeEngine {
             }
             self.last_check = std::time::Instant::now();
 
-            // SCSS/Lua tema paketleri de aktifken Settings opaklık/yerleşim değişikliklerini koru
+            // SCSS/Lua tema paketleri de aktifken Settings opaklık/yerleşim/bileşen değişikliklerini koru
             if let Some(ov_path) = theme_override_path(&clean_id) {
                 if let Some(parent) = ov_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
                 let ov = UiThemeOverrides {
+                    colors: Some(self.active.colors.clone()),
                     effects: Some(self.active.effects.clone()),
                     shape: Some(self.active.shape.clone()),
                     layout: Some(self.active.layout.clone()),
+                    components: Some(self.active.components.clone()),
                     icons_style: Some(self.active.icons.style.clone()),
                     accent: Some(self.active.colors.accent.clone()),
                     accent_dim: Some(self.active.colors.accent_dim.clone()),
@@ -620,6 +765,22 @@ fn load_saved_theme_name() -> Option<String> {
     let content = fs::read_to_string(settings_path()).ok()?;
     let table: toml::Table = toml::from_str(&content).ok()?;
     table.get("theme")?.as_str().map(String::from)
+}
+
+pub fn load_saved_chooser_theme_name() -> Option<String> {
+    let content = fs::read_to_string(settings_path()).ok()?;
+    let table: toml::Table = toml::from_str(&content).ok()?;
+    table.get("chooser_theme")?.as_str().map(String::from)
+}
+
+pub fn save_chooser_theme_name(name: &str) {
+    let mut table = read_settings_table();
+    if name.trim().is_empty() {
+        table.remove("chooser_theme");
+    } else {
+        table.insert("chooser_theme".to_string(), toml::Value::String(name.to_string()));
+    }
+    write_settings_table(&table);
 }
 
 fn save_theme_name(name: &str) {
@@ -1292,10 +1453,14 @@ pub mod egui_bridge {
         // ── Visuals ──────────────────────────────────────────────────────
         let mut vis = Visuals::dark();
 
-        vis.override_text_color = Some(c.text_primary());
+        let win_comp = &t.components.window;
+        let btn_comp = &t.components.button;
+        let inp_comp = &t.components.input;
+
+        vis.override_text_color = Some(win_comp.fg_color().unwrap_or_else(|| c.text_primary()));
         vis.hyperlink_color     = c.accent();
         vis.faint_bg_color      = c.bg_surface0();
-        vis.extreme_bg_color    = c.bg_crust();
+        vis.extreme_bg_color    = inp_comp.bg_color().unwrap_or_else(|| c.bg_crust());
         vis.code_bg_color       = c.bg_mantle();
         vis.warn_fg_color       = c.warning();
         vis.error_fg_color      = c.danger();
@@ -1307,84 +1472,98 @@ pub mod egui_bridge {
         };
 
         // Panel backgrounds
-        vis.panel_fill   = if t.effects.glass_panels {
-            // Semi-transparent for glass effect (Hyprland blur yapar gerisini)
-            Color32::from_rgba_unmultiplied(
-                c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
-                (t.effects.panel_opacity * 255.0) as u8,
-            )
-        } else {
-            c.bg_mantle()
-        };
+        vis.panel_fill   = win_comp.bg_color().unwrap_or_else(|| {
+            if t.effects.glass_panels {
+                Color32::from_rgba_unmultiplied(
+                    c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
+                    (t.effects.panel_opacity * 255.0) as u8,
+                )
+            } else {
+                c.bg_mantle()
+            }
+        });
 
-        vis.window_fill  = if t.effects.glass_panels {
-            Color32::from_rgba_unmultiplied(
-                c.bg_base().r(), c.bg_base().g(), c.bg_base().b(),
-                (t.effects.window_opacity * 255.0) as u8,
-            )
-        } else {
-            c.bg_base()
-        };
-        vis.window_stroke = Stroke::new(1.0_f32, c.border());
-        vis.window_rounding = Rounding::same(s.radius_lg);
+        vis.window_fill  = win_comp.bg_color().unwrap_or_else(|| {
+            if t.effects.glass_panels {
+                Color32::from_rgba_unmultiplied(
+                    c.bg_base().r(), c.bg_base().g(), c.bg_base().b(),
+                    (t.effects.window_opacity * 255.0) as u8,
+                )
+            } else {
+                c.bg_base()
+            }
+        });
+        vis.window_stroke = Stroke::new(
+            win_comp.border_width.unwrap_or(1.0),
+            win_comp.border_color_val().unwrap_or_else(|| c.border()),
+        );
+        vis.window_rounding = Rounding::same(win_comp.radius.unwrap_or(s.radius_lg));
         vis.window_shadow  = if t.effects.shadow_enabled {
             Shadow {
                 offset: Vec2::new(t.effects.shadow_offset_x, t.effects.shadow_offset_y),
-                blur:   t.effects.shadow_blur,
+                blur:   win_comp.shadow_blur.unwrap_or(t.effects.shadow_blur),
                 spread: 0.0,
-                color:  types::hex_to_color32(&t.effects.shadow_color),
+                color:  types::hex_to_color32(if win_comp.shadow_color.trim().is_empty() {
+                    &t.effects.shadow_color
+                } else {
+                    &win_comp.shadow_color
+                }),
             }
         } else {
             Shadow::NONE
         };
 
+        let btn_radius = Rounding::same(btn_comp.radius.unwrap_or(s.radius_md));
+        let btn_bw = btn_comp.border_width.unwrap_or(1.0);
+        let btn_bc = btn_comp.border_color_val().unwrap_or_else(|| c.border());
+
         // Widgets (normal state)
         vis.widgets.noninteractive = WidgetVisuals {
-            bg_fill:   c.bg_surface0(),
+            bg_fill:   btn_comp.bg_color().unwrap_or_else(|| c.bg_surface0()),
             weak_bg_fill: c.bg_mantle(),
-            bg_stroke: Stroke::new(1.0_f32, c.border()),
-            rounding:  Rounding::same(s.radius_md),
-            fg_stroke: Stroke::new(1.0_f32, c.text_secondary()),
+            bg_stroke: Stroke::new(btn_bw, btn_bc),
+            rounding:  btn_radius,
+            fg_stroke: Stroke::new(1.0_f32, btn_comp.fg_color().unwrap_or_else(|| c.text_secondary())),
             expansion: 0.0,
         };
 
         // Inactive (hoverable)
         vis.widgets.inactive = WidgetVisuals {
-            bg_fill:   c.bg_surface0(),
+            bg_fill:   btn_comp.bg_color().unwrap_or_else(|| c.bg_surface0()),
             weak_bg_fill: c.bg_mantle(),
-            bg_stroke: Stroke::new(1.0_f32, c.border()),
-            rounding:  Rounding::same(s.radius_md),
-            fg_stroke: Stroke::new(1.0_f32, c.text_primary()),
+            bg_stroke: Stroke::new(btn_bw, btn_bc),
+            rounding:  btn_radius,
+            fg_stroke: Stroke::new(1.0_f32, btn_comp.fg_color().unwrap_or_else(|| c.text_primary())),
             expansion: 0.0,
         };
 
         // Hovered
         vis.widgets.hovered = WidgetVisuals {
-            bg_fill:   c.bg_surface1(),
+            bg_fill:   btn_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface1()),
             weak_bg_fill: c.bg_surface0(),
-            bg_stroke: Stroke::new(1.0_f32, c.border_focus()),
-            rounding:  Rounding::same(s.radius_md),
-            fg_stroke: Stroke::new(1.5_f32, c.text_primary()),
+            bg_stroke: Stroke::new(btn_bw, btn_comp.border_color_val().unwrap_or_else(|| c.border_focus())),
+            rounding:  btn_radius,
+            fg_stroke: Stroke::new(1.5_f32, btn_comp.fg_hover_color().unwrap_or_else(|| c.text_primary())),
             expansion: 1.0,
         };
 
         // Active (pressed)
         vis.widgets.active = WidgetVisuals {
-            bg_fill:   c.bg_surface2(),
+            bg_fill:   btn_comp.bg_active_color().unwrap_or_else(|| c.bg_surface2()),
             weak_bg_fill: c.bg_surface1(),
-            bg_stroke: Stroke::new(1.0_f32, c.accent()),
-            rounding:  Rounding::same(s.radius_md),
-            fg_stroke: Stroke::new(2.0_f32, c.accent()),
+            bg_stroke: Stroke::new(btn_bw, btn_comp.border_color_val().unwrap_or_else(|| c.accent())),
+            rounding:  btn_radius,
+            fg_stroke: Stroke::new(2.0_f32, btn_comp.fg_active_color().unwrap_or_else(|| c.accent())),
             expansion: 1.0,
         };
 
         // Open (dropdown vb.)
         vis.widgets.open = WidgetVisuals {
-            bg_fill:   c.bg_surface1(),
+            bg_fill:   btn_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface1()),
             weak_bg_fill: c.bg_surface0(),
-            bg_stroke: Stroke::new(1.0_f32, c.accent()),
-            rounding:  Rounding::same(s.radius_md),
-            fg_stroke: Stroke::new(1.5_f32, c.accent()),
+            bg_stroke: Stroke::new(btn_bw, btn_comp.border_color_val().unwrap_or_else(|| c.accent())),
+            rounding:  btn_radius,
+            fg_stroke: Stroke::new(1.5_f32, btn_comp.fg_active_color().unwrap_or_else(|| c.accent())),
             expansion: 0.0,
         };
 
@@ -1392,7 +1571,10 @@ pub mod egui_bridge {
 
         // ── Spacing ──────────────────────────────────────────────────────
         style.spacing.item_spacing    = Vec2::new(sp.sm, sp.sm);
-        style.spacing.button_padding  = Vec2::new(sp.md, sp.sm);
+        style.spacing.button_padding  = Vec2::new(
+            btn_comp.padding_x.unwrap_or(sp.md),
+            btn_comp.padding_y.unwrap_or(sp.sm),
+        );
         style.spacing.menu_margin     = Margin::same(sp.sm);
         style.spacing.indent          = sp.xl;
         style.spacing.interact_size   = Vec2::new(sp.xxl * 2.0, t.layout.item_height);

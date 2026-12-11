@@ -6525,4 +6525,203 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }
+
+    #[test]
+    fn test_99_archives_css_bootstrap_and_separate_chooser_theme_file() {
+        let _cfg = ThemeCfgGuard::acquire();
+
+        // 1. Arşiv algılama & klasör adı çıkarımı
+        assert!(crate::app::ArchExplorer::is_supported_archive("/tmp/Oyunlar.rar"));
+        assert!(crate::app::ArchExplorer::is_supported_archive("/tmp/PACK.RAR"));
+        assert!(crate::app::ArchExplorer::is_supported_archive("/tmp/backup.zip"));
+        assert!(crate::app::ArchExplorer::is_supported_archive("/tmp/kod.tar.gz"));
+        assert!(crate::app::ArchExplorer::is_supported_archive("/tmp/veri.7z"));
+        assert!(!crate::app::ArchExplorer::is_supported_archive("/tmp/notlar.txt"));
+        assert_eq!(crate::app::ArchExplorer::archive_folder_stem("/tmp/Oyunlar.RAR"), "Oyunlar");
+        assert_eq!(crate::app::ArchExplorer::archive_folder_stem("/tmp/Arsiv.Part1.tar.gz"), "Arsiv.Part1");
+
+        // 2. Sağ tık menüsünde hem "Buraya Çıkart" hem "Klasöre Çıkart (<stem>/)" çıkmalı
+        let tmp_dir = std::env::temp_dir().join("ae_test_99_archives_css");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let src_dir = tmp_dir.join("src");
+        let here_dir = tmp_dir.join("here");
+        let sub_dir = tmp_dir.join("sub");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&here_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(src_dir.join("icinde.txt"), b"merhaba tto").unwrap();
+
+        let tgz_path = tmp_dir.join("deneme.tar.gz");
+        let tar_ok = std::process::Command::new("tar")
+            .args(["-czf", &tgz_path.to_string_lossy(), "-C", &src_dir.to_string_lossy(), "icinde.txt"])
+            .status()
+            .expect("tar çalıştırılabilmeli");
+        assert!(tar_ok.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::app::ArchExplorer::extract_archive_with_mode(
+            tgz_path.to_string_lossy().to_string(),
+            here_dir.to_string_lossy().to_string(),
+            false,
+            &tx,
+        );
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(here_dir.join("icinde.txt").exists(), "Buraya Çıkart dosyayı doğrudan hedefe çıkarmalı");
+
+        crate::app::ArchExplorer::extract_archive_with_mode(
+            tgz_path.to_string_lossy().to_string(),
+            sub_dir.to_string_lossy().to_string(),
+            true,
+            &tx,
+        );
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(sub_dir.join("deneme").join("icinde.txt").exists(), "Klasöre Çıkart alt klasöre çıkarmalı");
+
+        let rar_entry = crate::backend::fs_ops::FileEntry {
+            name: "Oyunlar.rar".into(),
+            path: "/tmp/Oyunlar.rar".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 1024,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: "-rw-r--r--".into(),
+            mime_type: "application/vnd.rar".into(),
+            extension: "rar".into(),
+            hidden: false,
+            is_executable: false,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut st = crate::state::AppState::new();
+        st.panels.context_menu = Some(crate::state::ContextMenuState {
+            x: 120.0,
+            y: 120.0,
+            target: Some(rar_entry),
+        });
+        let th = crate::theme::defaults::default_theme();
+        let cm_ctx = egui::Context::default();
+        let raw_cm = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = cm_ctx.run(raw_cm(), |c| {
+            crate::ui::context_menu::render(c, &th, &mut st, &tx, &rt);
+        });
+        let cm_out = cm_ctx.run(raw_cm(), |c| {
+            crate::ui::context_menu::render(c, &th, &mut st, &tx, &rt);
+        });
+        let mut cm_texts = Vec::new();
+        collect_rendered_text_galleys(&cm_out.shapes, &mut cm_texts);
+        assert!(
+            cm_texts.iter().any(|(txt, _)| txt.contains("Buraya Çıkart")),
+            "Sağ tık menüsünde Buraya Çıkart olmalı: {:?}",
+            cm_texts
+        );
+        assert!(
+            cm_texts.iter().any(|(txt, _)| txt.contains("Klasöre Çıkart (Oyunlar/)")),
+            "Sağ tık menüsünde Klasöre Çıkart (Oyunlar/) olmalı: {:?}",
+            cm_texts
+        );
+
+        // 3. HTML / CSS / Bootstrap değişken ve öğe bazlı stil motoru + Studio UI
+        let mut styled = crate::theme::defaults::default_theme();
+        styled.components.apply_bootstrap_preset("bootstrap-pill", "#ff6b9d");
+        assert_eq!(styled.components.button.radius, Some(24.0));
+        assert_eq!(styled.components.badge.radius, Some(24.0));
+
+        styled.components.custom_css = r#"
+            :root {
+                --bs-primary: #112233;
+                --bs-border-radius: 14px;
+            }
+            .file-card {
+                border-radius: var(--bs-border-radius);
+                border: 2px solid #445566;
+                padding: 6px 10px;
+                opacity: 0.85;
+            }
+            .file-card:hover {
+                background: #223344;
+                color: #ffeedd;
+            }
+            .btn {
+                border-radius: 26px;
+                background: var(--bs-primary);
+            }
+            .sidebar-item.active {
+                border-color: #aabbcc;
+            }
+        "#
+        .to_string();
+        crate::theme::external_style::apply_custom_css_rules(&mut styled);
+        assert_eq!(styled.components.file_card.radius, Some(14.0));
+        assert_eq!(styled.components.file_card.border_width, Some(2.0));
+        assert_eq!(styled.components.file_card.border_color, "#445566");
+        assert_eq!(styled.components.file_card.padding_y, Some(6.0));
+        assert_eq!(styled.components.file_card.padding_x, Some(10.0));
+        assert_eq!(styled.components.file_card.opacity, Some(0.85));
+        assert_eq!(styled.components.file_card.bg_hover, "#223344");
+        assert_eq!(styled.components.file_card.fg_hover, "#ffeedd");
+        assert_eq!(styled.components.button.radius, Some(26.0));
+        assert_eq!(styled.components.button.bg, "#112233");
+        assert_eq!(styled.components.sidebar_item.border_color, "#aabbcc");
+
+        // 4. Dosya Seçici ile Ana Pencerenin tema dosya adları kesinlikle ayrı olmalı
+        assert_eq!(crate::theme::main_theme_filename("rose-dark"), "rose-dark.aex");
+        assert_eq!(crate::theme::chooser_theme_filename("rose-dark"), "chooser-rose-dark.aex");
+        assert_ne!(
+            crate::theme::main_theme_filename("rose-dark"),
+            crate::theme::chooser_theme_filename("rose-dark")
+        );
+
+        let cfg_dir = dirs::config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("arch-explorer");
+        let ch_aex = cfg_dir.join("themes").join("chooser-nord.aex");
+        let ch_ov = cfg_dir.join("theme_overrides").join("chooser-nord.toml");
+        let old_ch_aex = std::fs::read_to_string(&ch_aex).ok();
+        let old_ch_ov = std::fs::read_to_string(&ch_ov).ok();
+
+        let mut engine = crate::theme::ThemeEngine::init();
+        let main_before = engine.active.clone();
+        let mut chooser_custom = engine.chooser_theme_for_edit("nord");
+        chooser_custom.components.file_card.radius = Some(19.0);
+        engine.save_chooser_theme("nord", &chooser_custom);
+        assert!(ch_aex.exists(), "Dosya Seçici teması ayrı chooser-nord.aex dosyasına yazılmalı");
+        assert_eq!(engine.active.components.file_card.radius, main_before.components.file_card.radius);
+        engine.invalidate_chooser_theme_cache();
+        let loaded_chooser = engine.resolve_chooser_theme("nord");
+        assert_eq!(loaded_chooser.components.file_card.radius, Some(19.0));
+
+        // 5. Studio / CSS ayar sekmesi headless render doğrulaması (2 kare: egui::Area sizing + draw)
+        let st_ctx = egui::Context::default();
+        st_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tab"), crate::ui::settings::SettingsTab::Studio));
+        let raw_st = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = st_ctx.run(raw_st(), |c| {
+            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
+        });
+        let st_out = st_ctx.run(raw_st(), |c| {
+            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
+        });
+        let mut st_texts = Vec::new();
+        collect_rendered_text_galleys(&st_out.shapes, &mut st_texts);
+        assert!(
+            st_texts.iter().any(|(txt, _)| txt.contains("BOOTSTRAP") || txt.contains("STÜDYO")),
+            "Studio sekmesi Bootstrap ve Stüdyo bölümlerini render etmeli"
+        );
+
+        match old_ch_aex {
+            Some(v) => { let _ = std::fs::write(&ch_aex, v); }
+            None => { let _ = std::fs::remove_file(&ch_aex); }
+        }
+        match old_ch_ov {
+            Some(v) => { let _ = std::fs::write(&ch_ov, v); }
+            None => { let _ = std::fs::remove_file(&ch_ov); }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

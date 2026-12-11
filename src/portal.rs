@@ -835,18 +835,41 @@ pub fn resolve_open_dir_and_select(raw_target: &str) -> (String, Option<String>)
     }
 }
 
+fn spawn_and_reap(mut cmd: std::process::Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn spawn_arch_explorer_for_uris(uris: &[String]) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("arch-explorer"));
-    let mut launched = false;
+    let mut launched_targets = Vec::new();
     for uri in uris {
         if let Some(path) = file_uri_to_local_path(uri) {
-            let _ = std::process::Command::new(&exe).arg(&path).spawn();
-            launched = true;
+            if !launched_targets.contains(&path) {
+                launched_targets.push(path);
+            }
         }
     }
-    if !launched {
-        let _ = std::process::Command::new(&exe).spawn();
+    if launched_targets.is_empty() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env("GTK_USE_PORTAL", "1");
+        spawn_and_reap(cmd);
+        return;
     }
+    for path in launched_targets.into_iter().take(4) {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env("GTK_USE_PORTAL", "1").arg(&path);
+        spawn_and_reap(cmd);
+    }
+}
+
+fn path_from_owned_fd(fd: &zbus::zvariant::OwnedFd) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let link = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    std::fs::read_link(&link).ok()
 }
 
 fn cbytes_to_path_string(bytes: &[u8]) -> Option<String> {
@@ -955,12 +978,14 @@ pub fn build_spec_from_portal_options(
     if spec.directory {
         spec.mode = FileChooserMode::SelectFolder;
     }
-    if let Some(folder) = extract_bytes_opt(options, "current_folder") {
+    if let Some(raw_folder) = extract_bytes_opt(options, "current_folder") {
+        let folder = file_uri_to_local_path(&raw_folder).unwrap_or(raw_folder);
         if std::path::Path::new(&folder).is_dir() {
             spec.current_folder = folder;
         }
     }
-    if let Some(file_p) = extract_bytes_opt(options, "current_file") {
+    if let Some(raw_file) = extract_bytes_opt(options, "current_file") {
+        let file_p = file_uri_to_local_path(&raw_file).unwrap_or(raw_file);
         let p = PathBuf::from(&file_p);
         if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
             spec.current_folder = parent.to_string_lossy().to_string();
@@ -1056,6 +1081,11 @@ impl ArchExplorerPortalBackend {
         let _ = tokio::task::spawn_blocking(move || {
             loop {
                 if cancelled.load(Ordering::SeqCst) {
+                    let mut guard = wait_child.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut ch) = *guard {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
                     break;
                 }
                 let done = {
@@ -1146,6 +1176,77 @@ impl ArchExplorerPortalBackend {
     }
 }
 
+struct ArchExplorerOpenUriBackend;
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.OpenURI")]
+impl ArchExplorerOpenUriBackend {
+    #[zbus(property)]
+    async fn version(&self) -> u32 {
+        4
+    }
+
+    async fn open_uri(
+        &self,
+        _handle: zbus::zvariant::ObjectPath<'_>,
+        app_id: &str,
+        _parent_window: &str,
+        uri: &str,
+        _options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        log::info!("Portal OpenURI requested (app_id={}, uri={})", app_id, uri);
+        if let Some(local) = file_uri_to_local_path(uri) {
+            if std::path::Path::new(&local).is_dir() {
+                spawn_arch_explorer_for_uris(&[uri.to_string()]);
+                return Ok((0, HashMap::new()));
+            }
+            let _ = crate::backend::open_with::open_file_smart(&local);
+            return Ok((0, HashMap::new()));
+        }
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.env("GTK_USE_PORTAL", "1").arg(uri);
+        spawn_and_reap(cmd);
+        Ok((0, HashMap::new()))
+    }
+
+    async fn open_file(
+        &self,
+        _handle: zbus::zvariant::ObjectPath<'_>,
+        app_id: &str,
+        _parent_window: &str,
+        fd: zbus::zvariant::OwnedFd,
+        _options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        if let Some(p) = path_from_owned_fd(&fd) {
+            let ps = p.to_string_lossy().to_string();
+            log::info!("Portal OpenURI.OpenFile requested (app_id={}, path={})", app_id, ps);
+            if p.is_dir() {
+                spawn_arch_explorer_for_uris(&[path_to_file_uri(&ps)]);
+            } else {
+                let _ = crate::backend::open_with::open_file_smart(&ps);
+            }
+            return Ok((0, HashMap::new()));
+        }
+        Ok((2, HashMap::new()))
+    }
+
+    async fn open_directory(
+        &self,
+        _handle: zbus::zvariant::ObjectPath<'_>,
+        app_id: &str,
+        _parent_window: &str,
+        fd: zbus::zvariant::OwnedFd,
+        _options: HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<(u32, HashMap<String, zbus::zvariant::OwnedValue>)> {
+        if let Some(p) = path_from_owned_fd(&fd) {
+            let ps = p.to_string_lossy().to_string();
+            log::info!("Portal OpenURI.OpenDirectory requested (app_id={}, path={})", app_id, ps);
+            spawn_arch_explorer_for_uris(&[path_to_file_uri(&ps)]);
+            return Ok((0, HashMap::new()));
+        }
+        Ok((2, HashMap::new()))
+    }
+}
+
 struct ArchExplorerFileManager1;
 
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
@@ -1184,6 +1285,11 @@ pub fn run_xdg_portal_daemon() -> Result<(), String> {
             .at("/org/freedesktop/portal/desktop", ArchExplorerPortalBackend)
             .await
             .map_err(|e| format!("Portal object export failed: {}", e))?;
+
+        conn.object_server()
+            .at("/org/freedesktop/portal/desktop", ArchExplorerOpenUriBackend)
+            .await
+            .map_err(|e| format!("OpenURI portal object export failed: {}", e))?;
 
         conn.object_server()
             .at("/org/freedesktop/FileManager1", ArchExplorerFileManager1)

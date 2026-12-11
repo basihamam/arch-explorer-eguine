@@ -1171,28 +1171,42 @@ fn masonry_grid_item(
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let opacity = if is_cut { 0.4 } else { 1.0 };
 
+        let card_comp = &t.components.file_card;
+        let card_rad = Rounding::same(card_comp.radius.unwrap_or(s.radius_md));
+        let card_bw = card_comp.border_width.unwrap_or(1.5_f32);
         if sel_factor > 0.001 {
-            let sel_alpha = (38.0 * sel_factor) as u8;
-            let sel_bg = Color32::from_rgba_unmultiplied(
-                c.accent().r(), c.accent().g(), c.accent().b(), sel_alpha
-            );
-            painter.rect_filled(rect, Rounding::same(s.radius_md), sel_bg);
+            let sel_base = card_comp.bg_active_color().unwrap_or_else(|| c.accent());
+            let sel_alpha = if card_comp.bg_active.trim().is_empty() {
+                (38.0 * sel_factor) as u8
+            } else {
+                ((sel_base.a() as f32) * sel_factor).round() as u8
+            };
+            let sel_bg = Color32::from_rgba_unmultiplied(sel_base.r(), sel_base.g(), sel_base.b(), sel_alpha);
+            painter.rect_filled(rect, card_rad, sel_bg);
+            let b_base = card_comp.border_color_val().unwrap_or_else(|| c.accent());
             let border_alpha = (255.0 * sel_factor) as u8;
-            let border_col = Color32::from_rgba_unmultiplied(
-                c.accent().r(), c.accent().g(), c.accent().b(), border_alpha
-            );
-            painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.5_f32, border_col));
+            let border_col = Color32::from_rgba_unmultiplied(b_base.r(), b_base.g(), b_base.b(), border_alpha);
+            painter.rect_stroke(rect, card_rad, Stroke::new(card_bw, border_col));
         } else if hover_factor > 0.001 {
-            let hover_alpha = (95.0 * hover_factor) as u8;
-            let hover_bg = Color32::from_rgba_unmultiplied(
-                c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), hover_alpha
-            );
-            painter.rect_filled(rect, Rounding::same(s.radius_md), hover_bg);
-            let hover_stroke_alpha = (45.0 * hover_factor) as u8;
-            let hover_stroke_col = Color32::from_rgba_unmultiplied(
-                c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), hover_stroke_alpha
-            );
-            painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.0_f32, hover_stroke_col));
+            let hov_base = card_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface2());
+            let hover_alpha = if card_comp.bg_hover.trim().is_empty() {
+                (95.0 * hover_factor) as u8
+            } else {
+                ((hov_base.a() as f32) * hover_factor).round() as u8
+            };
+            let hover_bg = Color32::from_rgba_unmultiplied(hov_base.r(), hov_base.g(), hov_base.b(), hover_alpha);
+            painter.rect_filled(rect, card_rad, hover_bg);
+            let b_base = card_comp.border_color_val().unwrap_or_else(|| c.text_hint());
+            let hover_stroke_alpha = if card_comp.border_color.trim().is_empty() { (45.0 * hover_factor) as u8 } else { ((b_base.a() as f32) * hover_factor).round() as u8 };
+            let hover_stroke_col = Color32::from_rgba_unmultiplied(b_base.r(), b_base.g(), b_base.b(), hover_stroke_alpha);
+            painter.rect_stroke(rect, card_rad, Stroke::new(card_comp.border_width.unwrap_or(1.0_f32), hover_stroke_col));
+        } else {
+            if let Some(base_bg) = card_comp.bg_color() {
+                painter.rect_filled(rect, card_rad, base_bg);
+            }
+            if let Some(bc) = card_comp.border_color_val() {
+                painter.rect_stroke(rect, card_rad, Stroke::new(card_comp.border_width.unwrap_or(1.0_f32), bc));
+            }
         }
 
         let animate_gifs: bool = ui.ctx().data_mut(|d| {
@@ -1516,30 +1530,44 @@ fn grid_item(
         let opacity = if is_cut { 0.4 } else { 1.0 };
 
         // ── Card Selection & Hover Backgrounds with Smooth Interpolation ──
+        let card_comp = &t.components.file_card;
+        let card_rad = Rounding::same(card_comp.radius.unwrap_or(s.radius_md));
+        let card_bw = card_comp.border_width.unwrap_or(1.5_f32);
         if sel_factor > 0.001 {
-            let sel_alpha = (38.0 * sel_factor) as u8;
-            let sel_bg = Color32::from_rgba_unmultiplied(
-                c.accent().r(), c.accent().g(), c.accent().b(), sel_alpha
-            );
-            painter.rect_filled(rect, Rounding::same(s.radius_md), sel_bg);
+            let sel_base = card_comp.bg_active_color().unwrap_or_else(|| c.accent());
+            let sel_alpha = if card_comp.bg_active.trim().is_empty() {
+                (38.0 * sel_factor) as u8
+            } else {
+                ((sel_base.a() as f32) * sel_factor).round() as u8
+            };
+            let sel_bg = Color32::from_rgba_unmultiplied(sel_base.r(), sel_base.g(), sel_base.b(), sel_alpha);
+            painter.rect_filled(rect, card_rad, sel_bg);
+            let b_base = card_comp.border_color_val().unwrap_or_else(|| c.accent());
             let border_alpha = (255.0 * sel_factor) as u8;
-            let border_col = Color32::from_rgba_unmultiplied(
-                c.accent().r(), c.accent().g(), c.accent().b(), border_alpha
-            );
-            painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.5_f32, border_col));
+            let border_col = Color32::from_rgba_unmultiplied(b_base.r(), b_base.g(), b_base.b(), border_alpha);
+            painter.rect_stroke(rect, card_rad, Stroke::new(card_bw, border_col));
             // Name pill highlight
             painter.rect_filled(label_pill_rect.intersect(rect.shrink(2.0)), Rounding::same(3.0), border_col);
         } else if hover_factor > 0.001 {
-            let hover_alpha = (95.0 * hover_factor) as u8;
-            let hover_bg = Color32::from_rgba_unmultiplied(
-                c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), hover_alpha
-            );
-            painter.rect_filled(rect, Rounding::same(s.radius_md), hover_bg);
-            let hover_stroke_alpha = (45.0 * hover_factor) as u8;
-            let hover_stroke_col = Color32::from_rgba_unmultiplied(
-                c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), hover_stroke_alpha
-            );
-            painter.rect_stroke(rect, Rounding::same(s.radius_md), Stroke::new(1.0_f32, hover_stroke_col));
+            let hov_base = card_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface2());
+            let hover_alpha = if card_comp.bg_hover.trim().is_empty() {
+                (95.0 * hover_factor) as u8
+            } else {
+                ((hov_base.a() as f32) * hover_factor).round() as u8
+            };
+            let hover_bg = Color32::from_rgba_unmultiplied(hov_base.r(), hov_base.g(), hov_base.b(), hover_alpha);
+            painter.rect_filled(rect, card_rad, hover_bg);
+            let b_base = card_comp.border_color_val().unwrap_or_else(|| c.text_hint());
+            let hover_stroke_alpha = if card_comp.border_color.trim().is_empty() { (45.0 * hover_factor) as u8 } else { ((b_base.a() as f32) * hover_factor).round() as u8 };
+            let hover_stroke_col = Color32::from_rgba_unmultiplied(b_base.r(), b_base.g(), b_base.b(), hover_stroke_alpha);
+            painter.rect_stroke(rect, card_rad, Stroke::new(card_comp.border_width.unwrap_or(1.0_f32), hover_stroke_col));
+        } else {
+            if let Some(base_bg) = card_comp.bg_color() {
+                painter.rect_filled(rect, card_rad, base_bg);
+            }
+            if let Some(bc) = card_comp.border_color_val() {
+                painter.rect_stroke(rect, card_rad, Stroke::new(card_comp.border_width.unwrap_or(1.0_f32), bc));
+            }
         }
 
         // Geri alma / aktarım sonrası parıldama efekti (Glow pulse)
@@ -1957,14 +1985,23 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
 
                 if ui.is_rect_visible(rect) {
                     // Row background with smooth transition
+                    let row_comp = &t.components.file_row;
+                    let row_rad = Rounding::same(row_comp.radius.unwrap_or(s.radius_sm));
                     if list_sel_factor > 0.001 {
-                        let sel_alpha = (36.0 * list_sel_factor) as u8;
-                        let bg = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), sel_alpha);
-                        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+                        let base_sel = row_comp.bg_active_color().unwrap_or_else(|| c.accent());
+                        let sel_alpha = if row_comp.bg_active.trim().is_empty() { (36.0 * list_sel_factor) as u8 } else { ((base_sel.a() as f32) * list_sel_factor).round() as u8 };
+                        let bg = Color32::from_rgba_unmultiplied(base_sel.r(), base_sel.g(), base_sel.b(), sel_alpha);
+                        ui.painter().rect_filled(rect, row_rad, bg);
                     } else if list_hov_factor > 0.001 {
-                        let hov_alpha = (80.0 * list_hov_factor) as u8;
-                        let bg = Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), hov_alpha);
-                        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+                        let base_hov = row_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface0());
+                        let hov_alpha = if row_comp.bg_hover.trim().is_empty() { (80.0 * list_hov_factor) as u8 } else { ((base_hov.a() as f32) * list_hov_factor).round() as u8 };
+                        let bg = Color32::from_rgba_unmultiplied(base_hov.r(), base_hov.g(), base_hov.b(), hov_alpha);
+                        ui.painter().rect_filled(rect, row_rad, bg);
+                    } else if let Some(base_bg) = row_comp.bg_color() {
+                        ui.painter().rect_filled(rect, row_rad, base_bg);
+                    }
+                    if let Some(bc) = row_comp.border_color_val() {
+                        ui.painter().rect_stroke(rect, row_rad, Stroke::new(row_comp.border_width.unwrap_or(1.0_f32), bc));
                     }
 
                     // Left accent strip (selected) with smooth scale/fade

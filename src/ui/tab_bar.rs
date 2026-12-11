@@ -130,23 +130,27 @@ pub fn render_top_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppState
     let tab_h = 34.0_f32;
     let c = &t.colors;
 
-    let fill_color = if t.effects.glass_panels {
-        Color32::from_rgba_unmultiplied(
-            c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(),
-            (t.effects.toolbar_opacity * 255.0) as u8,
-        )
-    } else {
-        c.bg_crust()
-    };
+    let tab_comp = &t.components.tab_bar;
+    let fill_color = tab_comp.bg_color().unwrap_or_else(|| {
+        if t.effects.glass_panels {
+            Color32::from_rgba_unmultiplied(
+                c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(),
+                (t.effects.toolbar_opacity * 255.0) as u8,
+            )
+        } else {
+            c.bg_crust()
+        }
+    });
 
     egui::TopBottomPanel::top(format!("top_tab_bar_{}", window_tag))
         .exact_height(tab_h)
         .show_separator_line(false)
         .frame(egui::Frame {
             fill: fill_color,
+            rounding: Rounding::same(tab_comp.radius.unwrap_or(0.0)),
             inner_margin: egui::Margin::ZERO,
             outer_margin: egui::Margin::ZERO,
-            stroke: egui::Stroke::new(1.0_f32, c.border()), // bottom border line
+            stroke: egui::Stroke::new(tab_comp.border_width.unwrap_or(1.0_f32), tab_comp.border_color_val().unwrap_or_else(|| c.border())), // bottom border line
             ..Default::default()
         })
         .show(ctx, |ui| {

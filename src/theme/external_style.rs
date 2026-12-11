@@ -75,7 +75,23 @@ fn parse_bool_token(raw: &str) -> Option<bool> {
 }
 
 fn expand_vars(mut val: String, vars: &HashMap<String, String>) -> String {
-    // Birden fazla `$var` referansını çöz
+    // Önce CSS custom property `var(--bs-primary)` biçimlerini çöz
+    for _ in 0..4 {
+        let Some(start) = val.find("var(") else { break };
+        let Some(rel_end) = val[start..].find(')') else { break };
+        let inner = val[start + 4..start + rel_end].trim();
+        let (var_name, fallback) = match inner.split_once(',') {
+            Some((n, fb)) => (n.trim(), Some(fb.trim())),
+            None => (inner, None),
+        };
+        let replacement = vars
+            .get(var_name)
+            .cloned()
+            .or_else(|| fallback.map(|s| s.to_string()))
+            .unwrap_or_default();
+        val.replace_range(start..=start + rel_end, &replacement);
+    }
+    // Ardından `$scss-var` ve `--css-var` referanslarını çöz
     let mut keys: Vec<&String> = vars.keys().collect();
     keys.sort_by_key(|b| std::cmp::Reverse(b.len()));
     for k in keys {
@@ -86,6 +102,170 @@ fn expand_vars(mut val: String, vars: &HashMap<String, String>) -> String {
     val
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComponentStateSlot {
+    Normal,
+    Hover,
+    Active,
+}
+
+fn parse_component_selector(section: &str) -> Option<(&'static str, ComponentStateSlot)> {
+    let mut raw = section.trim().to_lowercase();
+    let slot = if raw.ends_with(":hover") || raw.ends_with(".hover") {
+        raw = raw.trim_end_matches(":hover").trim_end_matches(".hover").to_string();
+        ComponentStateSlot::Hover
+    } else if raw.ends_with(":active") || raw.ends_with(".active") || raw.ends_with(".selected") || raw.ends_with(":focus") {
+        raw = raw
+            .trim_end_matches(":active")
+            .trim_end_matches(".active")
+            .trim_end_matches(".selected")
+            .trim_end_matches(":focus")
+            .to_string();
+        ComponentStateSlot::Active
+    } else {
+        ComponentStateSlot::Normal
+    };
+    let clean = raw.trim_start_matches('.').trim_start_matches('#').trim();
+    let comp_key = match clean {
+        "window" | "body" => "window",
+        "toolbar" | "navbar" => "toolbar",
+        "tab-bar" | "tab_bar" | "nav-tabs" | "tabs" => "tab_bar",
+        "breadcrumb" | "address-bar" => "breadcrumb",
+        "sidebar" => "sidebar",
+        "sidebar-item" | "sidebar_item" | "nav-link" => "sidebar_item",
+        "file-card" | "file_card" | "card" => "file_card",
+        "file-row" | "file_row" | "list-group-item" => "file_row",
+        "btn" | "button" | "btn-primary" => "button",
+        "badge" => "badge",
+        "input" | "form-control" => "input",
+        "context-menu" | "context_menu" | "dropdown-menu" => "context_menu",
+        "preview-panel" | "preview_panel" | "preview" => "preview_panel",
+        "statusbar" | "footer" => "statusbar",
+        _ => return None,
+    };
+    Some((comp_key, slot))
+}
+
+fn apply_css_shorthand_border(el: &mut crate::theme::types::ElementStyle, val: &str) {
+    for tok in val.split_whitespace() {
+        if let Some(col) = normalize_color_token(tok) {
+            el.border_color = col;
+        } else if tok.ends_with("px") {
+            if let Some(w) = parse_f32_token(tok) {
+                el.border_width = Some(w.clamp(0.0, 8.0));
+            }
+        }
+    }
+}
+
+fn apply_component_property(
+    theme: &mut AexTheme,
+    comp_key: &str,
+    slot: ComponentStateSlot,
+    key: &str,
+    cleaned: &str,
+) {
+    let Some(el) = theme.components.element_mut(comp_key) else {
+        return;
+    };
+    match key {
+        "background" | "background-color" | "bg" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                match slot {
+                    ComponentStateSlot::Normal => el.bg = c,
+                    ComponentStateSlot::Hover => el.bg_hover = c,
+                    ComponentStateSlot::Active => el.bg_active = c,
+                }
+            }
+        }
+        "hover-background" | "hover-bg" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                el.bg_hover = c;
+            }
+        }
+        "selected-background" | "active-background" | "active-bg" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                el.bg_active = c;
+            }
+        }
+        "color" | "fg" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                match slot {
+                    ComponentStateSlot::Normal => el.fg = c,
+                    ComponentStateSlot::Hover => el.fg_hover = c,
+                    ComponentStateSlot::Active => el.fg_active = c,
+                }
+            }
+        }
+        "border" => apply_css_shorthand_border(el, cleaned),
+        "border-color" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                el.border_color = c;
+            }
+        }
+        "border-width" => {
+            if let Some(w) = parse_f32_token(cleaned) {
+                el.border_width = Some(w.clamp(0.0, 8.0));
+            }
+        }
+        "border-radius" | "radius" => {
+            if let Some(r) = parse_f32_token(cleaned) {
+                el.radius = Some(r.clamp(0.0, 64.0));
+            }
+        }
+        "padding" => {
+            let parts: Vec<f32> = cleaned.split_whitespace().filter_map(parse_f32_token).collect();
+            if parts.len() == 1 {
+                el.padding_y = Some(parts[0].clamp(0.0, 32.0));
+                el.padding_x = Some(parts[0].clamp(0.0, 32.0));
+            } else if parts.len() >= 2 {
+                el.padding_y = Some(parts[0].clamp(0.0, 32.0));
+                el.padding_x = Some(parts[1].clamp(0.0, 32.0));
+            }
+        }
+        "padding-x" | "padding-inline" => {
+            if let Some(p) = parse_f32_token(cleaned) {
+                el.padding_x = Some(p.clamp(0.0, 32.0));
+            }
+        }
+        "padding-y" | "padding-block" => {
+            if let Some(p) = parse_f32_token(cleaned) {
+                el.padding_y = Some(p.clamp(0.0, 32.0));
+            }
+        }
+        "font-size" => {
+            if let Some(f) = parse_f32_token(cleaned) {
+                el.font_size = Some(f.clamp(8.0, 28.0));
+            }
+        }
+        "opacity" => {
+            if let Some(o) = parse_f32_token(cleaned) {
+                el.opacity = Some(o.clamp(0.0, 1.0));
+            }
+        }
+        "shadow-blur" => {
+            if let Some(b) = parse_f32_token(cleaned) {
+                el.shadow_blur = Some(b.clamp(0.0, 48.0));
+            }
+        }
+        "shadow-color" => {
+            if let Some(c) = normalize_color_token(cleaned) {
+                el.shadow_color = c;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Tema içindeki `components.custom_css` kural bloğunu canlı uygular.
+pub fn apply_custom_css_rules(theme: &mut AexTheme) {
+    let css = theme.components.custom_css.clone();
+    if css.trim().is_empty() {
+        return;
+    }
+    apply_scss_str(theme, &css);
+}
+
 fn apply_property(theme: &mut AexTheme, section: &str, key_raw: &str, val_raw: &str) {
     let sec = section.trim().trim_start_matches('.').trim_start_matches('#').to_lowercase();
     let key = key_raw.trim().to_lowercase().replace('_', "-");
@@ -94,7 +274,44 @@ fn apply_property(theme: &mut AexTheme, section: &str, key_raw: &str, val_raw: &
     // Ortak renk alanları (`@section` / top-level fark etmeksizin tanınanlar)
     let color_opt = || normalize_color_token(&cleaned);
 
+    // İlk olarak seçici bir UI bileşenine denk geliyorsa (`.file-card:hover`, `.btn`, `.sidebar`...)
+    // doğrudan bileşen stil katmanına uygula.
+    if let Some((comp_key, slot)) = parse_component_selector(section) {
+        apply_component_property(theme, comp_key, slot, key.as_str(), &cleaned);
+    }
+
     match (sec.as_str(), key.as_str()) {
+        // Bootstrap `:root` CSS değişken eşlemeleri
+        ("root", "--bs-primary") | (_, "--bs-primary") => {
+            if let Some(c) = color_opt() { theme.colors.accent = c; }
+        }
+        ("root", "--bs-secondary") | (_, "--bs-secondary") => {
+            if let Some(c) = color_opt() { theme.colors.accent_dim = c; }
+        }
+        ("root", "--bs-body-bg") | (_, "--bs-body-bg") => {
+            if let Some(c) = color_opt() { theme.colors.bg_base = c; }
+        }
+        ("root", "--bs-body-color") | (_, "--bs-body-color") => {
+            if let Some(c) = color_opt() { theme.colors.text_primary = c; }
+        }
+        ("root", "--bs-border-color") | (_, "--bs-border-color") => {
+            if let Some(c) = color_opt() { theme.colors.border = c; }
+        }
+        ("root", "--bs-border-radius") | (_, "--bs-border-radius") => {
+            if let Some(v) = parse_f32_token(&cleaned) { theme.shape.radius_md = v.clamp(0.0, 32.0); }
+        }
+        ("root", "--bs-success") | (_, "--bs-success") => {
+            if let Some(c) = color_opt() { theme.colors.success = c; }
+        }
+        ("root", "--bs-warning") | (_, "--bs-warning") => {
+            if let Some(c) = color_opt() { theme.colors.warning = c; }
+        }
+        ("root", "--bs-danger") | (_, "--bs-danger") => {
+            if let Some(c) = color_opt() { theme.colors.danger = c; }
+        }
+        ("root", "--bs-info") | (_, "--bs-info") => {
+            if let Some(c) = color_opt() { theme.colors.info = c; }
+        }
         ("meta", "name") | ("theme", "name") => theme.meta.name = cleaned,
         ("meta", "author") | ("theme", "author") => theme.meta.author = cleaned,
         ("meta", "version") | ("theme", "version") => theme.meta.version = cleaned,
@@ -390,10 +607,12 @@ pub fn apply_scss_str(theme: &mut AexTheme, scss: &str) {
                 if let Some((k, v)) = tail.split_once(':') {
                     let expanded = expand_vars(v.trim().to_string(), &vars);
                     let sec = stack.last().map(|s| s.as_str()).unwrap_or("");
-                    if k.trim().starts_with('$') {
-                        vars.insert(k.trim().to_string(), clean_str_val(&expanded));
-                    } else {
-                        apply_property(theme, sec, k, &expanded);
+                    let kt = k.trim();
+                    if kt.starts_with('$') || kt.starts_with("--") {
+                        vars.insert(kt.to_string(), clean_str_val(&expanded));
+                    }
+                    if !kt.starts_with('$') {
+                        apply_property(theme, sec, kt, &expanded);
                     }
                 }
                 stack.pop();
@@ -407,9 +626,10 @@ pub fn apply_scss_str(theme: &mut AexTheme, scss: &str) {
                 if let Some((k, v)) = stmt.split_once(':') {
                     let key_trimmed = k.trim();
                     let expanded = expand_vars(v.trim().to_string(), &vars);
-                    if key_trimmed.starts_with('$') {
+                    if key_trimmed.starts_with('$') || key_trimmed.starts_with("--") {
                         vars.insert(key_trimmed.to_string(), clean_str_val(&expanded));
-                    } else {
+                    }
+                    if !key_trimmed.starts_with('$') {
                         let sec = stack.last().map(|s| s.as_str()).unwrap_or("");
                         apply_property(theme, sec, key_trimmed, &expanded);
                     }

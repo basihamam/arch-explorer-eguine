@@ -83,6 +83,235 @@ pub struct AexTheme {
 
     #[serde(default)]
     pub assets: AexAssets,
+
+    #[serde(default)]
+    pub components: AexComponents,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-Element CSS / Bootstrap Component Overrides
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ElementStyle {
+    pub bg: String,
+    pub bg_hover: String,
+    pub bg_active: String,
+    pub fg: String,
+    pub fg_hover: String,
+    pub fg_active: String,
+    pub border_color: String,
+    pub border_width: Option<f32>,
+    pub radius: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub font_size: Option<f32>,
+    pub opacity: Option<f32>,
+    pub shadow_blur: Option<f32>,
+    pub shadow_color: String,
+}
+
+impl ElementStyle {
+    pub fn is_empty(&self) -> bool {
+        self.bg.trim().is_empty()
+            && self.bg_hover.trim().is_empty()
+            && self.bg_active.trim().is_empty()
+            && self.fg.trim().is_empty()
+            && self.fg_hover.trim().is_empty()
+            && self.fg_active.trim().is_empty()
+            && self.border_color.trim().is_empty()
+            && self.border_width.is_none()
+            && self.radius.is_none()
+            && self.padding_x.is_none()
+            && self.padding_y.is_none()
+            && self.font_size.is_none()
+            && self.opacity.is_none()
+            && self.shadow_blur.is_none()
+            && self.shadow_color.trim().is_empty()
+    }
+
+    fn opt_col(raw: &str, alpha_override: Option<f32>) -> Option<Color32> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let c = hex_to_color32(s);
+        if let Some(op) = alpha_override {
+            let a = (c.a() as f32 * op.clamp(0.0, 1.0)).round() as u8;
+            Some(Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a))
+        } else {
+            Some(c)
+        }
+    }
+
+    pub fn bg_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.bg, self.opacity)
+    }
+
+    pub fn bg_hover_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.bg_hover, self.opacity)
+    }
+
+    pub fn bg_active_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.bg_active, self.opacity)
+    }
+
+    pub fn fg_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.fg, None)
+    }
+
+    pub fn fg_hover_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.fg_hover, None)
+    }
+
+    pub fn fg_active_color(&self) -> Option<Color32> {
+        Self::opt_col(&self.fg_active, None)
+    }
+
+    pub fn border_color_val(&self) -> Option<Color32> {
+        Self::opt_col(&self.border_color, None)
+    }
+}
+
+pub const COMPONENT_META: &[(&str, &str, &str)] = &[
+    ("file_card", ".file-card", "Dosya Kartı"),
+    ("file_row", ".file-row", "Liste Satırı"),
+    ("sidebar", ".sidebar", "Kenar Çubuğu"),
+    ("sidebar_item", ".sidebar-item", "Kenar Öğesi"),
+    ("toolbar", ".toolbar", "Araç Çubuğu"),
+    ("tab_bar", ".tab-bar", "Sekme Çubuğu"),
+    ("breadcrumb", ".breadcrumb", "Adres Çubuğu"),
+    ("button", ".btn", "Buton (.btn)"),
+    ("badge", ".badge", "Rozet (.badge)"),
+    ("input", ".form-control", "Girdi / Arama"),
+    ("context_menu", ".context-menu", "Sağ Tık Menü"),
+    ("preview_panel", ".preview-panel", "Önizleme Paneli"),
+    ("statusbar", ".statusbar", "Durum Çubuğu"),
+    ("window", "body", "Ana Pencere"),
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AexComponents {
+    pub window: ElementStyle,
+    pub toolbar: ElementStyle,
+    pub tab_bar: ElementStyle,
+    pub breadcrumb: ElementStyle,
+    pub sidebar: ElementStyle,
+    pub sidebar_item: ElementStyle,
+    pub file_card: ElementStyle,
+    pub file_row: ElementStyle,
+    pub button: ElementStyle,
+    pub badge: ElementStyle,
+    pub input: ElementStyle,
+    pub context_menu: ElementStyle,
+    pub preview_panel: ElementStyle,
+    pub statusbar: ElementStyle,
+    pub bootstrap_preset: String,
+    pub custom_css: String,
+}
+
+impl AexComponents {
+    pub fn element(&self, key: &str) -> &ElementStyle {
+        match key {
+            "window" | "body" => &self.window,
+            "toolbar" | "navbar" => &self.toolbar,
+            "tab_bar" | "tab-bar" | "nav-tabs" | "tabs" => &self.tab_bar,
+            "breadcrumb" | "address-bar" => &self.breadcrumb,
+            "sidebar" => &self.sidebar,
+            "sidebar_item" | "sidebar-item" | "nav-link" => &self.sidebar_item,
+            "file_card" | "file-card" | "card" => &self.file_card,
+            "file_row" | "file-row" | "list-group-item" => &self.file_row,
+            "button" | "btn" | "btn-primary" => &self.button,
+            "badge" => &self.badge,
+            "input" | "form-control" => &self.input,
+            "context_menu" | "context-menu" | "dropdown-menu" => &self.context_menu,
+            "preview_panel" | "preview-panel" | "preview" => &self.preview_panel,
+            "statusbar" | "footer" => &self.statusbar,
+            _ => &self.file_card,
+        }
+    }
+
+    pub fn element_mut(&mut self, key: &str) -> Option<&mut ElementStyle> {
+        match key {
+            "window" | "body" => Some(&mut self.window),
+            "toolbar" | "navbar" => Some(&mut self.toolbar),
+            "tab_bar" | "tab-bar" | "nav-tabs" | "tabs" => Some(&mut self.tab_bar),
+            "breadcrumb" | "address-bar" => Some(&mut self.breadcrumb),
+            "sidebar" => Some(&mut self.sidebar),
+            "sidebar_item" | "sidebar-item" | "nav-link" => Some(&mut self.sidebar_item),
+            "file_card" | "file-card" | "card" => Some(&mut self.file_card),
+            "file_row" | "file-row" | "list-group-item" => Some(&mut self.file_row),
+            "button" | "btn" | "btn-primary" => Some(&mut self.button),
+            "badge" => Some(&mut self.badge),
+            "input" | "form-control" => Some(&mut self.input),
+            "context_menu" | "context-menu" | "dropdown-menu" => Some(&mut self.context_menu),
+            "preview_panel" | "preview-panel" | "preview" => Some(&mut self.preview_panel),
+            "statusbar" | "footer" => Some(&mut self.statusbar),
+            _ => None,
+        }
+    }
+
+    pub fn apply_bootstrap_preset(&mut self, preset: &str, accent_hex: &str) {
+        self.bootstrap_preset = preset.to_string();
+        match preset {
+            "bootstrap-rounded" => {
+                for (k, _, _) in COMPONENT_META {
+                    if let Some(el) = self.element_mut(k) {
+                        el.radius = Some(10.0);
+                        el.border_width = Some(1.0);
+                    }
+                }
+                self.button.radius = Some(8.0);
+                self.button.padding_x = Some(12.0);
+                self.button.padding_y = Some(6.0);
+                self.input.radius = Some(8.0);
+                self.file_card.radius = Some(12.0);
+            }
+            "bootstrap-pill" => {
+                self.button.radius = Some(24.0);
+                self.button.padding_x = Some(14.0);
+                self.badge.radius = Some(24.0);
+                self.input.radius = Some(24.0);
+                self.breadcrumb.radius = Some(24.0);
+                self.sidebar_item.radius = Some(20.0);
+                self.tab_bar.radius = Some(16.0);
+                self.file_card.radius = Some(16.0);
+                self.file_row.radius = Some(16.0);
+            }
+            "brutalist-sharp" => {
+                for (k, _, _) in COMPONENT_META {
+                    if let Some(el) = self.element_mut(k) {
+                        el.radius = Some(0.0);
+                        el.border_width = Some(2.0);
+                        el.border_color = accent_hex.to_string();
+                    }
+                }
+            }
+            "glass-morph" => {
+                for k in ["file_card", "sidebar", "toolbar", "preview_panel", "context_menu"] {
+                    if let Some(el) = self.element_mut(k) {
+                        el.radius = Some(14.0);
+                        el.border_width = Some(1.0);
+                        el.opacity = Some(0.78);
+                    }
+                }
+            }
+            "compact-dense" => {
+                for (k, _, _) in COMPONENT_META {
+                    if let Some(el) = self.element_mut(k) {
+                        el.radius = Some(4.0);
+                        el.padding_x = Some(4.0);
+                        el.padding_y = Some(2.0);
+                    }
+                }
+            }
+            _ => {
+                *self = Self::default();
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -814,6 +1043,7 @@ impl Default for AexTheme {
             context_menu: AexContextMenu::default(),
             keybinds:     AexKeybinds::default(),
             assets:       AexAssets::default(),
+            components:   AexComponents::default(),
         }
     }
 }

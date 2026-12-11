@@ -2268,6 +2268,13 @@ impl Drop for MediaPlayerState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractRequest {
+    pub archive_path: String,
+    pub dest_dir: String,
+    pub into_subfolder: bool,
+}
+
 // ─── AppState ────────────────────────────────────────────────────────────────
 
 pub struct AppState {
@@ -2319,7 +2326,7 @@ pub struct AppState {
     pub pending_checksum_request: Option<String>,
     // Du cache — in-memory sonuçlar (path → bytes)
     pub du_sizes: std::collections::HashMap<String, u64>,
-    pub pending_extract: Option<(String, String)>, // (archive, dest_dir)
+    pub pending_extract: Option<ExtractRequest>,
     pub pending_du_request: Option<String>,
     pub pending_search_query: Option<String>,
     pub pending_search_changed: Option<std::time::Instant>,
@@ -4723,7 +4730,7 @@ pub struct PaneSnapshot {
     pub pending_search_query:   Option<String>,
     pub pending_search_changed: Option<std::time::Instant>,
     pub pending_du_request:     Option<String>,
-    pub pending_extract:        Option<(String, String)>,
+    pub pending_extract:        Option<ExtractRequest>,
     pub pending_checksum_request: Option<String>,
     pub is_devices_view:        bool,
     pub is_storage_view:        bool,

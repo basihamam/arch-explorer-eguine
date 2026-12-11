@@ -15,7 +15,11 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
     let sp = &t.spacing;
 
     // Sidebar/Content sol border & isteğe bağlı önizleme tematik görseli
+    let pv_comp = &t.components.preview_panel;
     let rect = ui.available_rect_before_wrap();
+    if let Some(pv_bg) = pv_comp.bg_color() {
+        ui.painter().rect_filled(rect, Rounding::same(pv_comp.radius.unwrap_or(0.0)), pv_bg);
+    }
     crate::ui::theme_assets::render_preview_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
     if t.effects.preview_backdrop_opacity > 0.005 {
         let bcol = crate::theme::types::hex_to_color32(&t.effects.sidebar_backdrop_color);
@@ -29,7 +33,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState, tx: &std::sync::m
     ui.painter().vline(
         rect.left(),
         rect.top()..=rect.bottom(),
-        Stroke::new(1.0_f32, c.border()),
+        Stroke::new(pv_comp.border_width.unwrap_or(1.0_f32), pv_comp.border_color_val().unwrap_or_else(|| c.border())),
     );
 
     egui::Frame {

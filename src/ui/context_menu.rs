@@ -33,7 +33,14 @@ pub fn render(
     let menu_w  = (230.0_f32 * cm_scale).clamp(175.0, 320.0);
 
     // item sayısına göre yükseklik
-    let item_count = if cm.target.is_some() { 22.0 } else { 7.5 };
+    let is_archive_ctx = cm.target.as_ref()
+        .map(|e| !e.is_dir && crate::app::ArchExplorer::is_supported_archive(&e.path))
+        .unwrap_or(false);
+    let item_count = if cm.target.is_some() {
+        if is_archive_ctx { 24.5 } else { 22.0 }
+    } else {
+        7.5
+    };
     let menu_h  = ih * item_count + sp.sm * 2.0;
     let x = cm.x.min(screen.right() - menu_w - 8.0);
     let y = cm.y.min(screen.bottom() - menu_h - 8.0);
@@ -45,16 +52,19 @@ pub fn render(
     let flt_hover_id = Id::new("ctx_flt_hover");
     let mut flt_hovered: bool = ctx.data_mut(|d| d.get_temp(flt_hover_id).unwrap_or(false));
 
-    let menu_fill = if t.effects.glass_panels {
-        Color32::from_rgba_unmultiplied(
-            c.bg_mantle().r(),
-            c.bg_mantle().g(),
-            c.bg_mantle().b(),
-            (t.effects.panel_opacity * 255.0) as u8,
-        )
-    } else {
-        c.bg_mantle()
-    };
+    let cm_comp = &t.components.context_menu;
+    let menu_fill = cm_comp.bg_color().unwrap_or_else(|| {
+        if t.effects.glass_panels {
+            Color32::from_rgba_unmultiplied(
+                c.bg_mantle().r(),
+                c.bg_mantle().g(),
+                c.bg_mantle().b(),
+                (t.effects.panel_opacity * 255.0) as u8,
+            )
+        } else {
+            c.bg_mantle()
+        }
+    });
 
     let area_resp = egui::Area::new(Id::new("ctx_menu_area"))
         .fixed_pos(Pos2::new(x, y))
@@ -62,15 +72,22 @@ pub fn render(
         .show(ctx, |ui| {
             egui::Frame {
                 fill: menu_fill,
-                rounding: Rounding::same(s.radius_md),
-                stroke: Stroke::new(1.0_f32, c.border()),
+                rounding: Rounding::same(cm_comp.radius.unwrap_or(s.radius_md)),
+                stroke: Stroke::new(
+                    cm_comp.border_width.unwrap_or(1.0_f32),
+                    cm_comp.border_color_val().unwrap_or_else(|| c.border()),
+                ),
                 shadow: epaint::Shadow {
                     offset: Vec2::new(0.0, 4.0),
-                    blur: 12.0,
+                    blur: cm_comp.shadow_blur.unwrap_or(12.0),
                     spread: 0.0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+                    color: if cm_comp.shadow_color.trim().is_empty() {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 80)
+                    } else {
+                        crate::theme::types::hex_to_color32(&cm_comp.shadow_color)
+                    },
                 },
-                inner_margin: Margin::same(sp.xs),
+                inner_margin: Margin::symmetric(cm_comp.padding_x.unwrap_or(sp.xs), cm_comp.padding_y.unwrap_or(sp.xs)),
                 ..Default::default()
             }
             .show(ui, |ui| {
@@ -82,7 +99,13 @@ pub fn render(
                     // Open
                     if ctx_item(ui, t, icon(t, "folder_open"), "Open", None).ctx_act() {
                         if entry.is_dir { state.navigate(entry.path.clone()); }
-                        else { std::process::Command::new("xdg-open").arg(&entry.path).spawn().ok(); }
+                        else {
+                            std::process::Command::new("xdg-open")
+                                .env("GTK_USE_PORTAL", "1")
+                                .arg(&entry.path)
+                                .spawn()
+                                .ok();
+                        }
                         state.panels.close_context_menu();
                     }
                     if entry.is_dir {
@@ -115,6 +138,29 @@ pub fn render(
                                 crate::ui::preview_panel::prepare_terminal_command_for_file(state, &entry.path, entry.is_executable);
                                 state.panels.close_context_menu();
                             }
+                        }
+                    }
+
+                    // Arşiv dosyaları (.rar, .zip, .7z, .tar.*) için doğrudan sağ tık çıkarma seçenekleri
+                    if !entry.is_dir && crate::app::ArchExplorer::is_supported_archive(&entry.path) {
+                        let dest_dir = state.active_context_path();
+                        let stem = crate::app::ArchExplorer::archive_folder_stem(&entry.path);
+                        let extract_to_lbl = format!("Klasöre Çıkart ({}/)", stem);
+                        if ctx_item_colored(ui, t, icon(t, "archive"), "Buraya Çıkart (Extract Here)", None, c.accent()).ctx_act() {
+                            state.pending_extract = Some(crate::state::ExtractRequest {
+                                archive_path: entry.path.clone(),
+                                dest_dir: dest_dir.clone(),
+                                into_subfolder: false,
+                            });
+                            state.panels.close_context_menu();
+                        }
+                        if ctx_item_colored(ui, t, icon(t, "folder_open"), &extract_to_lbl, None, c.accent()).ctx_act() {
+                            state.pending_extract = Some(crate::state::ExtractRequest {
+                                archive_path: entry.path.clone(),
+                                dest_dir,
+                                into_subfolder: true,
+                            });
+                            state.panels.close_context_menu();
                         }
                     }
 
@@ -438,14 +484,25 @@ pub fn render(
                                     ctx_sep(ui, t);
 
                                     // Archive ops
-                                    let is_archive = matches!(
-                                        std::path::Path::new(&entry.path)
-                                            .extension().and_then(|e| e.to_str()).unwrap_or(""),
-                                        "zip"|"tar"|"gz"|"tgz"|"bz2"|"xz"|"zst"|"7z"|"rar"
-                                    );
+                                    let is_archive = !entry.is_dir && crate::app::ArchExplorer::is_supported_archive(&entry.path);
                                     if is_archive {
-                                        if ctx_item(ui, t, icon(t, "folder_open"), "Extract Here", None).ctx_act() {
-                                            state.pending_extract = Some((entry.path.clone(), state.nav.current_path.clone()));
+                                        let dest_dir = state.active_context_path();
+                                        let stem = crate::app::ArchExplorer::archive_folder_stem(&entry.path);
+                                        if ctx_item(ui, t, icon(t, "archive"), "Buraya Çıkart", None).ctx_act() {
+                                            state.pending_extract = Some(crate::state::ExtractRequest {
+                                                archive_path: entry.path.clone(),
+                                                dest_dir: dest_dir.clone(),
+                                                into_subfolder: false,
+                                            });
+                                            state.panels.close_context_menu();
+                                            ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
+                                        }
+                                        if ctx_item(ui, t, icon(t, "folder_open"), &format!("Klasöre Çıkart ({}/)", stem), None).ctx_act() {
+                                            state.pending_extract = Some(crate::state::ExtractRequest {
+                                                archive_path: entry.path.clone(),
+                                                dest_dir,
+                                                into_subfolder: true,
+                                            });
                                             state.panels.close_context_menu();
                                             ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
                                         }

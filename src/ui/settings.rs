@@ -6,7 +6,7 @@ use crate::state::AppState;
 use super::icon;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum SettingsTab { Appearance, Layout, Behavior, Keybinds, About }
+pub enum SettingsTab { Appearance, Studio, Layout, Behavior, Keybinds, About }
 
 pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut ThemeEngine) {
     let c  = &t.colors;
@@ -14,16 +14,32 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
     let sp = &t.spacing;
 
     let screen = ctx.screen_rect();
+    let is_chooser_mode = state.file_chooser.is_some();
 
-    let pw = 640.0_f32.min((screen.width() - 28.0).max(360.0));
-    let ph = 520.0_f32.min((screen.height() - 36.0).max(300.0));
+    // Active tab state (egui memory) — read before sizing so Studio has room for inspector + CSS
+    let tab_id = Id::new("settings_tab");
+    let mut active_tab = ctx.data_mut(|d| {
+        d.get_temp::<SettingsTab>(tab_id)
+            .unwrap_or(if is_chooser_mode { SettingsTab::Layout } else { SettingsTab::Appearance })
+    });
+    if is_chooser_mode && !matches!(active_tab, SettingsTab::Layout | SettingsTab::Appearance | SettingsTab::Studio) {
+        active_tab = SettingsTab::Layout;
+    }
+
+    let (base_w, base_h) = if active_tab == SettingsTab::Studio { (780.0_f32, 600.0_f32) } else { (640.0_f32, 520.0_f32) };
+    let pw = base_w.min((screen.width() - 28.0).max(360.0));
+    let ph = base_h.min((screen.height() - 36.0).max(300.0));
     let px = screen.center().x - pw / 2.0;
     let py = screen.center().y - ph / 2.0;
     let d_rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(pw, ph));
 
-    let is_chooser_mode = state.file_chooser.is_some();
-
     let close_settings = |state: &mut AppState, engine: &mut ThemeEngine| {
+        if let Some((draft_base, draft_theme)) = ctx.data_mut(|d| d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"))) {
+            engine.save_chooser_theme(&draft_base, &draft_theme);
+            if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                state.perf_settings.chooser_theme_id = draft_base;
+            }
+        }
         if state.file_chooser.is_some() {
             state.save_perf_settings();
             state.save_chooser_list_columns();
@@ -45,16 +61,6 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 close_settings(state, engine);
             }
         });
-
-    // Active tab state (egui memory)
-    let tab_id = Id::new("settings_tab");
-    let mut active_tab = ctx.data_mut(|d| {
-        d.get_temp::<SettingsTab>(tab_id)
-            .unwrap_or(if is_chooser_mode { SettingsTab::Layout } else { SettingsTab::Appearance })
-    });
-    if is_chooser_mode && !matches!(active_tab, SettingsTab::Layout | SettingsTab::Appearance) {
-        active_tab = SettingsTab::Layout;
-    }
 
     let modal_fill = if t.effects.glass_panels {
         Color32::from_rgba_unmultiplied(
@@ -136,13 +142,15 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 ui.painter().hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(1.0_f32, c.border()));
 
                 // ── Tab bar ───────────────────────────────────────────────
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(sp.xl);
                     if is_chooser_mode {
                         tab_btn(ui, t, "Görünüm & Sütunlar", SettingsTab::Layout, &mut active_tab);
                         tab_btn(ui, t, "Tema & Ölçek", SettingsTab::Appearance, &mut active_tab);
+                        tab_btn(ui, t, "Stüdyo / CSS", SettingsTab::Studio, &mut active_tab);
                     } else {
                         tab_btn(ui, t, "Appearance", SettingsTab::Appearance, &mut active_tab);
+                        tab_btn(ui, t, "Studio / CSS", SettingsTab::Studio, &mut active_tab);
                         tab_btn(ui, t, "Layout",     SettingsTab::Layout,     &mut active_tab);
                         tab_btn(ui, t, "Behavior",   SettingsTab::Behavior,   &mut active_tab);
                         tab_btn(ui, t, "Keybinds",   SettingsTab::Keybinds,   &mut active_tab);
@@ -169,11 +177,13 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                             if is_chooser_mode {
                                 match active_tab {
                                     SettingsTab::Appearance => tab_chooser_appearance(ui, t, state, engine),
+                                    SettingsTab::Studio     => tab_theme_studio(ui, t, state, engine, true),
                                     _ => tab_chooser_layout(ui, t, state, engine),
                                 }
                             } else {
                                 match active_tab {
                                     SettingsTab::Appearance => tab_appearance(ui, t, state, engine),
+                                    SettingsTab::Studio     => tab_theme_studio(ui, t, state, engine, false),
                                     SettingsTab::Layout     => tab_layout(ui, t, state, engine),
                                     SettingsTab::Behavior   => tab_behavior(ui, t, state, engine),
                                     SettingsTab::Keybinds   => tab_keybinds(ui, t, engine),
@@ -193,14 +203,31 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                 }
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let footer_lbl = if is_chooser_mode {
-                            if state.perf_settings.chooser_theme_id.trim().is_empty() {
-                                format!("Seçici Teması: Paylaşılan ({})", engine.active.meta.name)
-                            } else {
-                                format!("Seçici Teması: {}", state.perf_settings.chooser_theme_id)
-                            }
+                        let studio_targets_chooser: bool = ui.ctx().data_mut(|d| {
+                            d.get_temp(Id::new("settings_theme_target_chooser"))
+                                .unwrap_or(is_chooser_mode)
+                        });
+                        let chooser_base = if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                            engine.active_id.as_str()
                         } else {
-                            format!("Theme: {}", engine.active.meta.name)
+                            state.perf_settings.chooser_theme_id.as_str()
+                        };
+                        let footer_lbl = if is_chooser_mode || (active_tab == SettingsTab::Studio && studio_targets_chooser) {
+                            format!(
+                                "Seçici Dosyası: {} ({})",
+                                crate::theme::chooser_theme_filename(chooser_base),
+                                if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                                    engine.active.meta.name.as_str()
+                                } else {
+                                    state.perf_settings.chooser_theme_id.as_str()
+                                }
+                            )
+                        } else {
+                            format!(
+                                "Ana Tema: {} ({})",
+                                crate::theme::main_theme_filename(&engine.active_id),
+                                engine.active.meta.name
+                            )
                         };
                         ui.label(
                             RichText::new(footer_lbl)
@@ -225,6 +252,13 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, engine: &mut Th
                                     .stroke(Stroke::NONE)
                                     .rounding(Rounding::same(s.radius_sm))
                             ).clicked() {
+                                if let Some((draft_base, draft_theme)) = ctx.data_mut(|d| d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"))) {
+                                    engine.save_chooser_theme(&draft_base, &draft_theme);
+                                    if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                                        state.perf_settings.chooser_theme_id = draft_base;
+                                    }
+                                    state.save_perf_settings();
+                                }
                                 if is_chooser_mode {
                                     state.save_perf_settings();
                                     state.save_chooser_list_columns();
@@ -317,6 +351,7 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
             if let Some(dir) = crate::theme::custom_themes_dir() {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("xdg-open")
+                    .env("GTK_USE_PORTAL", "1")
                     .arg(&dir)
                     .spawn();
             }
@@ -351,6 +386,17 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
                 ui.ctx().data_mut(|d| d.insert_temp(theme_target_id, edit_chooser_theme));
             }
         }
+        let target_file_lbl = if edit_chooser_theme {
+            let b = if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                engine.active_id.as_str()
+            } else {
+                state.perf_settings.chooser_theme_id.as_str()
+            };
+            format!("Dosya: {}", crate::theme::chooser_theme_filename(b))
+        } else {
+            format!("Dosya: {}", crate::theme::main_theme_filename(&engine.active_id))
+        };
+        ui.label(RichText::new(target_file_lbl).color(c.accent()).size(t.typography.size_xs));
         if edit_chooser_theme && !state.perf_settings.chooser_theme_id.trim().is_empty() {
             if ui
                 .add(
@@ -362,7 +408,11 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
                 .clicked()
             {
                 state.perf_settings.chooser_theme_id.clear();
+                crate::theme::save_chooser_theme_name("");
                 engine.invalidate_chooser_theme_cache();
+                ui.ctx().data_mut(|d| {
+                    d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"));
+                });
                 state.save_perf_settings();
             }
         }
@@ -398,8 +448,12 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
 
     if let Some(new_theme_id) = switched_theme {
         if edit_chooser_theme {
-            state.perf_settings.chooser_theme_id = new_theme_id;
-            engine.invalidate_chooser_theme_cache();
+            state.perf_settings.chooser_theme_id = new_theme_id.clone();
+            let chosen_theme = engine.chooser_theme_for_edit(&new_theme_id);
+            engine.save_chooser_theme(&new_theme_id, &chosen_theme);
+            ctx.data_mut(|d| {
+                d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"));
+            });
             state.save_perf_settings();
         } else {
             engine.switch_to(&new_theme_id, &ctx);
@@ -1321,6 +1375,17 @@ fn tab_chooser_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engin
             ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list));
         }
 
+        let chooser_base = if state.perf_settings.chooser_theme_id.trim().is_empty() {
+            engine.active_id.as_str()
+        } else {
+            state.perf_settings.chooser_theme_id.as_str()
+        };
+        ui.label(
+            RichText::new(format!("Dosya: {}", crate::theme::chooser_theme_filename(chooser_base)))
+                .color(c.accent())
+                .size(t.typography.size_xs),
+        );
+
         if !state.perf_settings.chooser_theme_id.trim().is_empty()
             && ui
                 .add(
@@ -1336,7 +1401,11 @@ fn tab_chooser_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engin
                 .clicked()
         {
             state.perf_settings.chooser_theme_id.clear();
+            crate::theme::save_chooser_theme_name("");
             engine.invalidate_chooser_theme_cache();
+            ui.ctx().data_mut(|d| {
+                d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"));
+            });
             state.save_perf_settings();
             ui.ctx().request_repaint();
         }
@@ -1358,8 +1427,12 @@ fn tab_chooser_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engin
     }
 
     if let Some(new_theme_id) = switched_theme {
-        state.perf_settings.chooser_theme_id = new_theme_id;
-        engine.invalidate_chooser_theme_cache();
+        state.perf_settings.chooser_theme_id = new_theme_id.clone();
+        let chosen_theme = engine.chooser_theme_for_edit(&new_theme_id);
+        engine.save_chooser_theme(&new_theme_id, &chosen_theme);
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<(String, AexTheme)>(Id::new("studio_chooser_draft"));
+        });
         state.save_perf_settings();
         ui.ctx().request_repaint();
     }
@@ -1979,6 +2052,556 @@ fn tab_about(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
         ui.label(RichText::new("by lordblue").color(c.text_hint()).size(t.typography.size_xs));
         ui.label(RichText::new("AEX theme engine — extractable as standalone crate").color(c.text_hint()).size(t.typography.size_xs));
     });
+}
+
+// ── Theme Studio / Bootstrap & HTML/CSS Editor Tab ───────────────────────────
+
+fn format_color32_hex(c32: Color32) -> String {
+    if c32.a() < 255 {
+        format!("#{:02x}{:02x}{:02x}{:02x}", c32.r(), c32.g(), c32.b(), c32.a())
+    } else {
+        format!("#{:02x}{:02x}{:02x}", c32.r(), c32.g(), c32.b())
+    }
+}
+
+fn studio_color_row(
+    ui: &mut Ui,
+    t: &AexTheme,
+    label: &str,
+    hex_val: &mut String,
+    allow_clear: bool,
+    dirty: &mut bool,
+    save_now: &mut bool,
+) {
+    let c = &t.colors;
+    let s = &t.shape;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(112.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_xs));
+        });
+        let mut col = if hex_val.trim().is_empty() {
+            c.bg_surface0()
+        } else {
+            crate::theme::types::hex_to_color32(hex_val)
+        };
+        let swatch = ui.color_edit_button_srgba(&mut col);
+        if swatch.changed() {
+            *hex_val = format_color32_hex(col);
+            *dirty = true;
+            if !swatch.dragged() {
+                *save_now = true;
+            }
+        }
+        if swatch.drag_stopped() {
+            *save_now = true;
+        }
+        let te = ui.add(
+            egui::TextEdit::singleline(hex_val)
+                .desired_width(82.0)
+                .hint_text(if allow_clear { "oto (#hex)" } else { "#hex" })
+                .font(FontId::monospace(11.0)),
+        );
+        if te.changed() {
+            *dirty = true;
+        }
+        if te.lost_focus() {
+            if let Some(norm) = crate::theme::external_style::normalize_color_token(hex_val) {
+                *hex_val = norm;
+            }
+            *save_now = true;
+        }
+        if allow_clear && !hex_val.trim().is_empty() {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("×").size(11.0).color(c.text_hint()))
+                        .fill(c.bg_surface0())
+                        .stroke(Stroke::new(1.0_f32, c.border()))
+                        .rounding(Rounding::same(s.radius_sm)),
+                )
+                .on_hover_text("Varsayılan tema rengine dön")
+                .clicked()
+            {
+                hex_val.clear();
+                *dirty = true;
+                *save_now = true;
+            }
+        }
+    });
+}
+
+fn studio_opt_slider(
+    ui: &mut Ui,
+    t: &AexTheme,
+    label: &str,
+    field: &mut Option<f32>,
+    default_val: f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    dirty: &mut bool,
+    save_now: &mut bool,
+) {
+    let c = &t.colors;
+    ui.horizontal(|ui| {
+        let mut enabled = field.is_some();
+        if ui.checkbox(&mut enabled, "").changed() {
+            *field = if enabled { Some(default_val) } else { None };
+            *dirty = true;
+            *save_now = true;
+        }
+        ui.allocate_ui_with_layout(Vec2::new(112.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_xs));
+        });
+        if let Some(val) = field.as_mut() {
+            let sfx = suffix.to_string();
+            let resp = ui.add(
+                egui::Slider::new(val, range)
+                    .step_by(if suffix.is_empty() { 0.02 } else { 0.5 })
+                    .custom_formatter(move |n, _| {
+                        if sfx.is_empty() {
+                            format!("{:.2}", n)
+                        } else {
+                            format!("{:.1}{}", n, sfx)
+                        }
+                    }),
+            );
+            if resp.changed() {
+                *dirty = true;
+            }
+            if resp.drag_stopped() {
+                *save_now = true;
+            }
+        } else {
+            ui.label(RichText::new("Otomatik (tema varsayılanı)").color(c.text_hint()).size(t.typography.size_xs).italics());
+        }
+    });
+}
+
+fn studio_bootstrap_css_template(accent_hex: &str) -> String {
+    format!(
+        ":root {{\n  --bs-primary: {};\n  --bs-border-radius: 12px;\n}}\n\n.file-card {{\n  border-radius: var(--bs-border-radius);\n  border: 1px solid #3c3f58;\n  padding: 8px;\n}}\n\n.file-card:hover {{\n  border-color: var(--bs-primary);\n}}\n\n.btn {{\n  border-radius: 999px;\n  padding: 6px 14px;\n}}\n\n.sidebar-item.active {{\n  border-color: var(--bs-primary);\n  border-width: 2px;\n}}\n",
+        accent_hex
+    )
+}
+
+fn tab_theme_studio(
+    ui: &mut Ui,
+    t: &AexTheme,
+    state: &mut AppState,
+    engine: &mut ThemeEngine,
+    is_chooser_mode: bool,
+) {
+    let c = &t.colors;
+    let sp = &t.spacing;
+    let s = &t.shape;
+    let ctx = ui.ctx().clone();
+
+    let theme_target_id = Id::new("settings_theme_target_chooser");
+    let mut edit_chooser: bool = ctx.data_mut(|d| {
+        d.get_temp(theme_target_id).unwrap_or(is_chooser_mode)
+    });
+
+    section(ui, t, "HEDEF TEMA DOSYASI & KONTROL");
+    ui.add_space(sp.xs);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Düzenlenen Pencere:").color(c.text_hint()).size(t.typography.size_xs));
+        for (lbl, is_fc_tgt) in [("Ana Pencere", false), ("Dosya Seçici (Ayrı Dosya)", true)] {
+            let active = edit_chooser == is_fc_tgt;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lbl)
+                            .color(if active { Color32::WHITE } else { c.text_secondary() })
+                            .size(t.typography.size_xs),
+                    )
+                    .fill(if active { c.accent() } else { c.bg_surface0() })
+                    .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
+                    .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                edit_chooser = is_fc_tgt;
+                ctx.data_mut(|d| d.insert_temp(theme_target_id, edit_chooser));
+            }
+        }
+    });
+    ui.add_space(sp.xs);
+
+    let chooser_base = if state.perf_settings.chooser_theme_id.trim().is_empty() {
+        engine.active_id.trim_end_matches(".aex").to_string()
+    } else {
+        state.perf_settings.chooser_theme_id.trim_end_matches(".aex").to_string()
+    };
+    let target_filename = if edit_chooser {
+        crate::theme::chooser_theme_filename(&chooser_base)
+    } else {
+        crate::theme::main_theme_filename(&engine.active_id)
+    };
+
+    let draft_id = Id::new("studio_chooser_draft");
+    let mut working: AexTheme = if edit_chooser {
+        let cached = ctx.data_mut(|d| d.get_temp::<(String, AexTheme)>(draft_id));
+        if let Some((ref b, ref th)) = cached {
+            if b == &chooser_base {
+                th.clone()
+            } else {
+                engine.chooser_theme_for_edit(&chooser_base)
+            }
+        } else {
+            engine.chooser_theme_for_edit(&chooser_base)
+        }
+    } else {
+        engine.active.clone()
+    };
+
+    let mut dirty = false;
+    let mut save_now = false;
+
+    ui.horizontal_wrapped(|ui| {
+        egui::Frame {
+            fill: c.bg_surface0(),
+            stroke: Stroke::new(1.0_f32, c.accent_dim()),
+            rounding: Rounding::same(s.radius_sm),
+            inner_margin: Margin::symmetric(8.0, 3.0),
+            ..Default::default()
+        }
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Aktif Dosya: {}", target_filename))
+                    .color(c.accent())
+                    .size(t.typography.size_xs)
+                    .monospace(),
+            );
+        });
+        ui.label(
+            RichText::new(format!(
+                "(Ana: {}  |  Seçici: {})",
+                crate::theme::main_theme_filename(&engine.active_id),
+                crate::theme::chooser_theme_filename(&chooser_base)
+            ))
+            .color(c.text_hint())
+            .size(10.5),
+        );
+    });
+    ui.add_space(sp.sm);
+
+    // 1. Bootstrap Presets
+    section(ui, t, "BOOTSTRAP HAZIR BİÇİMLER (TEK TIKLA ŞEKİL & SINIFLAR)");
+    ui.add_space(sp.xs);
+    ui.horizontal_wrapped(|ui| {
+        let presets = [
+            ("default", "Varsayılan"),
+            ("bootstrap-rounded", "Rounded (.rounded-3)"),
+            ("bootstrap-pill", "Pill (.rounded-pill)"),
+            ("brutalist-sharp", "Sharp (0px)"),
+            ("glass-morph", "Glassmorphism"),
+            ("compact-dense", "Compact (.btn-sm)"),
+        ];
+        for (pid, plbl) in presets {
+            let active = working.components.bootstrap_preset == pid;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(plbl)
+                            .color(if active { Color32::WHITE } else { c.text_primary() })
+                            .size(t.typography.size_xs),
+                    )
+                    .fill(if active { c.accent() } else { c.bg_surface0() })
+                    .stroke(Stroke::new(1.0_f32, if active { c.accent() } else { c.border() }))
+                    .rounding(Rounding::same(s.radius_sm)),
+                )
+                .clicked()
+            {
+                let acc = working.colors.accent.clone();
+                let preserved_css = working.components.custom_css.clone();
+                working.components.apply_bootstrap_preset(pid, &acc);
+                working.components.custom_css = preserved_css;
+                crate::theme::external_style::apply_custom_css_rules(&mut working);
+                dirty = true;
+                save_now = true;
+            }
+        }
+    });
+    ui.add_space(sp.md);
+
+    // 2. Global Palette & Corner Radii
+    section(ui, t, "GENEL PALET & KÖŞE YUVARLAKLIĞI");
+    ui.add_space(sp.xs);
+    ui.columns(2, |cols| {
+        let left_pairs: Vec<(&str, &mut String)> = vec![
+            ("Ana Zemin", &mut working.colors.bg_base),
+            ("Panel Zemini", &mut working.colors.bg_mantle),
+            ("Kart / Öğe", &mut working.colors.bg_surface0),
+            ("Hover Zemin", &mut working.colors.bg_surface1),
+            ("Seçili Zemin", &mut working.colors.bg_surface2),
+            ("Vurgu (Accent)", &mut working.colors.accent),
+            ("İkincil Vurgu", &mut working.colors.accent_dim),
+        ];
+        for (lbl, fld) in left_pairs {
+            studio_color_row(&mut cols[0], t, lbl, fld, false, &mut dirty, &mut save_now);
+        }
+
+        let right_pairs: Vec<(&str, &mut String)> = vec![
+            ("Ana Metin", &mut working.colors.text_primary),
+            ("İkincil Metin", &mut working.colors.text_secondary),
+            ("Kenarlık", &mut working.colors.border),
+            ("Başarılı", &mut working.colors.success),
+            ("Uyarı", &mut working.colors.warning),
+            ("Hata", &mut working.colors.danger),
+            ("Bilgi", &mut working.colors.info),
+        ];
+        for (lbl, fld) in right_pairs {
+            studio_color_row(&mut cols[1], t, lbl, fld, false, &mut dirty, &mut save_now);
+        }
+    });
+    ui.add_space(sp.xs);
+    ui.horizontal_wrapped(|ui| {
+        for (rlbl, rval) in [
+            ("Köşe S", &mut working.shape.radius_sm),
+            ("Köşe M", &mut working.shape.radius_md),
+            ("Köşe L", &mut working.shape.radius_lg),
+        ] {
+            ui.label(RichText::new(rlbl).color(c.text_secondary()).size(t.typography.size_xs));
+            let r = ui.add(egui::Slider::new(rval, 0.0..=28.0).step_by(1.0).custom_formatter(|v, _| format!("{:.0}px", v)));
+            if r.changed() { dirty = true; }
+            if r.drag_stopped() { save_now = true; }
+        }
+    });
+    ui.add_space(sp.md);
+
+    // 3. Per-Item Inspector (Every UI Element!)
+    section(ui, t, "ÖĞE BAZLI TASARIM STÜDYOSU (HER ÖĞENİN RENGİ, ŞEKLİ, GÖLGESİ)");
+    ui.add_space(sp.xs);
+
+    let sel_comp_id = Id::new("studio_selected_component");
+    let mut selected_key: String = ctx.data_mut(|d| {
+        d.get_temp::<String>(sel_comp_id)
+            .unwrap_or_else(|| "file_card".to_string())
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (key, css_sel, label_tr) in crate::theme::types::COMPONENT_META {
+            let is_sel = selected_key == *key;
+            let customized = working
+                .components
+                .element_mut(key)
+                .map(|el| !el.is_empty())
+                .unwrap_or(false);
+            let txt = if customized {
+                format!("{} •", label_tr)
+            } else {
+                label_tr.to_string()
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(txt)
+                            .color(if is_sel { Color32::WHITE } else if customized { c.accent() } else { c.text_secondary() })
+                            .size(11.0),
+                    )
+                    .fill(if is_sel { c.accent() } else { c.bg_surface0() })
+                    .stroke(Stroke::new(1.0_f32, if is_sel { c.accent() } else { c.border() }))
+                    .rounding(Rounding::same(s.radius_sm)),
+                )
+                .on_hover_text(format!("CSS seçicisi: {}", css_sel))
+                .clicked()
+            {
+                selected_key = (*key).to_string();
+                ctx.data_mut(|d| d.insert_temp(sel_comp_id, selected_key.clone()));
+            }
+        }
+    });
+    ui.add_space(sp.xs);
+
+    let css_name = crate::theme::types::COMPONENT_META
+        .iter()
+        .find(|(k, _, _)| *k == selected_key.as_str())
+        .map(|(_, s, l)| format!("{}  ({})", l, s))
+        .unwrap_or_else(|| selected_key.clone());
+
+    if let Some(el) = working.components.element_mut(&selected_key) {
+        egui::Frame {
+            fill: c.bg_surface0(),
+            stroke: Stroke::new(1.0_f32, c.border()),
+            rounding: Rounding::same(s.radius_md),
+            inner_margin: Margin::same(10.0),
+            ..Default::default()
+        }
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(css_name).color(c.accent()).size(t.typography.size_sm).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Bu Öğeyi Sıfırla").size(11.0).color(c.text_secondary()))
+                                .fill(c.bg_mantle())
+                                .stroke(Stroke::new(1.0_f32, c.border()))
+                                .rounding(Rounding::same(s.radius_sm)),
+                        )
+                        .clicked()
+                    {
+                        *el = crate::theme::types::ElementStyle::default();
+                        dirty = true;
+                        save_now = true;
+                    }
+                });
+            });
+            ui.add_space(sp.xs);
+            ui.columns(2, |cols| {
+                studio_color_row(&mut cols[0], t, "Arka Plan", &mut el.bg, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[0], t, "Hover Arka", &mut el.bg_hover, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[0], t, "Aktif/Seçili", &mut el.bg_active, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[0], t, "Kenar Rengi", &mut el.border_color, true, &mut dirty, &mut save_now);
+
+                studio_color_row(&mut cols[1], t, "Metin Rengi", &mut el.fg, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[1], t, "Hover Metin", &mut el.fg_hover, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[1], t, "Aktif Metin", &mut el.fg_active, true, &mut dirty, &mut save_now);
+                studio_color_row(&mut cols[1], t, "Gölge Rengi", &mut el.shadow_color, true, &mut dirty, &mut save_now);
+            });
+            ui.add_space(sp.xs);
+            studio_opt_slider(ui, t, "Köşe Yuvarlaklık", &mut el.radius, 10.0, 0.0..=32.0, "px", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Kenarlık Kalınlığı", &mut el.border_width, 1.5, 0.0..=6.0, "px", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Yatay Dolgu (px)", &mut el.padding_x, 8.0, 0.0..=32.0, "px", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Dikey Dolgu (py)", &mut el.padding_y, 6.0, 0.0..=24.0, "px", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Yazı Boyutu", &mut el.font_size, 13.0, 9.0..=24.0, "px", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Opaklık", &mut el.opacity, 0.90, 0.15..=1.0, "", &mut dirty, &mut save_now);
+            studio_opt_slider(ui, t, "Gölge Bulanıklık", &mut el.shadow_blur, 12.0, 0.0..=36.0, "px", &mut dirty, &mut save_now);
+        });
+    }
+    ui.add_space(sp.md);
+
+    // 4. Live HTML / CSS / SCSS / Bootstrap Editor
+    section(ui, t, "HTML / CSS / BOOTSTRAP CANLI STİL EDİTÖRÜ");
+    ui.add_space(sp.xs);
+    ui.label(
+        RichText::new("Desteklenenler: :root { --bs-primary: #...; }, .file-card, .file-row, .sidebar, .sidebar-item, .toolbar, .tab-bar, .breadcrumb, .btn, .badge, .form-control, .context-menu, .preview-panel, .statusbar, body + :hover / .active")
+            .color(c.text_hint())
+            .size(10.5),
+    );
+    ui.add_space(sp.xs);
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Örnek Bootstrap CSS").size(11.0).color(c.text_secondary()))
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            working.components.custom_css = studio_bootstrap_css_template(&working.colors.accent);
+            crate::theme::external_style::apply_custom_css_rules(&mut working);
+            dirty = true;
+            save_now = true;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("CSS Canlı Uygula").size(11.0).color(Color32::WHITE))
+                    .fill(c.accent())
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            crate::theme::external_style::apply_custom_css_rules(&mut working);
+            dirty = true;
+            save_now = true;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("CSS Temizle").size(11.0).color(c.text_secondary()))
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            working.components.custom_css.clear();
+            let acc = working.colors.accent.clone();
+            working.components.apply_bootstrap_preset(&working.components.bootstrap_preset.clone(), &acc);
+            dirty = true;
+            save_now = true;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Tüm Öğeleri Sıfırla").size(11.0).color(c.danger()))
+                    .fill(c.bg_surface0())
+                    .stroke(Stroke::new(1.0_f32, c.border()))
+                    .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            working.components = crate::theme::types::AexComponents::default();
+            dirty = true;
+            save_now = true;
+        }
+    });
+    ui.add_space(sp.xs);
+
+    egui::Frame {
+        fill: c.bg_crust(),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        rounding: Rounding::same(s.radius_sm),
+        inner_margin: Margin::same(6.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("studio_custom_css_scroll")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                let css_te = ui.add_sized(
+                    [ui.available_width(), 140.0],
+                    egui::TextEdit::multiline(&mut working.components.custom_css)
+                        .code_editor()
+                        .hint_text(":root { --bs-primary: #ff6b9d; }\n.file-card { border-radius: 14px; }"),
+                );
+                if css_te.changed() {
+                    dirty = true;
+                }
+                if css_te.lost_focus() {
+                    crate::theme::external_style::apply_custom_css_rules(&mut working);
+                    dirty = true;
+                    save_now = true;
+                }
+            });
+    });
+
+    if dirty {
+        if edit_chooser {
+            ctx.data_mut(|d| d.insert_temp(draft_id, (chooser_base.clone(), working.clone())));
+            engine.set_chooser_preview(&state.perf_settings.chooser_theme_id, working.clone());
+            if is_chooser_mode {
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&working));
+            }
+        } else {
+            engine.active = working.clone();
+            engine.invalidate_chooser_theme_cache();
+            ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
+        }
+        ctx.request_repaint();
+    }
+    if save_now {
+        if edit_chooser {
+            engine.save_chooser_theme(&chooser_base, &working);
+            if state.perf_settings.chooser_theme_id.trim().is_empty() {
+                state.perf_settings.chooser_theme_id = chooser_base.clone();
+            }
+            state.save_perf_settings();
+            ctx.data_mut(|d| {
+                d.remove_temp::<(String, AexTheme)>(draft_id);
+            });
+            state.notify.success(format!(
+                "Seçici teması kaydedildi: {}",
+                crate::theme::chooser_theme_filename(&chooser_base)
+            ));
+        } else {
+            engine.save_active_theme();
+            state.notify.success(format!(
+                "Ana tema kaydedildi: {}",
+                crate::theme::main_theme_filename(&engine.active_id)
+            ));
+        }
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

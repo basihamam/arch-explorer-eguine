@@ -14,24 +14,28 @@ pub fn render_bottom_panel_tagged(ctx: &Context, t: &AexTheme, state: &mut AppSt
     let sp = &t.spacing;
     let h = t.layout.statusbar_height.max(24.0);
 
-    let panel_fill = if t.effects.glass_panels {
-        Color32::from_rgba_unmultiplied(
-            c.bg_mantle().r(),
-            c.bg_mantle().g(),
-            c.bg_mantle().b(),
-            (t.effects.panel_opacity * 255.0) as u8,
-        )
-    } else {
-        c.bg_mantle()
-    };
+    let st_comp = &t.components.statusbar;
+    let panel_fill = st_comp.bg_color().unwrap_or_else(|| {
+        if t.effects.glass_panels {
+            Color32::from_rgba_unmultiplied(
+                c.bg_mantle().r(),
+                c.bg_mantle().g(),
+                c.bg_mantle().b(),
+                (t.effects.panel_opacity * 255.0) as u8,
+            )
+        } else {
+            c.bg_mantle()
+        }
+    });
 
     let panel_resp = egui::TopBottomPanel::bottom(format!("app_status_bar_{}", window_tag))
         .exact_height(h)
         .resizable(false)
         .frame(egui::Frame {
             fill: panel_fill,
-            stroke: Stroke::new(1.0_f32, c.border()),
-            inner_margin: Margin::symmetric(sp.md, 0.0),
+            rounding: Rounding::same(st_comp.radius.unwrap_or(0.0)),
+            stroke: Stroke::new(st_comp.border_width.unwrap_or(1.0_f32), st_comp.border_color_val().unwrap_or_else(|| c.border())),
+            inner_margin: Margin::symmetric(st_comp.padding_x.unwrap_or(sp.md), st_comp.padding_y.unwrap_or(0.0)),
             ..Default::default()
         })
         .show(ctx, |ui| {

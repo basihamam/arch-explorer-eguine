@@ -292,11 +292,14 @@ pub fn render_bottom_bar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
         }
     }
 
+    let is_save_ready = fc_snapshot.spec.mode == FileChooserMode::SaveFile
+        || fc_snapshot.spec.mode == FileChooserMode::SaveFiles;
     if !ctx_wants_kbd
         && state.rename_target.is_none()
         && !state.search.active
         && ui_confirm_key_pressed(ctx)
-        && state.selected_paths().len() > 1
+        && (state.selected_paths().len() > 1
+            || (is_save_ready && !fc_snapshot.filename_input.trim().is_empty()))
     {
         confirm_clicked = true;
     }

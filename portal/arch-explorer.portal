@@ -1,4 +1,4 @@
 [portal]
 DBusName=org.freedesktop.impl.portal.desktop.arch-explorer
-Interfaces=org.freedesktop.impl.portal.FileChooser;
+Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.OpenURI;
 UseIn=Hyprland;hyprland;wlroots;sway;Wayfire;river;gnome;KDE;XFCE;X-Generic;

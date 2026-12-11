@@ -857,54 +857,146 @@ impl ArchExplorer {
 
     // ── Archive ops ──────────────────────────────────────────────────────────
 
+    pub fn is_supported_archive(path: &str) -> bool {
+        let lower = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        const SUFFIXES: &[&str] = &[
+            ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+            ".tgz", ".tbz2", ".txz", ".tzst",
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst",
+        ];
+        SUFFIXES.iter().any(|s| lower.ends_with(s))
+    }
+
+    pub fn archive_folder_stem(path: &str) -> String {
+        let fname = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("extracted");
+        let lower = fname.to_lowercase();
+        for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+            if lower.ends_with(ext) && fname.len() > ext.len() {
+                return fname[..fname.len() - ext.len()].to_string();
+            }
+        }
+        std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "extracted".into())
+    }
+
     pub fn extract_archive_for(archive_path: String, dest_dir: String, tx: &Sender<BackendMsg>) {
+        Self::extract_archive_with_mode(archive_path, dest_dir, true, tx);
+    }
+
+    pub fn extract_archive_with_mode(
+        archive_path: String,
+        dest_dir: String,
+        into_subfolder: bool,
+        tx: &Sender<BackendMsg>,
+    ) {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let ext = std::path::Path::new(&archive_path)
-                .extension().map(|e| e.to_str().unwrap_or("").to_lowercase())
+                .extension()
+                .map(|e| e.to_str().unwrap_or("").to_lowercase())
                 .unwrap_or_default();
-            let name = std::path::Path::new(&archive_path)
-                .file_stem().map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "extracted".into());
-            // .tar.gz gibi double extension
-            let name = if name.ends_with(".tar") { name[..name.len()-4].to_string() } else { name };
+            let lower_name = archive_path.to_lowercase();
 
-            // Hedef klasör — çakışma varsa numarala
-            let mut out_dir = format!("{}/{}", dest_dir, name);
-            let mut i = 2;
-            while std::path::Path::new(&out_dir).exists() {
-                out_dir = format!("{}/{} ({})", dest_dir, name, i);
-                i += 1;
+            let out_dir = if into_subfolder {
+                let name = Self::archive_folder_stem(&archive_path);
+                let base = dest_dir.trim_end_matches('/');
+                let mut cand = format!("{}/{}", base, name);
+                let mut i = 2;
+                while std::path::Path::new(&cand).exists() {
+                    cand = format!("{}/{} ({})", base, name, i);
+                    i += 1;
+                }
+                cand
+            } else {
+                dest_dir.clone()
+            };
+
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                let _ = tx.send(BackendMsg::ArchiveDone {
+                    success: false,
+                    message: format!("Hedef klasör oluşturulamadı: {}", e),
+                });
+                return;
             }
-            std::fs::create_dir_all(&out_dir).ok();
 
-            let result = match ext.as_str() {
-                "zip" => std::process::Command::new("unzip")
-                    .args(["-q", &archive_path, "-d", &out_dir]).status(),
-                "gz" | "tgz" | "bz2" | "xz" | "zst" | "tar" =>
-                    std::process::Command::new("tar")
-                        .args(["xf", &archive_path, "-C", &out_dir]).status(),
-                "7z" | "rar" => std::process::Command::new("7z")
-                    .args(["x", &archive_path, &format!("-o{}", out_dir), "-y"]).status(),
-                _ => std::process::Command::new("7z")
-                    .args(["x", &archive_path, &format!("-o{}", out_dir), "-y"]).status(),
+            let run_cmd = |bin: &str, args: &[&str]| -> Result<std::process::ExitStatus, std::io::Error> {
+                std::process::Command::new(bin).args(args).status()
             };
+            let is_tar_bundle = ext == "tar"
+                || lower_name.ends_with(".tar.gz")
+                || lower_name.ends_with(".tar.bz2")
+                || lower_name.ends_with(".tar.xz")
+                || lower_name.ends_with(".tar.zst")
+                || matches!(ext.as_str(), "tgz" | "tbz2" | "txz" | "tzst");
+
+            let over_flag = format!("-o{}", out_dir);
+            let rar_dest = format!("{}/", out_dir.trim_end_matches('/'));
+            let result = if ext == "rar" {
+                match run_cmd("unrar", &["x", "-o+", "-y", &archive_path, &rar_dest]) {
+                    Ok(s) if s.success() => Ok(s),
+                    _ => match run_cmd("7z", &["x", &archive_path, &over_flag, "-y"]) {
+                        Ok(s) if s.success() => Ok(s),
+                        _ => run_cmd("bsdtar", &["-xf", &archive_path, "-C", &out_dir]),
+                    },
+                }
+            } else if ext == "zip" {
+                match run_cmd("unzip", &["-q", "-o", &archive_path, "-d", &out_dir]) {
+                    Ok(s) if s.success() => Ok(s),
+                    _ => match run_cmd("7z", &["x", &archive_path, &over_flag, "-y"]) {
+                        Ok(s) if s.success() => Ok(s),
+                        _ => run_cmd("bsdtar", &["-xf", &archive_path, "-C", &out_dir]),
+                    },
+                }
+            } else if is_tar_bundle {
+                match run_cmd("tar", &["xf", &archive_path, "-C", &out_dir]) {
+                    Ok(s) if s.success() => Ok(s),
+                    _ => run_cmd("bsdtar", &["-xf", &archive_path, "-C", &out_dir]),
+                }
+            } else {
+                match run_cmd("7z", &["x", &archive_path, &over_flag, "-y"]) {
+                    Ok(s) if s.success() => Ok(s),
+                    _ => run_cmd("bsdtar", &["-xf", &archive_path, "-C", &out_dir]),
+                }
+            };
+
             match result {
-                Ok(s) if s.success() =>
-                    tx.send(BackendMsg::ArchiveDone { success: true,
-                        message: format!("Çıkarıldı: {}", out_dir) }).ok(),
-                Ok(s) =>
-                    tx.send(BackendMsg::ArchiveDone { success: false,
-                        message: format!("Çıkarma başarısız (exit {})", s.code().unwrap_or(-1)) }).ok(),
-                Err(e) =>
-                    tx.send(BackendMsg::ArchiveDone { success: false,
-                        message: format!("Komut bulunamadı: {}", e) }).ok(),
-            };
+                Ok(s) if s.success() => {
+                    tx.send(BackendMsg::ArchiveDone {
+                        success: true,
+                        message: format!("Çıkarıldı: {}", out_dir),
+                    })
+                    .ok();
+                }
+                Ok(s) => {
+                    tx.send(BackendMsg::ArchiveDone {
+                        success: false,
+                        message: format!("Çıkarma başarısız (exit {})", s.code().unwrap_or(-1)),
+                    })
+                    .ok();
+                }
+                Err(e) => {
+                    tx.send(BackendMsg::ArchiveDone {
+                        success: false,
+                        message: format!("Arşiv aracı bulunamadı ({})", e),
+                    })
+                    .ok();
+                }
+            }
         });
     }
 
     pub fn extract_archive(&self, archive_path: String, dest_dir: String) {
-        Self::extract_archive_for(archive_path, dest_dir, &self.tx);
+        Self::extract_archive_with_mode(archive_path, dest_dir, true, &self.tx);
     }
 
     pub fn compress_files(&self, paths: Vec<String>, dest: String, format: &str) {
@@ -2142,36 +2234,37 @@ impl eframe::App for ArchExplorer {
         }
 
         // 3d. Pending extract
-        if let Some((archive, dest)) = self.state.pending_extract.take() {
-            let name = std::path::Path::new(&archive)
-                .file_stem().map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "extracted".into());
-            let name = if name.ends_with(".tar") { name[..name.len()-4].to_string() } else { name };
-            let target_out = format!("{}/{}", dest.trim_end_matches('/'), name);
-
-            if std::path::Path::new(&target_out).exists() {
-                let (dst_sz, dst_mod, _) = crate::state::get_file_summary(&target_out);
-                let (src_sz, src_mod, _) = crate::state::get_file_summary(&archive);
-                self.state.conflict_dialog = Some(crate::state::ConflictDialogState {
-                    queue: vec![crate::state::ConflictItem {
-                        src_path: archive.clone(),
-                        dest_path: target_out.clone(),
-                        is_copy: true,
-                        is_dir: true,
-                        src_size: src_sz,
-                        dest_size: dst_sz,
-                        src_modified: src_mod,
-                        dest_modified: dst_mod,
-                    }],
-                    current_idx: 0,
-                    apply_to_all: false,
-                    policy_file: None,
-                    policy_dir: None,
-                    completed_undo_actions: Vec::new(),
-                    dest_dir: dest.clone(),
-                });
+        if let Some(req) = self.state.pending_extract.take() {
+            if !req.into_subfolder {
+                Self::extract_archive_with_mode(req.archive_path, req.dest_dir, false, &self.tx);
             } else {
-                self.extract_archive(archive, dest);
+                let name = Self::archive_folder_stem(&req.archive_path);
+                let target_out = format!("{}/{}", req.dest_dir.trim_end_matches('/'), name);
+
+                if std::path::Path::new(&target_out).exists() {
+                    let (dst_sz, dst_mod, _) = crate::state::get_file_summary(&target_out);
+                    let (src_sz, src_mod, _) = crate::state::get_file_summary(&req.archive_path);
+                    self.state.conflict_dialog = Some(crate::state::ConflictDialogState {
+                        queue: vec![crate::state::ConflictItem {
+                            src_path: req.archive_path.clone(),
+                            dest_path: target_out.clone(),
+                            is_copy: true,
+                            is_dir: true,
+                            src_size: src_sz,
+                            dest_size: dst_sz,
+                            src_modified: src_mod,
+                            dest_modified: dst_mod,
+                        }],
+                        current_idx: 0,
+                        apply_to_all: false,
+                        policy_file: None,
+                        policy_dir: None,
+                        completed_undo_actions: Vec::new(),
+                        dest_dir: req.dest_dir.clone(),
+                    });
+                } else {
+                    Self::extract_archive_with_mode(req.archive_path, req.dest_dir, true, &self.tx);
+                }
             }
         }
 
@@ -2256,36 +2349,37 @@ impl eframe::App for ArchExplorer {
             }
 
             // F. Extract archive
-            if let Some((archive, dest)) = sw.state.pending_extract.take() {
-                let name = std::path::Path::new(&archive)
-                    .file_stem().map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "extracted".into());
-                let name = if name.ends_with(".tar") { name[..name.len()-4].to_string() } else { name };
-                let target_out = format!("{}/{}", dest.trim_end_matches('/'), name);
-
-                if std::path::Path::new(&target_out).exists() {
-                    let (dst_sz, dst_mod, _) = crate::state::get_file_summary(&target_out);
-                    let (src_sz, src_mod, _) = crate::state::get_file_summary(&archive);
-                    sw.state.conflict_dialog = Some(crate::state::ConflictDialogState {
-                        queue: vec![crate::state::ConflictItem {
-                            src_path: archive.clone(),
-                            dest_path: target_out.clone(),
-                            is_copy: true,
-                            is_dir: true,
-                            src_size: src_sz,
-                            dest_size: dst_sz,
-                            src_modified: src_mod,
-                            dest_modified: dst_mod,
-                        }],
-                        current_idx: 0,
-                        apply_to_all: false,
-                        policy_file: None,
-                        policy_dir: None,
-                        completed_undo_actions: Vec::new(),
-                        dest_dir: dest.clone(),
-                    });
+            if let Some(req) = sw.state.pending_extract.take() {
+                if !req.into_subfolder {
+                    Self::extract_archive_with_mode(req.archive_path, req.dest_dir, false, &sw.tx);
                 } else {
-                    Self::extract_archive_for(archive, dest, &sw.tx);
+                    let name = Self::archive_folder_stem(&req.archive_path);
+                    let target_out = format!("{}/{}", req.dest_dir.trim_end_matches('/'), name);
+
+                    if std::path::Path::new(&target_out).exists() {
+                        let (dst_sz, dst_mod, _) = crate::state::get_file_summary(&target_out);
+                        let (src_sz, src_mod, _) = crate::state::get_file_summary(&req.archive_path);
+                        sw.state.conflict_dialog = Some(crate::state::ConflictDialogState {
+                            queue: vec![crate::state::ConflictItem {
+                                src_path: req.archive_path.clone(),
+                                dest_path: target_out.clone(),
+                                is_copy: true,
+                                is_dir: true,
+                                src_size: src_sz,
+                                dest_size: dst_sz,
+                                src_modified: src_mod,
+                                dest_modified: dst_mod,
+                            }],
+                            current_idx: 0,
+                            apply_to_all: false,
+                            policy_file: None,
+                            policy_dir: None,
+                            completed_undo_actions: Vec::new(),
+                            dest_dir: req.dest_dir.clone(),
+                        });
+                    } else {
+                        Self::extract_archive_with_mode(req.archive_path, req.dest_dir, true, &sw.tx);
+                    }
                 }
             }
 

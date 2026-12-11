@@ -11,18 +11,23 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
     let s  = &t.shape;
     let h  = t.layout.toolbar_height;
 
-    let tb_fill = if t.effects.glass_panels {
-        Color32::from_rgba_unmultiplied(
-            c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
-            (t.effects.toolbar_opacity * 255.0) as u8,
-        )
-    } else {
-        Color32::TRANSPARENT
-    };
+    let tb_comp = &t.components.toolbar;
+    let tb_fill = tb_comp.bg_color().unwrap_or_else(|| {
+        if t.effects.glass_panels {
+            Color32::from_rgba_unmultiplied(
+                c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
+                (t.effects.toolbar_opacity * 255.0) as u8,
+            )
+        } else {
+            Color32::TRANSPARENT
+        }
+    });
 
     egui::Frame {
-        inner_margin: Margin::symmetric(sp.md, sp.sm),
+        inner_margin: Margin::symmetric(tb_comp.padding_x.unwrap_or(sp.md), tb_comp.padding_y.unwrap_or(sp.sm)),
         fill: tb_fill,
+        rounding: Rounding::same(tb_comp.radius.unwrap_or(0.0)),
+        stroke: Stroke::new(tb_comp.border_width.unwrap_or(0.0), tb_comp.border_color_val().unwrap_or(Color32::TRANSPARENT)),
         ..Default::default()
     }
     .show(ui, |ui| {

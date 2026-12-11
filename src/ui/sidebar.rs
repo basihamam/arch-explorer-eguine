@@ -19,19 +19,29 @@ pub fn render(
     let s  = &t.shape;
 
     // Sidebar arka planı + harici tema görseli
+    let sb_comp = &t.components.sidebar;
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(
         rect,
-        Rounding::ZERO,
-        if t.effects.glass_panels {
-            Color32::from_rgba_unmultiplied(
-                c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
-                (t.effects.sidebar_opacity * 255.0) as u8,
-            )
-        } else {
-            c.bg_mantle()
-        },
+        Rounding::same(sb_comp.radius.unwrap_or(0.0)),
+        sb_comp.bg_color().unwrap_or_else(|| {
+            if t.effects.glass_panels {
+                Color32::from_rgba_unmultiplied(
+                    c.bg_mantle().r(), c.bg_mantle().g(), c.bg_mantle().b(),
+                    (t.effects.sidebar_opacity * 255.0) as u8,
+                )
+            } else {
+                c.bg_mantle()
+            }
+        }),
     );
+    if let Some(sb_bc) = sb_comp.border_color_val() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(sb_comp.radius.unwrap_or(0.0)),
+            Stroke::new(sb_comp.border_width.unwrap_or(1.0_f32), sb_bc),
+        );
+    }
     crate::ui::theme_assets::render_sidebar_artwork(ui, t, rect, state.perf_settings.animate_grid_gifs);
 
     // Tema kancası: harici SCSS/Lua `sidebar-backdrop` / `sidebar_backdrop_opacity` ile metin okunabilirliği katmanı
@@ -2437,23 +2447,34 @@ fn quick_item(
 fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
     let c = &t.colors;
     let s = &t.shape;
+    let item_comp = &t.components.sidebar_item;
     let w = (ui.available_width() - t.spacing.sm * 2.0).max(48.0);
     let h = t.layout.item_height;
+    let item_rad = Rounding::same(item_comp.radius.unwrap_or(s.radius_sm));
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let hov_t = super::anim_hover(ui, resp.id.with("sb_row_hov"), resp.hovered());
 
     if ui.is_rect_visible(rect) {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), (36.0 + hov_t * 18.0) as u8)
+            item_comp.bg_active_color().unwrap_or_else(|| {
+                Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), (36.0 + hov_t * 18.0) as u8)
+            })
         } else if hov_t > 0.01 {
-            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), (135.0 + hov_t * 85.0) as u8)
+            item_comp.bg_hover_color().unwrap_or_else(|| {
+                Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), (135.0 + hov_t * 85.0) as u8)
+            })
+        } else if let Some(base_bg) = item_comp.bg_color() {
+            base_bg
         } else if !t.assets.sidebar_image.trim().is_empty() {
             Color32::from_rgba_unmultiplied(c.bg_crust().r(), c.bg_crust().g(), c.bg_crust().b(), 145)
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+        ui.painter().rect_filled(rect, item_rad, bg);
+        if let Some(bc) = item_comp.border_color_val() {
+            ui.painter().rect_stroke(rect, item_rad, Stroke::new(item_comp.border_width.unwrap_or(1.0_f32), bc));
+        }
 
         if is_active {
             let bar_h = rect.height() * (0.65 + 0.35 * (1.0 - hov_t * 0.1));
@@ -2461,7 +2482,7 @@ fn sidebar_row(ui: &mut Ui, t: &AexTheme, is_active: bool) -> Response {
             ui.painter().rect_filled(
                 Rect::from_min_size(Pos2::new(rect.min.x, bar_top), Vec2::new(2.5, bar_h)),
                 Rounding::same(1.0),
-                c.accent(),
+                item_comp.fg_active_color().unwrap_or_else(|| c.accent()),
             );
         }
     }
