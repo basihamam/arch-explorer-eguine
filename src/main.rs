@@ -99,11 +99,12 @@ fn main() -> eframe::Result<()> {
             .filter_module("egui_wgpu", log::LevelFilter::Error)
             .filter_module("naga", log::LevelFilter::Warn)
             .init();
+        let open_chooser = args.iter().any(|a| a == "--chooser-theme");
         let studio_opts = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Arch Explorer — Theme Studio")
-                .with_inner_size([1080.0, 740.0])
-                .with_min_inner_size([760.0, 520.0])
+                .with_inner_size([1340.0, 840.0])
+                .with_min_inner_size([880.0, 580.0])
                 .with_transparent(false)
                 .with_decorations(true)
                 .with_app_id("arch-explorer-studio"),
@@ -123,7 +124,13 @@ fn main() -> eframe::Result<()> {
         return eframe::run_native(
             "Arch Explorer — Theme Studio",
             studio_opts,
-            Box::new(|cc| Ok(Box::new(ui::theme_studio_window::ThemeStudioApp::new(cc)))),
+            Box::new(move |cc| {
+                let mut studio = ui::theme_studio_window::ThemeStudioApp::new(cc);
+                if open_chooser {
+                    studio.set_target_mode(ui::theme_studio_window::StudioTarget::Chooser, &cc.egui_ctx);
+                }
+                Ok(Box::new(studio))
+            }),
         );
     }
 

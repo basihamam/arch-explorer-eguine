@@ -2233,8 +2233,31 @@ impl eframe::App for ArchExplorer {
         // 4. Bildirim süreleri tick
         self.state.notify.tick();
 
-        // 5. Harici tema hot-reload (.aex / theme.scss / theme.lua — debug & release)
+        // 5. Harici tema hot-reload (.aex / theme.scss / theme.lua / Theme Studio canlı senkronu)
         self.theme.tick_hot_reload(ctx);
+        let perf_sync_id = egui::Id::new("perf_settings_sync_ts");
+        let last_perf_check = ctx.data_mut(|d| d.get_temp::<f64>(perf_sync_id).unwrap_or(-10.0));
+        let now_t = ctx.input(|i| i.time);
+        if now_t - last_perf_check >= 0.45 {
+            ctx.data_mut(|d| d.insert_temp(perf_sync_id, now_t));
+            let disk_mt = crate::state::perf_settings_path()
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let prev_mt_id = egui::Id::new("perf_settings_disk_ms");
+            let prev_mt = ctx.data_mut(|d| d.get_temp::<i64>(prev_mt_id));
+            if prev_mt.is_none() {
+                ctx.data_mut(|d| d.insert_temp(prev_mt_id, disk_mt));
+            } else if prev_mt != Some(disk_mt) {
+                ctx.data_mut(|d| d.insert_temp(prev_mt_id, disk_mt));
+                self.state.perf_settings = crate::state::load_perf_settings();
+                self.theme.invalidate_chooser_theme_cache();
+                ctx.request_repaint();
+            }
+        }
 
         // 6. Klavye kısayolları
         self.handle_shortcuts(ctx);

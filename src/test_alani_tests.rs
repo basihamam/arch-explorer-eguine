@@ -6721,11 +6721,11 @@ mod tests {
         let loaded_chooser = engine.resolve_chooser_theme("nord");
         assert_eq!(loaded_chooser.components.file_card.radius, Some(19.0));
 
-        // 5. Ayrı Theme Studio penceresi headless render doğrulaması + ana ayarların ayrık kalması
+        // 5. Ayrı Theme Studio penceresi headless render doğrulaması (Ana + Seçici hedef, Opaklık & CSS + canlı önizleme)
         let st_ctx = egui::Context::default();
         let mut studio_win = crate::ui::theme_studio_window::ThemeStudioApp::new_headless();
         let raw_st = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1340.0, 840.0))),
             ..Default::default()
         };
         let _ = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
@@ -6733,8 +6733,25 @@ mod tests {
         let mut st_texts = Vec::new();
         collect_rendered_text_galleys(&st_out.shapes, &mut st_texts);
         assert!(
-            st_texts.iter().any(|(txt, _)| txt.contains("Theme Studio") || txt.contains("BOOTSTRAP")),
-            "Ayrı Theme Studio penceresi Bootstrap ve Studio arayüzünü render etmeli"
+            st_texts.iter().any(|(txt, _)| txt.contains("Theme Studio")),
+            "Ayrı Theme Studio penceresi üst başlığı çizilmeli"
+        );
+        assert!(
+            st_texts.iter().any(|(txt, _)| txt.contains("Window Opacity"))
+                && st_texts.iter().any(|(txt, _)| txt.contains("CANLI UYGULAMA ÖNİZLEMESİ")),
+            "Theme Studio opaklık efektlerini ve canlı uygulama önizleme sahnesini göstermeli"
+        );
+
+        studio_win.set_target_mode(crate::ui::theme_studio_window::StudioTarget::Chooser, &st_ctx);
+        studio_win.active_tab = crate::ui::theme_studio_window::StudioPaneTab::CssEditor;
+        let _ = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
+        let ch_st_out = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
+        let mut ch_texts = Vec::new();
+        collect_rendered_text_galleys(&ch_st_out.shapes, &mut ch_texts);
+        assert!(
+            ch_texts.iter().any(|(txt, _)| txt.contains("CANLI HTML / CSS / BOOTSTRAP"))
+                && ch_texts.iter().any(|(txt, _)| txt.contains("Dosya Seçici Teması")),
+            "Theme Studio Dosya Seçici hedefinde CSS editörünü ve Seçici canlı önizlemesini göstermeli"
         );
 
         let app_set_ctx = egui::Context::default();

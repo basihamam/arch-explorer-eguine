@@ -483,6 +483,31 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                                         state.panels.open_settings();
                                         close_popup = true;
                                     }
+                                } else {
+                                    ui.add_space(4.0);
+                                    ui.painter().hline(
+                                        ui.cursor().left()..=ui.cursor().right(),
+                                        ui.cursor().top(),
+                                        Stroke::new(1.0_f32, c.border()),
+                                    );
+                                    ui.add_space(5.0);
+                                    let studio_btn = egui::Button::new(
+                                        RichText::new(format!("{}  Theme Studio (Ayrı Pencere)…", icon(t, "edit")))
+                                            .size(10.5)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(c.accent_dim())
+                                    .stroke(Stroke::new(1.0_f32, c.accent()))
+                                    .rounding(Rounding::same(s.radius_sm))
+                                    .min_size(Vec2::new(ui.available_width(), 26.0));
+                                    if ui.add(studio_btn).clicked() {
+                                        match super::theme_studio_window::spawn_theme_studio_process() {
+                                            Ok(()) => state.notify.info("Theme Studio ayrı pencerede açılıyor…".into()),
+                                            Err(err) => state.notify.error(err),
+                                        }
+                                        close_popup = true;
+                                    }
                                 }
 
                                 // Check click outside or Escape

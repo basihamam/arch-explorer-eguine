@@ -253,6 +253,16 @@ pub fn load_theme_with_watches(name: &str) -> Option<(AexTheme, Vec<(PathBuf, Op
     }
 
     if found_external {
+        if let Some(cfg_dir) = dirs::config_dir().map(|d| d.join("arch-explorer").join("themes")) {
+            let user_aex = cfg_dir.join(&filename);
+            if !watches.iter().any(|(p, _)| p == &user_aex) {
+                let u_mt = user_aex.metadata().ok().and_then(|m| m.modified().ok());
+                watches.push((user_aex, u_mt));
+            }
+        }
+        let cfg_toml = settings_path();
+        let cfg_mt = cfg_toml.metadata().ok().and_then(|m| m.modified().ok());
+        watches.push((cfg_toml, cfg_mt));
         if let Some(ov_path) = theme_override_path(clean_id) {
             let ov_mt = ov_path.metadata().ok().and_then(|m| m.modified().ok());
             watches.push((ov_path, ov_mt));
@@ -626,12 +636,32 @@ impl ThemeEngine {
         log::info!("Tema değiştirildi: {}", id);
     }
 
-    /// Hot-reload: .aex / .scss / .lua / override dosyaları değiştiyse canlı yeniden yükle (eww daemon benzeri)
+    /// Hot-reload: .aex / .scss / .lua / override / settings.toml dosyaları değiştiyse canlı yeniden yükle (eww / Theme Studio senkronu)
     pub fn tick_hot_reload(&mut self, ctx: &egui::Context) {
-        if self.watch_files.is_empty() || self.last_check.elapsed().as_secs_f32() < 0.35 {
+        if self.last_check.elapsed().as_secs_f32() < 0.35 {
             return;
         }
         self.last_check = std::time::Instant::now();
+
+        if let Some(saved_id) = load_saved_theme_name() {
+            if !saved_id.is_empty() && saved_id != self.active_id {
+                if let Some((theme, watches)) = load_theme_with_watches(&saved_id) {
+                    ctx.set_style(egui_bridge::aex_to_egui_style(&theme));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+                    self.active = theme;
+                    self.active_id = saved_id;
+                    self.watch_files = watches;
+                    self.invalidate_chooser_theme_cache();
+                    ctx.request_repaint();
+                    log::info!("Hot-reload: tema değiştirildi -> {}", self.active_id);
+                    return;
+                }
+            }
+        }
+
+        if self.watch_files.is_empty() {
+            return;
+        }
 
         let mut any_changed = false;
         let mut style_file_changed = false;
@@ -649,6 +679,7 @@ impl ThemeEngine {
         }
 
         if any_changed {
+            self.invalidate_chooser_theme_cache();
             if style_file_changed {
                 if let Some(ov_path) = theme_override_path(self.active_id.trim_end_matches(".aex")) {
                     let _ = fs::remove_file(ov_path);

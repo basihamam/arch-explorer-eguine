@@ -293,134 +293,42 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
     let sp = &t.spacing;
     let s  = &t.shape;
 
-    section(ui, t, "THEME");
-    ui.add_space(sp.sm);
-
-    // Tema listesi — her frame disk tarama yapma, sadece ilk açılışta yükle
-    let themes_cache_id = egui::Id::new("settings_themes_cache");
-    let themes: Vec<crate::theme::ThemeMeta> = {
-        let cached = ui.ctx().data_mut(|d| d.get_temp::<Vec<crate::theme::ThemeMeta>>(themes_cache_id));
-        if let Some(c) = cached { c } else {
-            engine.refresh_available();
-            let t_list = engine.available.clone();
-            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list.clone()));
-            t_list
-        }
-    };
-
-    // Action buttons: Refresh themes + Open Themes Folder
-    ui.horizontal(|ui| {
-        if ui.add(egui::Button::new(
-            RichText::new(format!("{} Refresh themes", icon(t, "refresh")))
-                .color(t.colors.text_hint()).size(t.typography.size_xs))
-            .fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-            engine.refresh_available();
-            let t_list = engine.available.clone();
-            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list));
-        }
-
-        ui.add_space(sp.sm);
-
-        if ui.add(egui::Button::new(
-            RichText::new(format!("{} Open Themes Folder", icon(t, "folder")))
-                .color(t.colors.text_hint()).size(t.typography.size_xs))
-            .fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
-            .on_hover_text("Open ~/.config/arch-explorer/themes/ to drop custom .aex theme files")
-            .clicked() {
-            if let Some(dir) = crate::theme::custom_themes_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("xdg-open")
-                    .env("GTK_USE_PORTAL", "1")
-                    .arg(&dir)
-                    .spawn();
-            }
-        }
-
-        ui.add_space(sp.sm);
-
+    section(ui, t, "TASARIM, CSS & TEMA STÜDYOSU (AYRI PENCERE)");
+    ui.add_space(sp.xs);
+    egui::Frame {
+        fill: c.bg_surface0(),
+        rounding: Rounding::same(s.radius_md),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        inner_margin: Margin::same(10.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        ui.label(
+            RichText::new(
+                "Tüm canlı CSS/Bootstrap kodlaması, saydamlık/blur efektleri, duvar kağıdı/maskot varlıkları, 14 UI öğesi ve Dosya Seçici temalandırması geniş canlı uygulama önizlemeli ayrı Theme Studio penceresinden yönetilir.",
+            )
+            .color(c.text_secondary())
+            .size(t.typography.size_xs),
+        );
+        ui.add_space(sp.xs);
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new(format!("{} Theme Studio'yu Ayrı Pencerede Aç", icon(t, "edit")))
+                    RichText::new(format!("{}  Theme Studio'yu Ayrı Pencerede Aç", icon(t, "edit")))
                         .color(Color32::WHITE)
-                        .size(t.typography.size_xs),
+                        .size(t.typography.size_sm)
+                        .strong(),
                 )
                 .fill(c.accent())
                 .stroke(Stroke::NONE)
                 .rounding(Rounding::same(s.radius_sm)),
             )
-            .on_hover_text("Canlı CSS / Bootstrap / bileşen ve tema paketi düzenleyiciyi ayrı OS penceresinde aç")
             .clicked()
         {
             match super::theme_studio_window::spawn_theme_studio_process() {
                 Ok(()) => state.notify.info("Theme Studio ayrı pencerede açılıyor...".to_string()),
                 Err(err) => state.notify.error(err),
             }
-        }
-    });
-    ui.add_space(sp.xs);
-
-    let ctx = ui.ctx().clone();
-    let mut switched_theme: Option<String> = None;
-
-    for theme_meta in &themes {
-        let is_active = engine.active_id == theme_meta.id;
-        theme_card(ui, t, theme_meta, is_active, || {
-            switched_theme = Some(theme_meta.id.clone());
-        });
-        ui.add_space(sp.xs);
-    }
-
-    if let Some(new_theme_id) = switched_theme {
-        engine.switch_to(&new_theme_id, &ctx);
-        // Refresh cache after switch
-        ctx.data_mut(|d| {
-            d.remove::<Vec<crate::theme::ThemeMeta>>(themes_cache_id);
-            d.remove_by_type::<Vec<crate::theme::ThemeMeta>>();
-        });
-        ctx.request_repaint();
-    }
-
-    ui.add_space(sp.md);
-    ui.label(
-        RichText::new(format!("{} Özel temalar (eww SCSS / Hyprland Lua / .aex + assets): ~/.config/arch-explorer/themes/<tema_adi>/", icon(t, "info")))
-            .color(c.text_hint())
-            .size(t.typography.size_xs)
-    );
-    if !t.assets.wallpaper.is_empty() || !t.assets.mascot_gif.is_empty() || !t.assets.sidebar_image.is_empty() {
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(format!(
-                "   Aktif varlıklar: {} | {} | {}",
-                if t.assets.wallpaper.is_empty() { "-" } else { &t.assets.wallpaper },
-                if t.assets.sidebar_image.is_empty() { "-" } else { &t.assets.sidebar_image },
-                if t.assets.mascot_gif.is_empty() { "-" } else { &t.assets.mascot_gif },
-            ))
-            .color(c.accent())
-            .size(t.typography.size_xs)
-        );
-    }
-
-    ui.add_space(sp.lg);
-    section(ui, t, "ICON STYLE");
-    ui.add_space(sp.sm);
-
-    use crate::theme::types::IconStyle;
-    ui.horizontal(|ui| {
-        for (label, style) in [("Nerd Font", IconStyle::Nerd), ("Emoji", IconStyle::Emoji), ("Minimal", IconStyle::Minimal)] {
-            let is_active = engine.active.icons.style == style;
-            if ui.add(
-                egui::Button::new(RichText::new(label).size(t.typography.size_sm)
-                    .color(if is_active { Color32::WHITE } else { c.text_secondary() }))
-                    .fill(if is_active { c.accent() } else { c.bg_surface0() })
-                    .stroke(Stroke::new(1.0_f32, if is_active { c.accent() } else { c.border() }))
-                    .rounding(Rounding::same(s.radius_sm))
-            ).clicked() {
-                engine.active.icons.style = style;
-                engine.save_active_theme();
-                ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-            }
-            ui.add_space(sp.xs);
         }
     });
 
@@ -523,97 +431,116 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
     }
 
     ui.add_space(sp.md);
-    section(ui, t, "EFFECTS & TRANSPARENCY");
-    ui.add_space(sp.sm);
+    section(ui, t, "HIZLI TEMA SEÇİMİ");
+    ui.add_space(sp.xs);
 
-    let mut glass = engine.active.effects.glass_panels;
-    if ui.checkbox(&mut glass, RichText::new("Glass panels (compositor blur)").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
-        engine.active.effects.glass_panels = glass;
-        engine.save_active_theme();
-        ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-        ui.ctx().request_repaint();
+    // Tema listesi — her frame disk tarama yapma, sadece ilk açılışta yükle
+    let themes_cache_id = egui::Id::new("settings_themes_cache");
+    let themes: Vec<crate::theme::ThemeMeta> = {
+        let cached = ui.ctx().data_mut(|d| d.get_temp::<Vec<crate::theme::ThemeMeta>>(themes_cache_id));
+        if let Some(c) = cached { c } else {
+            engine.refresh_available();
+            let t_list = engine.available.clone();
+            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list.clone()));
+            t_list
+        }
+    };
+
+    // Action buttons: Refresh themes + Open Themes Folder
+    ui.horizontal(|ui| {
+        if ui.add(egui::Button::new(
+            RichText::new(format!("{} Refresh themes", icon(t, "refresh")))
+                .color(t.colors.text_hint()).size(t.typography.size_xs))
+            .fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+            engine.refresh_available();
+            let t_list = engine.available.clone();
+            ui.ctx().data_mut(|d| d.insert_temp(themes_cache_id, t_list));
+        }
+
+        ui.add_space(sp.sm);
+
+        if ui.add(egui::Button::new(
+            RichText::new(format!("{} Open Themes Folder", icon(t, "folder")))
+                .color(t.colors.text_hint()).size(t.typography.size_xs))
+            .fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+            .on_hover_text("Open ~/.config/arch-explorer/themes/ to drop custom .aex theme files")
+            .clicked() {
+            if let Some(dir) = crate::theme::custom_themes_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("xdg-open")
+                    .env("GTK_USE_PORTAL", "1")
+                    .arg(&dir)
+                    .spawn();
+            }
+        }
+
+        ui.add_space(sp.sm);
+    });
+    ui.add_space(sp.xs);
+
+    let ctx = ui.ctx().clone();
+    let mut switched_theme: Option<String> = None;
+
+    for theme_meta in &themes {
+        let is_active = engine.active_id == theme_meta.id;
+        theme_card(ui, t, theme_meta, is_active, || {
+            switched_theme = Some(theme_meta.id.clone());
+        });
+        ui.add_space(sp.xs);
     }
 
-    ui.add_space(sp.sm);
-
-    let mut save_after_drag = false;
-    let mut style_dirty = false;
-    {
-        let eff = &mut engine.active.effects;
-        for (label, val) in [
-            ("Window Opacity", &mut eff.window_opacity),
-            ("Sidebar Opacity", &mut eff.sidebar_opacity),
-            ("File Cards Opacity", &mut eff.card_opacity),
-            ("Toolbar & Tabs Opacity", &mut eff.toolbar_opacity),
-            ("Dialog & Panel Opacity", &mut eff.panel_opacity),
-        ] {
-            ui.horizontal(|ui| {
-                ui.set_min_width(180.0);
-                ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_sm));
-                let r = ui.add(
-                    egui::Slider::new(val, 0.00..=1.00)
-                        .step_by(0.01)
-                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-                );
-                if r.changed() {
-                    style_dirty = true;
-                    if !r.dragged() {
-                        save_after_drag = true;
-                    }
-                }
-                if r.drag_stopped() {
-                    save_after_drag = true;
-                }
-            });
-        }
+    if let Some(new_theme_id) = switched_theme {
+        engine.switch_to(&new_theme_id, &ctx);
+        // Refresh cache after switch
+        ctx.data_mut(|d| {
+            d.remove::<Vec<crate::theme::ThemeMeta>>(themes_cache_id);
+            d.remove_by_type::<Vec<crate::theme::ThemeMeta>>();
+        });
+        ctx.request_repaint();
     }
 
     ui.add_space(sp.md);
-    section(ui, t, "BACKGROUND & THEME ASSETS");
-    ui.add_space(sp.xs);
-    {
-        let assets = &mut engine.active.assets;
-        for (label, val) in [
-            ("Wallpaper Opacity", &mut assets.wallpaper_opacity),
-            ("Wallpaper Tint Opacity", &mut assets.wallpaper_tint_opacity),
-            ("Sidebar Art Opacity", &mut assets.sidebar_image_opacity),
-            ("Preview Art Opacity", &mut assets.preview_image_opacity),
-            ("Mascot GIF Opacity", &mut assets.mascot_opacity),
-        ] {
-            ui.horizontal(|ui| {
-                ui.set_min_width(180.0);
-                ui.label(RichText::new(label).color(c.text_secondary()).size(t.typography.size_sm));
-                let r = ui.add(
-                    egui::Slider::new(val, 0.00..=1.00)
-                        .step_by(0.01)
-                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-                );
-                if r.changed() {
-                    style_dirty = true;
-                    if !r.dragged() {
-                        save_after_drag = true;
-                    }
-                }
-                if r.drag_stopped() {
-                    save_after_drag = true;
-                }
-            });
-        }
-        let mut mascot_box = assets.mascot_frame;
-        if ui.checkbox(&mut mascot_box, RichText::new("Mascot GIF Frame Box").color(c.text_secondary()).size(t.typography.size_sm)).changed() {
-            assets.mascot_frame = mascot_box;
-            style_dirty = true;
-            save_after_drag = true;
-        }
+    ui.label(
+        RichText::new(format!("{} Özel temalar (eww SCSS / Hyprland Lua / .aex + assets): ~/.config/arch-explorer/themes/<tema_adi>/", icon(t, "info")))
+            .color(c.text_hint())
+            .size(t.typography.size_xs)
+    );
+    if !t.assets.wallpaper.is_empty() || !t.assets.mascot_gif.is_empty() || !t.assets.sidebar_image.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "   Aktif varlıklar: {} | {} | {}",
+                if t.assets.wallpaper.is_empty() { "-" } else { &t.assets.wallpaper },
+                if t.assets.sidebar_image.is_empty() { "-" } else { &t.assets.sidebar_image },
+                if t.assets.mascot_gif.is_empty() { "-" } else { &t.assets.mascot_gif },
+            ))
+            .color(c.accent())
+            .size(t.typography.size_xs)
+        );
     }
 
-    if style_dirty {
-        ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
-        ui.ctx().request_repaint();
-    }
-    if save_after_drag {
-        engine.save_active_theme();
-    }
+    ui.add_space(sp.lg);
+    section(ui, t, "ICON STYLE");
+    ui.add_space(sp.sm);
+
+    use crate::theme::types::IconStyle;
+    ui.horizontal(|ui| {
+        for (label, style) in [("Nerd Font", IconStyle::Nerd), ("Emoji", IconStyle::Emoji), ("Minimal", IconStyle::Minimal)] {
+            let is_active = engine.active.icons.style == style;
+            if ui.add(
+                egui::Button::new(RichText::new(label).size(t.typography.size_sm)
+                    .color(if is_active { Color32::WHITE } else { c.text_secondary() }))
+                    .fill(if is_active { c.accent() } else { c.bg_surface0() })
+                    .stroke(Stroke::new(1.0_f32, if is_active { c.accent() } else { c.border() }))
+                    .rounding(Rounding::same(s.radius_sm))
+            ).clicked() {
+                engine.active.icons.style = style;
+                engine.save_active_theme();
+                ui.ctx().set_style(crate::theme::egui_bridge::aex_to_egui_style(&engine.active));
+            }
+            ui.add_space(sp.xs);
+        }
+    });
 }
 
 fn theme_card(ui: &mut Ui, t: &AexTheme, meta: &ThemeMeta, is_active: bool, mut on_select: impl FnMut()) {
@@ -1282,6 +1209,25 @@ fn tab_chooser_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engin
             engine.invalidate_chooser_theme_cache();
             state.save_perf_settings();
             ui.ctx().request_repaint();
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{} Stüdyo'da Düzenle", icon(t, "edit")))
+                        .size(t.typography.size_xs)
+                        .color(Color32::WHITE),
+                )
+                .fill(c.accent())
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(s.radius_sm)),
+            )
+            .clicked()
+        {
+            match super::theme_studio_window::spawn_theme_studio_process_with_target(true) {
+                Ok(()) => state.notify.info("Dosya Seçici teması Theme Studio'da açılıyor...".to_string()),
+                Err(err) => state.notify.error(err),
+            }
         }
     });
 
