@@ -32,18 +32,20 @@ pub fn render(
     let cm_scale = (ih / 28.0).clamp(0.75, 1.40);
     let menu_w  = (230.0_f32 * cm_scale).clamp(175.0, 320.0);
 
-    // item sayısına göre yükseklik
     let is_archive_ctx = cm.target.as_ref()
-        .map(|e| !e.is_dir && crate::app::ArchExplorer::is_supported_archive(&e.path))
+        .map(|e| {
+            !e.is_dir && (crate::app::ArchExplorer::is_supported_archive(&e.path)
+                || (e.is_symlink && std::fs::canonicalize(&e.path).ok().map(|rp| !rp.is_dir() && crate::app::ArchExplorer::is_supported_archive(&rp.to_string_lossy())).unwrap_or(false)))
+        })
         .unwrap_or(false);
     let item_count = if cm.target.is_some() {
-        if is_archive_ctx { 24.5 } else { 22.0 }
+        if is_archive_ctx { 25.5 } else { 23.0 }
     } else {
         7.5
     };
-    let menu_h  = ih * item_count + sp.sm * 2.0;
-    let x = cm.x.min(screen.right() - menu_w - 8.0);
-    let y = cm.y.min(screen.bottom() - menu_h - 8.0);
+    let menu_h  = (ih * item_count + sp.sm * 2.0).min((screen.height() - 16.0).max(160.0));
+    let x = cm.x.min((screen.width() - menu_w - 8.0).max(4.0));
+    let y = cm.y.min((screen.bottom() - menu_h - 8.0).max(4.0));
     let menu_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(menu_w, menu_h));
 
     // Open With & Tür Süzgeci hover state — submenu kontrolü
@@ -92,6 +94,10 @@ pub fn render(
             }
             .show(ui, |ui| {
                 ui.set_width(menu_w - sp.xs * 2.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ctx_menu_inner_scroll")
+                    .max_height((screen.height() - 24.0).max(160.0))
+                    .show(ui, |ui| {
 
                 if let Some(ref entry) = cm.target.clone() {
                     // ── File/Folder context menu — sadece core items ─────────
@@ -142,13 +148,31 @@ pub fn render(
                     }
 
                     // Arşiv dosyaları (.rar, .zip, .7z, .tar.*) için doğrudan sağ tık çıkarma seçenekleri
-                    if !entry.is_dir && crate::app::ArchExplorer::is_supported_archive(&entry.path) {
+                    let resolved_archive_path = if !entry.is_dir {
+                        if crate::app::ArchExplorer::is_supported_archive(&entry.path) {
+                            Some(entry.path.clone())
+                        } else if entry.is_symlink {
+                            std::fs::canonicalize(&entry.path).ok().and_then(|rp| {
+                                let rs = rp.to_string_lossy().to_string();
+                                if !rp.is_dir() && crate::app::ArchExplorer::is_supported_archive(&rs) {
+                                    Some(rs)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(arch_path) = resolved_archive_path {
                         let dest_dir = state.active_context_path();
-                        let stem = crate::app::ArchExplorer::archive_folder_stem(&entry.path);
+                        let stem = crate::app::ArchExplorer::archive_folder_stem(&arch_path);
                         let extract_to_lbl = format!("Klasöre Çıkart ({}/)", stem);
                         if ctx_item_colored(ui, t, icon(t, "archive"), "Buraya Çıkart (Extract Here)", None, c.accent()).ctx_act() {
                             state.pending_extract = Some(crate::state::ExtractRequest {
-                                archive_path: entry.path.clone(),
+                                archive_path: arch_path.clone(),
                                 dest_dir: dest_dir.clone(),
                                 into_subfolder: false,
                             });
@@ -156,7 +180,7 @@ pub fn render(
                         }
                         if ctx_item_colored(ui, t, icon(t, "folder_open"), &extract_to_lbl, None, c.accent()).ctx_act() {
                             state.pending_extract = Some(crate::state::ExtractRequest {
-                                archive_path: entry.path.clone(),
+                                archive_path: arch_path,
                                 dest_dir,
                                 into_subfolder: true,
                             });
@@ -213,9 +237,7 @@ pub fn render(
                         selected = vec![entry.path.clone()];
                     }
                     let has_selection = !selected.is_empty();
-                    let has_clipboard = crate::backend::clipboard::clipboard_get()
-                        .map(|cb| !cb.paths.is_empty())
-                        .unwrap_or(false);
+                    let has_clipboard = crate::backend::clipboard::clipboard_has_items_cached();
 
                     // Cut
                     if has_selection {
@@ -280,7 +302,7 @@ pub fn render(
 
                     ctx_sep(ui, t);
 
-                    // Rename / Bulk Rename
+                    // Rename / Bulk Rename + Doğrudan Arşivle (Sıkıştır)
                     let rename_label = if state.selection.count() >= 2 { "Bulk Rename…" } else { "Rename" };
                     if has_selection {
                         if ctx_item(ui, t, icon(t, "rename"), rename_label, Some("F2")).ctx_act() {
@@ -290,6 +312,13 @@ pub fn render(
                         }
                     } else {
                         ctx_item_disabled(ui, t, icon(t, "rename"), rename_label, Some("F2"));
+                    }
+
+                    if has_selection && !(state.nav.current_path.starts_with("trash:") || state.nav.current_path.contains("/.local/share/Trash")) {
+                        if ctx_item(ui, t, icon(t, "archive"), "Arşivle / Sıkıştır…", None).ctx_act() {
+                            state.panels.open_compress();
+                            state.panels.close_context_menu();
+                        }
                     }
 
                     ctx_sep(ui, t);
@@ -661,9 +690,7 @@ pub fn render(
                         ctx_sep(ui, t);
                     }
 
-                    let has_clipboard = crate::backend::clipboard::clipboard_get()
-                        .map(|cb| !cb.paths.is_empty())
-                        .unwrap_or(false);
+                    let has_clipboard = crate::backend::clipboard::clipboard_has_items_cached();
 
                     if !is_current_in_trash {
                         if has_clipboard {
@@ -724,6 +751,7 @@ pub fn render(
                         state.panels.close_context_menu();
                     }
                 }
+                });
             });
         });
 

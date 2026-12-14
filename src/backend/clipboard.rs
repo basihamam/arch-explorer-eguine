@@ -79,6 +79,65 @@ const MAX_UNDO: usize = 50;
 
 // ---- Clipboard commands ----
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedClipboardRecord {
+    op: ClipboardOp,
+    paths: Vec<String>,
+    updated_ms: u128,
+}
+
+fn shared_clipboard_file_path() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("arch-explorer-test-clip-{}.json", std::process::id()));
+    }
+    let rt_dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    rt_dir.join("arch-explorer-clipboard.json")
+}
+
+fn write_shared_clipboard_record(state: Option<&ClipboardState>) {
+    let p = shared_clipboard_file_path();
+    match state {
+        Some(st) => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let rec = SharedClipboardRecord {
+                op: st.op.clone(),
+                paths: st.paths.clone(),
+                updated_ms: now_ms,
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = fs::write(&p, json);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn read_shared_clipboard_record() -> Option<ClipboardState> {
+    let p = shared_clipboard_file_path();
+    let content = fs::read_to_string(&p).ok()?;
+    let rec: SharedClipboardRecord = serde_json::from_str(&content).ok()?;
+    let valid: Vec<String> = rec
+        .paths
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(ClipboardState {
+            op: rec.op,
+            paths: valid,
+        })
+    }
+}
+
 /// Seçili dosyaları clipboard'a kopyala (Ctrl+C)
 pub fn clipboard_copy(paths: Vec<String>) -> Result<(), String> {
     let state = ClipboardState {
@@ -89,6 +148,7 @@ pub fn clipboard_copy(paths: Vec<String>) -> Result<(), String> {
         let mut cb = CLIPBOARD.lock().map_err(|e| e.to_string())?;
         *cb = Some(state.clone());
     }
+    write_shared_clipboard_record(Some(&state));
     if let Ok(mut cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
         *cache = Some((Some(state), std::time::Instant::now()));
     }
@@ -106,6 +166,7 @@ pub fn clipboard_cut(paths: Vec<String>) -> Result<(), String> {
         let mut cb = CLIPBOARD.lock().map_err(|e| e.to_string())?;
         *cb = Some(state.clone());
     }
+    write_shared_clipboard_record(Some(&state));
     if let Ok(mut cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
         *cache = Some((Some(state), std::time::Instant::now()));
     }
@@ -163,21 +224,20 @@ pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
     std::thread::spawn(move || {
         let plain_text = paths.join("\n");
         let uris: Vec<String> = paths.iter().map(|p| {
-            let encoded: String = p.chars().map(|c| {
-                if c.is_ascii_alphanumeric() || c == '/' || c == '.' || c == '_' || c == '-' || c == '~' {
-                    c.to_string()
+            let mut encoded = String::with_capacity(p.len() + 16);
+            for &b in p.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
+                    encoded.push(b as char);
                 } else {
-                    format!("%{:02X}", c as u8)
+                    encoded.push_str(&format!("%{:02X}", b));
                 }
-            }).collect();
+            }
             format!("file://{}", encoded)
         }).collect();
 
         let uri_list = uris.join("\r\n") + "\r\n";
-        let action_str = if is_cut { "cut" } else { "copy" };
-        let gnome_copied = format!("{}\n{}", action_str, uris.join("\n")) + "\n";
 
-        // 1. Wayland ortamında wl-copy ile text/uri-list yaz
+        // Wayland wl-copy tek süreç üzerinden text/uri-list yayınlar (arka arkaya 2. wl-copy öncekini ezer)
         if std::env::var("WAYLAND_DISPLAY").is_ok() {
             if let Ok(mut child) = std::process::Command::new("wl-copy")
                 .args(["-t", "text/uri-list"])
@@ -189,22 +249,6 @@ pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write;
                     let _ = stdin.write_all(uri_list.as_bytes());
-                }
-                let _ = child.wait();
-            }
-
-            // x-special/gnome-copied-files: cut/copy satırını Nautilus/Dolphin/Nemo uyumlu olarak yaz
-            // Bu olmadan diğer dosya yöneticileri kesilmiş dosyayı kopyalama olarak işler!
-            if let Ok(mut child) = std::process::Command::new("wl-copy")
-                .args(["-t", "x-special/gnome-copied-files"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(gnome_copied.as_bytes());
                 }
                 let _ = child.wait();
             }
@@ -274,8 +318,45 @@ pub fn clipboard_get() -> Option<ClipboardState> {
     None
 }
 
-/// Ctrl+V veya yapıştır tıklandığında taze sistem panosunu kontrol et
+/// Portal ve çoklu pencereler için panoda dosya olup olmadığını bloklamadan kontrol eder (450ms TTL)
+pub fn clipboard_has_items_cached() -> bool {
+    if clipboard_get().map(|c| !c.paths.is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if read_shared_clipboard_record().is_some() {
+        return true;
+    }
+    if let Ok(cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
+        if let Some((ref st, ts)) = *cache {
+            if ts.elapsed().as_millis() < 450 {
+                return st.as_ref().map(|c| !c.paths.is_empty()).unwrap_or(false);
+            }
+        }
+    }
+    let sys = get_clipboard_state_from_system().and_then(|s| {
+        let valid: Vec<String> = s.paths.into_iter().filter(|p| Path::new(p).exists()).collect();
+        if valid.is_empty() {
+            None
+        } else {
+            Some(ClipboardState { op: s.op, paths: valid })
+        }
+    });
+    let has = sys.is_some();
+    if let Ok(mut cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
+        *cache = Some((sys, std::time::Instant::now()));
+    }
+    has
+}
+
+/// Ctrl+V veya yapıştır tıklandığında taze sistem panosunu kontrol et (çoklu süreç paylaşımlı dosya + Wayland/X11)
 pub fn clipboard_get_fresh() -> Option<ClipboardState> {
+    if let Some(shared) = read_shared_clipboard_record() {
+        if let Ok(mut cb) = CLIPBOARD.lock() {
+            *cb = Some(shared.clone());
+        }
+        return Some(shared);
+    }
+
     // 1. Önce sistem panosundan (harici uygulamalardan) yeni kopyalanmış dosya var mı kontrol et
     if let Some(sys) = get_clipboard_state_from_system() {
         let valid_paths: Vec<String> = sys.paths.into_iter()
@@ -427,6 +508,7 @@ pub fn clipboard_clear() -> Result<(), String> {
         let mut cb = CLIPBOARD.lock().map_err(|e| e.to_string())?;
         *cb = None;
     }
+    write_shared_clipboard_record(None);
     if let Ok(mut cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
         *cache = Some((None, std::time::Instant::now()));
     }
@@ -490,6 +572,7 @@ pub fn clipboard_paste(dest_dir: String) -> Result<Vec<String>, String> {
     if state.op == ClipboardOp::Cut {
         let mut cb = CLIPBOARD.lock().map_err(|e| e.to_string())?;
         *cb = None;
+        write_shared_clipboard_record(None);
     }
 
     // Undo stack'e ekle
@@ -742,19 +825,35 @@ pub fn push_undo_batch(actions: Vec<UndoAction>) -> Result<(), String> {
     }
 }
 
-/// Çakışma varsa "(2)", "(3)"... ekle
+/// Çakışma varsa "(2)", "(3)"... ekle (klasörler ve .tar.* çoklu uzantılar korunur)
 pub(crate) fn resolve_conflict(dir: &Path, name: &str) -> PathBuf {
     let dest = dir.join(name);
     if !dest.exists() {
         return dest;
     }
 
-    let stem = Path::new(name).file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| name.to_string());
-    let ext = Path::new(name).extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+    let (stem, ext) = if dest.is_dir() {
+        (name.to_string(), String::new())
+    } else {
+        let lower = name.to_lowercase();
+        let multi_ext = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"]
+            .iter()
+            .find(|s| lower.ends_with(*s) && name.len() > s.len());
+        if let Some(m_ext) = multi_ext {
+            let cut = name.len() - m_ext.len();
+            (name[..cut].to_string(), name[cut..].to_string())
+        } else {
+            let stem = Path::new(name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| name.to_string());
+            let ext = Path::new(name)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            (stem, ext)
+        }
+    };
 
     for i in 2..=999 {
         let new_name = format!("{} ({}){}", stem, i, ext);
@@ -768,12 +867,36 @@ pub(crate) fn resolve_conflict(dir: &Path, name: &str) -> PathBuf {
 }
 
 pub(crate) fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
-    if src.is_dir() {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src)?;
+            if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+                let _ = fs::remove_file(dst);
+            }
+            std::os::unix::fs::symlink(target, dst)?;
+            return Ok(());
+        }
+    }
+    if meta.is_dir() {
+        // Anlık alt öğe listesini önceden topla (alt klasör içi sonsuz döngüye karşı koruma)
+        let children: Vec<_> = fs::read_dir(src)?.collect();
         fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
+        let dst_canon = dst.canonicalize().ok();
+        for entry in children {
             let entry = entry?;
+            let child_src = entry.path();
+            if let (Some(ref dc), Ok(sc)) = (&dst_canon, child_src.canonicalize()) {
+                if sc == *dc {
+                    continue;
+                }
+            }
             let dst_path = dst.join(entry.file_name());
-            copy_recursive(&entry.path(), &dst_path)?;
+            copy_recursive(&child_src, &dst_path)?;
         }
     } else {
         if let Some(parent) = dst.parent() {

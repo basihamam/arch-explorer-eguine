@@ -156,6 +156,19 @@ fn now_unix() -> i64 {
 }
 
 /// Bu metod şu an atlanmalı mı?
+pub fn reset_mount_fallback_state() {
+    let path = fallback_state_path();
+    let _ = fs::remove_file(path);
+}
+
+pub fn storage_polkit_installed() -> bool {
+    Path::new("/etc/polkit-1/rules.d/49-arch-explorer-udisks2.rules").exists()
+}
+
+pub fn setup_storage_script_path() -> &'static str {
+    "/home/aiuser/arch-explorer(euguine)/scripts/setup_storage_and_filemanager.sh"
+}
+
 fn should_skip(attempts: &MethodAttempts) -> bool {
     if attempts.failures < 3 { return false; }
     if let Some(until) = attempts.skip_until {
@@ -841,8 +854,14 @@ pub async fn unmount_device(device: String) -> Result<String, String> {
     let res = timeout(Duration::from_secs(ZBUS_TIMEOUT), zbus_unmount(device.clone())).await;
     match res {
         Ok(Ok(msg)) => { mlog("UNMOUNT", &format!("zbus OK: {}", msg)); return Ok(msg); }
-        Ok(Err(e))  => { mlog("UNMOUNT", &format!("zbus HATA: {} → pkexec deneniyor", e)); }
-        Err(_)      => { mlog("UNMOUNT", &format!("zbus timeout ({}s) → pkexec deneniyor", ZBUS_TIMEOUT)); }
+        Ok(Err(e))  => { mlog("UNMOUNT", &format!("zbus HATA: {} → udisksctl deneniyor", e)); }
+        Err(_)      => { mlog("UNMOUNT", &format!("zbus timeout ({}s) → udisksctl deneniyor", ZBUS_TIMEOUT)); }
+    }
+
+    // 1b. udisksctl --no-user-interaction (polkit kuralı varsa şifresiz ve kalıcı unmount)
+    match run_cmd(&["udisksctl", "unmount", "--no-user-interaction", "-b", &device]) {
+        Ok(_) => { mlog("UNMOUNT", "udisksctl OK"); return Ok(format!("{} udisksctl ile ayrıldı.", device)); }
+        Err(e) => { mlog("UNMOUNT", &format!("udisksctl HATA: {} → pkexec deneniyor", e)); }
     }
 
     // 2. pkexec umount (polkit ile ayrıcalıklı — şifresiz GUI dialog)
@@ -971,43 +990,51 @@ async fn full_mount_chain(device: String, label: String) -> Result<MountResult, 
 
     // Fallback state'i yükle, süresi dolmuşları sıfırla
     let mut fb = load_fallback_state();
-    reset_if_expired(&mut fb.udisks2, "udisks2");
+    // Tekil bir sürücü / geçici hata yüzünden tüm USB disklerde udisks2 30 gün boyunca devre dışı bırakılmasın.
+    if fb.udisks2.failures > 0 {
+        fb.udisks2 = MethodAttempts::default();
+        save_fallback_state(&fb);
+    }
     reset_if_expired(&mut fb.pkexec,  "pkexec");
 
-    let mut last_error = String::new();
+    let last_error;
 
-    // 1. UDisks2/zbus — 3+ başarısız ve 30 gün dolmamışsa atla
-    if should_skip(&fb.udisks2) {
-        let days_left = fb.udisks2.skip_until
-            .map(|u| (u - now_unix()) / 86400)
-            .unwrap_or(0);
-        mlog("CHAIN", &format!(
-            "1/4 ATLANDI — udisks2 son 30 günde 3+ kez başarısız oldu (~{} gün daha atlanacak)",
-            days_left
-        ));
-    } else {
-        mlog("CHAIN", "1/4 → zbus/UDisks2 deneniyor");
-        match timeout(Duration::from_secs(ZBUS_TIMEOUT), zbus_mount(device.clone())).await {
-            Ok(Ok(mp)) => {
-                mlog("CHAIN", &format!("1/4 BAŞARILI: UDisks2 → {}", mp));
-                return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("UDisks2: {}", mp) });
+    // 1. UDisks2 / zbus — her zaman öncelikli (polkit kuralı kuruluysa şifresiz bağlar)
+    mlog("CHAIN", "1/4 → zbus/UDisks2 deneniyor");
+    match timeout(Duration::from_secs(ZBUS_TIMEOUT), zbus_mount(device.clone())).await {
+        Ok(Ok(mp)) => {
+            mlog("CHAIN", &format!("1/4 BAŞARILI: UDisks2 → {}", mp));
+            return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("UDisks2: {}", mp) });
+        }
+        Ok(Err(ref e)) if e == "HIBERNATION_WARNING" => {
+            mlog("CHAIN", "1/4 HIBERNATION tespit edildi");
+            return Ok(MountResult { success: false, mount_point: String::new(), message: "HIBERNATION_WARNING".into() });
+        }
+        Ok(Err(e)) => {
+            mlog("CHAIN", &format!("1/4 HATA: {} → udisksctl CLI deneniyor", e));
+            last_error = e;
+        }
+        Err(_) => {
+            mlog("CHAIN", &format!("1/4 TIMEOUT ({}s) → udisksctl CLI deneniyor", ZBUS_TIMEOUT));
+            last_error = "UDisks2 timeout".to_string();
+        }
+    }
+
+    // 1b. udisksctl CLI fallback (--no-user-interaction polkit kuralıyla şifresiz bağlanır)
+    mlog("CHAIN", &format!("1b/4 → udisksctl mount --no-user-interaction -b {}", device));
+    match run_cmd(&["udisksctl", "mount", "--no-user-interaction", "-b", &device]) {
+        Ok(_) => {
+            if let Some(mp) = get_mount_status(device.clone()) {
+                mlog("CHAIN", &format!("1b/4 BAŞARILI: udisksctl → {}", mp));
+                return Ok(MountResult { success: true, mount_point: mp.clone(), message: format!("udisksctl: {}", mp) });
             }
-            Ok(Err(ref e)) if e == "HIBERNATION_WARNING" => {
-                mlog("CHAIN", "1/4 HIBERNATION tespit edildi");
+        }
+        Err(e) => {
+            if is_hibernation(&e) {
+                mlog("CHAIN", "1b/4 HIBERNATION tespit edildi");
                 return Ok(MountResult { success: false, mount_point: String::new(), message: "HIBERNATION_WARNING".into() });
             }
-            Ok(Err(e)) => {
-                mlog("CHAIN", &format!("1/4 HATA: {}", e));
-                record_failure(&mut fb.udisks2, "udisks2");
-                save_fallback_state(&fb);
-                let _ = e;
-            }
-            Err(_) => {
-                mlog("CHAIN", &format!("1/4 TIMEOUT ({}s)", ZBUS_TIMEOUT));
-                record_failure(&mut fb.udisks2, "udisks2");
-                save_fallback_state(&fb);
-                last_error = "UDisks2 timeout (polkit agent yok)".to_string();
-            }
+            mlog("CHAIN", &format!("1b/4 HATA: {}", e.trim()));
         }
     }
 

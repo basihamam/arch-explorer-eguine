@@ -1291,69 +1291,24 @@ impl ArchExplorer {
     }
 
     pub fn open_new_window(&mut self, initial_path: Option<String>) {
-        self.next_window_counter += 1;
-        let counter = self.next_window_counter;
-        let v_id = egui::ViewportId::from_hash_of(format!("arch_subwin_{}", counter));
-
-        let (tx, rx) = channel::<BackendMsg>();
-        let mut state = AppState::new();
-
-        let smart_cfg = crate::state::load_smart_memory_config();
-        let mut restored_from_history = false;
-
-        let history = crate::state::get_prioritized_history(&smart_cfg);
-        // Belirli bir yol belirtilmemişse ve Akıllı Hatırlama açıksa sıradaki geçmiş penceresini yükle
-        if initial_path.is_none() && smart_cfg.enabled {
-            if self.smart_memory_consumed < history.len() {
-                let snap = &history[self.smart_memory_consumed];
-                state.restore_from_session_snapshot(snap);
-                self.smart_memory_consumed += 1;
-                restored_from_history = true;
-            }
-        }
-
-        if !restored_from_history {
-            let raw_path = initial_path.unwrap_or_else(|| {
-                self.state.nav.current_path.clone()
-            });
-            let (open_dir, select_file) = crate::portal::resolve_open_dir_and_select(&raw_path);
-            state.tabs = crate::state::TabState::new(open_dir.clone());
-            if std::path::Path::new(&open_dir).exists() {
-                state.navigate(open_dir);
-                if let Some(sel_p) = select_file {
-                    state.active_preview_path = Some(sel_p.clone());
-                    state.pending_select_paths = Some(vec![sel_p]);
+        // Her yeni OS penceresini kendi bağımsız Wayland sürecinde aç:
+        // Aynı süreç içi alt viewport (sub_windows) kullanmak, kök pencere kapatıldığında
+        // farklı workspace'teki diğer pencerenin kapanan pencere yerine ışınlanmasına neden oluyordu.
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--standalone");
+                if let Some(raw_path) = initial_path.filter(|p| !p.trim().is_empty()) {
+                    cmd.arg(raw_path);
+                }
+                if let Err(err) = cmd.spawn() {
+                    self.state.notify.error(format!("Yeni pencere açılamadı: {}", err));
                 }
             }
+            Err(err) => {
+                self.state.notify.error(format!("Uygulama yolu alınamadı: {}", err));
+            }
         }
-
-        // Dizin listesini hemen yükle
-        Self::load_directory_for(&mut state, &tx);
-        Self::load_inactive_pane_directory(&mut state, &tx);
-
-        // Git repo durumunu yükle
-        let git_cur = state.nav.current_path.clone();
-        let git_tx = tx.clone();
-        std::thread::spawn(move || {
-            let status = crate::backend::git::get_git_status_sync(&git_cur);
-            git_tx.send(BackendMsg::GitStatusLoaded(status)).ok();
-        });
-
-        // Sidebar verilerini yükle
-        Self::load_sidebar_data_for(&tx, &self.runtime);
-
-        self.sub_windows.push(SubWindow {
-            id: v_id,
-            state,
-            tx,
-            rx,
-            last_paste_time: None,
-            last_ctrl_time: None,
-            is_closed: false,
-        });
-
-        self.sync_watchers();
-        self.egui_ctx.request_repaint();
     }
 
     // ── Process incoming backend messages ────────────────────────────────────
@@ -2134,18 +2089,6 @@ impl eframe::App for ArchExplorer {
                 }
             } else {
                 crate::state::record_window_closed(&self.state);
-                if !self.sub_windows.is_empty() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    let promoted = self.sub_windows.remove(0);
-                    self.state = promoted.state;
-                    self.tx = promoted.tx;
-                    self.rx = promoted.rx;
-                    self.last_paste_time = promoted.last_paste_time;
-                    self.last_ctrl_time = promoted.last_ctrl_time;
-                    self.sync_watchers();
-                    ctx.request_repaint();
-                    return;
-                }
             }
         }
 
@@ -2254,6 +2197,7 @@ impl eframe::App for ArchExplorer {
                             dest_size: dst_sz,
                             src_modified: src_mod,
                             dest_modified: dst_mod,
+                            extract_archive_on_resolve: true,
                         }],
                         current_idx: 0,
                         apply_to_all: false,
@@ -2294,13 +2238,14 @@ impl eframe::App for ArchExplorer {
         // 6. Klavye kısayolları
         self.handle_shortcuts(ctx);
 
-        // Drag cleanup: Eğer sürükleme aktif görünüyorsa ama sol fare tuşu basılı değilse VE drop anında değilsek
-        // (örneğin pencere dışına sürüklenip orada bırakılmış veya pencere odağı kaybolmuşsa), sürüklemeyi derhal sıfırla!
-        // DROP ANINDA (any_released == true) İSE İPTAL ETME! Bırak render_ui (tab_bar, file_grid vb.) drop olayını işlesin!
+        // Drag cleanup: Native Wayland DnD (hovered_files) sırasında pointer grab winit tarafından bırakılır;
+        // bu durumda drag'i erken iptal etme ki alt klasör drop hedefi korunabilsin!
         if self.state.drag.dragging {
             let is_mouse_down = ctx.input(|i| i.pointer.primary_down() || i.pointer.button_down(egui::PointerButton::Primary) || i.pointer.any_down());
             let any_released = ctx.input(|i| i.pointer.any_released());
-            if !is_mouse_down && !any_released {
+            let has_native_dnd = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty())
+                || self.state.drag.last_drag_time.map_or(false, |t| t.elapsed().as_millis() < 450);
+            if !is_mouse_down && !any_released && !has_native_dnd {
                 self.state.drag.cancel();
             }
         }
@@ -2369,6 +2314,7 @@ impl eframe::App for ArchExplorer {
                                 dest_size: dst_sz,
                                 src_modified: src_mod,
                                 dest_modified: dst_mod,
+                                extract_archive_on_resolve: true,
                             }],
                             current_idx: 0,
                             apply_to_all: false,
@@ -3226,13 +3172,19 @@ impl ArchExplorer {
             theme_engine.active_id.clone()
         };
         let theme = state.perf_settings.apply_scales_to_theme(&base_theme);
+        ctx.tessellation_options_mut(|o| {
+            o.feathering = !state.perf_settings.crisp_fonts;
+            o.round_text_to_pixels = true;
+        });
+
         let scale_sig = (
             (state.perf_settings.font_scale * 100.0).round() as i32,
             (state.perf_settings.icon_scale * 100.0).round() as i32,
+            state.perf_settings.crisp_fonts,
             is_chooser,
             effective_theme_key,
         );
-        let prev_sig: Option<(i32, i32, bool, String)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
+        let prev_sig: Option<(i32, i32, bool, bool, String)> = ctx.data_mut(|d| d.get_temp(egui::Id::new("applied_scale_sig")));
         if prev_sig != Some(scale_sig.clone()) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("applied_scale_sig"), scale_sig));
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&theme));
@@ -3945,12 +3897,20 @@ impl ArchExplorer {
 
             let is_internal_drag = state.drag.dragging || is_from_self;
 
-            // Target directory calculation
+            // Target directory calculation (include last hovered subfolder during Wayland OS DnD)
+            let hovered_subfolder_drop = ctx.data_mut(|d| {
+                d.remove_temp::<(String, i64)>(egui::Id::new("hovered_folder_path_for_drop"))
+                    .and_then(|(p, ts_ms)| {
+                        let age_ms = chrono::Utc::now().timestamp_millis() - ts_ms;
+                        if (0..600).contains(&age_ms) { Some(p) } else { None }
+                    })
+            });
             let explicit_target_dir = state
                 .drag
                 .target_dir
                 .take()
-                .or_else(|| state.drag.last_drag_target_dir.take());
+                .or_else(|| state.drag.last_drag_target_dir.take())
+                .or(hovered_subfolder_drop);
             let mut dropped_on_other_pane = false;
             let target_dir = if let Some(target) = explicit_target_dir.clone() {
                 target
@@ -4108,7 +4068,7 @@ impl ArchExplorer {
                 };
 
                 let (icon_str, icon_color) = if is_dir {
-                    (crate::ui::icon(t, "folder"), egui::Color32::from_rgb(250, 200, 60))
+                    (crate::ui::icon(t, "folder"), crate::ui::folder_color_for_path(t, first))
                 } else {
                     let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
                     let entry = crate::backend::fs_ops::FileEntry {
@@ -5289,8 +5249,8 @@ fn render_conflict_dialog(
         .unwrap_or_else(|| item.dest_path.clone());
 
     let screen = ctx.screen_rect();
-    let pw = 580.0_f32;
-    let ph = 420.0_f32;
+    let pw = 580.0_f32.min((screen.width() - 24.0).max(320.0));
+    let ph = 420.0_f32.min((screen.height() - 24.0).max(260.0));
     let d_rect = Rect::from_center_size(screen.center(), Vec2::new(pw, ph));
 
     let mut action_choice: Option<crate::state::ConflictChoice> = None;
@@ -5309,17 +5269,8 @@ fn render_conflict_dialog(
             );
         });
 
-    // Modal dışına tıklanırsa kapat (ASLA allocate_rect ile dialog butonlarının tıklamasını çalmaz!)
-    if ctx.input(|i| i.pointer.any_click()) {
-        if let Some(click_pos) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !d_rect.contains(click_pos) && click_pos.y > 36.0 {
-                cancel_clicked = true;
-            }
-        }
-    }
-
     // 2. Modal Pencere — Order::Foreground katmanında, kararmanın KESİNLİKLE ÜSTÜNDEDİR!
-    egui::Area::new(Id::new("conflict_dialog_modal"))
+    let modal_resp = egui::Area::new(Id::new("conflict_dialog_modal"))
         .fixed_pos(d_rect.min)
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -5494,11 +5445,21 @@ fn render_conflict_dialog(
         }
     }
 
-    if cancel_clicked || ctx.input(|i| i.key_pressed(Key::Escape)) {
+    // Gerçek çizilen modal dikdörtgeni dışına tıklanırsa iptal et (asla butonları erken kesmez!)
+    let actual_modal_rect = modal_resp.response.rect;
+    if action_choice.is_none() && !cancel_clicked && ctx.input(|i| i.pointer.any_click()) {
+        if let Some(click_pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !actual_modal_rect.contains(click_pos) && click_pos.y > 36.0 {
+                cancel_clicked = true;
+            }
+        }
+    }
+
+    if let Some(choice) = action_choice {
+        state.resolve_current_conflict(choice);
+    } else if cancel_clicked || ctx.input(|i| i.key_pressed(Key::Escape)) {
         eprintln!("[ConflictDialog] Diyalog kapatıldı / iptal edildi.");
         state.cancel_conflict_dialog();
-    } else if let Some(choice) = action_choice {
-        state.resolve_current_conflict(choice);
     }
 }
 

@@ -561,9 +561,9 @@ fn render_list_name_cell(
     let name_right_edge = rect.min.x + name_x_end - 8.0;
     let max_name_w = (name_right_edge - actual_name_x).max(24.0);
     let name_font_sz = if is_searching {
-        (t.typography.size_base * (row_h / 38.0).clamp(0.92, 1.18)).clamp(11.0, 14.5)
+        (t.typography.size_base * (row_h / 38.0).clamp(0.92, 1.18)).round().clamp(11.0, 15.0)
     } else {
-        (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).clamp(11.0, 16.0)
+        (t.typography.size_base * (row_h / 26.0).clamp(0.9, 1.4)).round().clamp(11.0, 16.0)
     };
     let name_font_id = FontId::new(name_font_sz, FontFamily::Proportional);
     let sym_reserve = if entry.is_symlink { name_font_sz * 1.4 + 6.0 } else { 0.0 };
@@ -1060,8 +1060,8 @@ fn masonry_grid_item(
         ((item_w * 0.65).round(), 1.0)
     };
 
-    let name_font  = (item_w * 0.102).clamp(9.5, 12.5);
-    let badge_font = (item_w * 0.080).clamp(8.0, 10.5);
+    let name_font  = (item_w * 0.102).round().clamp(10.0, 13.0);
+    let badge_font = (item_w * 0.080).round().clamp(8.0, 11.0);
     let font_id = FontId::new(name_font, FontFamily::Proportional);
     let max_text_w = (item_w - 2.0).max(20.0);
 
@@ -1391,8 +1391,8 @@ fn grid_item(
     let is_renaming = state.rename_target.as_deref() == Some(&entry.path);
 
     let max_text_w = (item_w - 2.0).max(20.0);
-    let name_font  = (item_w * 0.096).clamp(9.5, 12.5);
-    let sub_font   = (name_font * 0.86).clamp(8.5, 10.5);
+    let name_font  = (item_w * 0.096).round().clamp(10.0, 13.0);
+    let sub_font   = (name_font * 0.86).round().clamp(9.0, 11.0);
     let name_font_id = FontId::new(name_font, FontFamily::Proportional);
     let sub_font_id  = FontId::new(sub_font, FontFamily::Proportional);
     let line_spacing = name_font * 1.15;
@@ -3160,7 +3160,7 @@ fn begin_item_drag(ui: &Ui, t: &AexTheme, state: &mut AppState, entry: &FileEntr
     state.drag.start(sources, copy);
 }
 
-fn handle_folder_drop_target(
+pub(crate) fn handle_folder_drop_target(
     ui: &mut Ui,
     t: &AexTheme,
     state: &mut AppState,
@@ -3169,7 +3169,8 @@ fn handle_folder_drop_target(
     rounding: f32,
     is_pointer_over: bool,
 ) {
-    if !state.drag.dragging || !entry.is_dir || !is_pointer_over {
+    let has_external_hover = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    if (!state.drag.dragging && !has_external_hover) || !entry.is_dir || !is_pointer_over {
         return;
     }
     let is_self_dragged = state.drag.sources.iter().any(|s| {
@@ -3191,6 +3192,13 @@ fn handle_folder_drop_target(
 
     let c = &t.colors;
     state.drag.target_dir = Some(entry.path.clone());
+    state.drag.last_drag_target_dir = Some(entry.path.clone());
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new("hovered_folder_path_for_drop"),
+            (entry.path.clone(), chrono::Utc::now().timestamp_millis()),
+        );
+    });
     let hl_col = if state.drag.copy_mode { c.accent() } else { c.info() };
     ui.painter().rect_stroke(rect, Rounding::same(rounding), Stroke::new(2.2_f32, hl_col));
     ui.painter().rect_filled(
@@ -3204,7 +3212,7 @@ fn handle_folder_drop_target(
         let sources = state.drag.sources.clone();
         let copy = state.drag.copy_mode;
         state.drag.cancel();
-        if !sources.contains(&dest) {
+        if !sources.is_empty() && !sources.contains(&dest) {
             state.start_transfer_drag(sources, dest, copy);
         }
     }
@@ -4782,8 +4790,8 @@ pub fn render_snapshot_styled(
                                         } else {
                                             (col_w * 0.65).round()
                                         };
-                                        let name_font = (col_w * 0.102).clamp(9.5, 12.5);
-                                        let badge_font = (col_w * 0.080).clamp(8.0, 10.5);
+                                        let name_font = (col_w * 0.102).round().clamp(10.0, 13.0);
+                                        let badge_font = (col_w * 0.080).round().clamp(8.0, 11.0);
                                         let font_id = FontId::new(name_font, FontFamily::Proportional);
                                         let max_text_w = (col_w - 2.0).max(20.0);
                                         let max_lines = if can_expand { 20 } else { 3 };
@@ -4872,8 +4880,8 @@ pub fn render_snapshot_styled(
                                         let is_sel = snap.selection.is_selected(&entry.path);
 
                                         let max_text_w = (item_w - 2.0).max(20.0);
-                                        let name_font = (item_w * 0.096).clamp(9.5, 12.5);
-                                        let sub_font = (name_font * 0.86).clamp(8.5, 10.5);
+                                        let name_font = (item_w * 0.096).round().clamp(10.0, 13.0);
+                                        let sub_font = (name_font * 0.86).round().clamp(9.0, 11.0);
                                         let name_font_id = FontId::new(name_font, FontFamily::Proportional);
                                         let sub_font_id = FontId::new(sub_font, FontFamily::Proportional);
                                         let line_spacing = name_font * 1.15;
@@ -5033,7 +5041,7 @@ pub fn render_snapshot_styled(
                                             painter.text(icon_rect.center(), Align2::CENTER_CENTER, file_icon(t, entry), FontId::monospace(icon_sz * 0.85), icon_color_for(t, entry));
                                         }
 
-                                        let size_font = FontId::proportional((row_h * 0.38).clamp(9.5, 11.5));
+                                        let size_font = FontId::proportional((row_h * 0.38).round().clamp(10.0, 12.0));
                                         let size_text = if entry.is_dir {
                                             format_dir_size_label_from_map(&snap.du_sizes, &entry.path, ui.ctx(), false)
                                         } else {
@@ -5046,7 +5054,7 @@ pub fn render_snapshot_styled(
                                             sw + 8.0
                                         } else { 0.0 };
 
-                                        let name_font = FontId::proportional((row_h * 0.42).clamp(10.5, 13.0));
+                                        let name_font = FontId::proportional((row_h * 0.42).round().clamp(11.0, 13.0));
                                         let name_left = icon_rect.max.x + 6.0;
                                         let avail_name_w = (rect.max.x - size_w - 6.0 - name_left).max(20.0);
                                         let display_name = truncate_to_width(ui, &entry.name, &name_font, avail_name_w);

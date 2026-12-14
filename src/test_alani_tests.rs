@@ -5366,12 +5366,37 @@ mod tests {
         let mut st_texts = Vec::new();
         collect_rendered_text_galleys(&out_settings.shapes, &mut st_texts);
         assert!(
-            st_texts.iter().any(|(t, _)| t.contains("DOSYA SEÇİCİ")),
-            "Layout sekmesinde DOSYA SEÇİCİ ayar bölümü çizilmeli"
+            st_texts.iter().any(|(t, _)| t.contains("PANELS")),
+            "Ana uygulama Layout sekmesinde PANELS bölümü çizilmeli"
         );
         assert!(
-            st_texts.iter().any(|(t, _)| t.contains("bağımsız")),
-            "Layout sekmesinde Dosya Seçici bağımsızlık bilgisi çizilmeli"
+            !st_texts.iter().any(|(t, _)| t.contains("DOSYA SEÇİCİ")),
+            "Ana uygulama Layout sekmesinde Dosya Seçici ayarları gösterilmemeli"
+        );
+
+        let mut fc_settings_st = AppState::new();
+        fc_settings_st.file_chooser = Some(FileChooserState::from_spec(FileChooserSpec::default()));
+        let fc_settings_ctx = egui::Context::default();
+        let fc_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 680.0))),
+            time: Some(1.05),
+            ..Default::default()
+        };
+        let _ = fc_settings_ctx.run(fc_raw.clone(), |ctx| {
+            crate::ui::settings::render(ctx, &theme, &mut fc_settings_st, &mut engine);
+        });
+        let out_fc_settings = fc_settings_ctx.run(fc_raw, |ctx| {
+            crate::ui::settings::render(ctx, &theme, &mut fc_settings_st, &mut engine);
+        });
+        let mut fc_st_texts = Vec::new();
+        collect_rendered_text_galleys(&out_fc_settings.shapes, &mut fc_st_texts);
+        assert!(
+            fc_st_texts.iter().any(|(t, _)| t.contains("DOSYA SEÇİCİ")),
+            "Dosya Seçici modundaki Settings penceresi kendi DOSYA SEÇİCİ bölümünü çizmeli"
+        );
+        assert!(
+            fc_st_texts.iter().any(|(t, _)| t.contains("bağımsız")),
+            "Dosya Seçici Settings penceresi bağımsızlık bilgisini çizmeli"
         );
 
         // Also check chooser sidebar merges standard places even when user has only 1 bookmark
@@ -6696,24 +6721,39 @@ mod tests {
         let loaded_chooser = engine.resolve_chooser_theme("nord");
         assert_eq!(loaded_chooser.components.file_card.radius, Some(19.0));
 
-        // 5. Studio / CSS ayar sekmesi headless render doğrulaması (2 kare: egui::Area sizing + draw)
+        // 5. Ayrı Theme Studio penceresi headless render doğrulaması + ana ayarların ayrık kalması
         let st_ctx = egui::Context::default();
-        st_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tab"), crate::ui::settings::SettingsTab::Studio));
+        let mut studio_win = crate::ui::theme_studio_window::ThemeStudioApp::new_headless();
         let raw_st = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
             ..Default::default()
         };
-        let _ = st_ctx.run(raw_st(), |c| {
-            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
-        });
-        let st_out = st_ctx.run(raw_st(), |c| {
-            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
-        });
+        let _ = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
+        let st_out = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
         let mut st_texts = Vec::new();
         collect_rendered_text_galleys(&st_out.shapes, &mut st_texts);
         assert!(
-            st_texts.iter().any(|(txt, _)| txt.contains("BOOTSTRAP") || txt.contains("STÜDYO")),
-            "Studio sekmesi Bootstrap ve Stüdyo bölümlerini render etmeli"
+            st_texts.iter().any(|(txt, _)| txt.contains("Theme Studio") || txt.contains("BOOTSTRAP")),
+            "Ayrı Theme Studio penceresi Bootstrap ve Studio arayüzünü render etmeli"
+        );
+
+        let app_set_ctx = egui::Context::default();
+        app_set_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tab"), crate::ui::settings::SettingsTab::Appearance));
+        let _ = app_set_ctx.run(raw_st(), |c| {
+            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
+        });
+        let app_out = app_set_ctx.run(raw_st(), |c| {
+            crate::ui::settings::render(c, &styled, &mut st, &mut engine);
+        });
+        let mut app_texts = Vec::new();
+        collect_rendered_text_galleys(&app_out.shapes, &mut app_texts);
+        assert!(
+            app_texts.iter().any(|(txt, _)| txt.contains("Ayrı Pencerede")),
+            "Ana Appearance sekmesi Theme Studio ayrı pencere başlatıcısını göstermeli"
+        );
+        assert!(
+            !app_texts.iter().any(|(txt, _)| txt.contains("Tema Hedefi:")),
+            "Ana Appearance sekmesinde Dosya Seçici Tema Hedefi olmamalı"
         );
 
         match old_ch_aex {
@@ -6880,6 +6920,171 @@ mod tests {
         assert_eq!(crate::ui::icon_color_for_entry(&th, &dir_entry), th.colors.tag_color_by_name("purple"));
         crate::backend::file_tags::set_color_tag(&tagged_str, None);
         assert_eq!(crate::ui::icon_color_for_entry(&th, &dir_entry), th.colors.accent());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_101_portal_clipboard_keepboth_subfolder_compress_and_zip_filter() {
+        use crate::state::AppState;
+        let tmp_dir = std::env::temp_dir().join(format!("ae_t101_{}", std::process::id()));
+        let src_dir = tmp_dir.join("src");
+        let dst_dir = tmp_dir.join("dst");
+        let nested_dir = src_dir.join("Proj.v1");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let utf8_file = src_dir.join("örnek_şçığü_ödev.txt");
+        std::fs::write(&utf8_file, b"merhaba alx").unwrap();
+        std::fs::write(nested_dir.join("alt.txt"), b"alt icerik").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&utf8_file, nested_dir.join("kisayol_link"));
+        }
+
+        // Sahte/normal bir ZIP (Downloads içi tema olmayan zip sahte pozitif vermemeli)
+        let fake_zip = src_dir.join("normal_belge.zip");
+        let real_aex_zip = src_dir.join("gercek_tema.zip");
+        let py_status = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile\n\
+                 with zipfile.ZipFile(sys.argv[1], 'w') as z: z.writestr('notlar/readme.txt', 'normal zip')\n\
+                 with zipfile.ZipFile(sys.argv[2], 'w') as z: z.writestr('my-theme/theme.aex', '[meta]\\nname = \"Test\"\\n')\n",
+                &fake_zip.to_string_lossy(),
+                &real_aex_zip.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(py_status.success(), "Test ZIP oluşturma başarısız oldu");
+        assert!(
+            !crate::theme::zip_looks_like_theme_bundle(&fake_zip),
+            "Tema dosyası (.aex / manifest) içermeyen sıradan zip tema paketi sanılmamalı"
+        );
+        assert!(
+            crate::theme::zip_looks_like_theme_bundle(&real_aex_zip),
+            "İçinde .aex bulunan zip tema paketi olarak tanınmalı"
+        );
+
+        // 1. Sağ tık menüsünde klasör ve arşivler için Arşivle / Çıkart seçenekleri üst seviyede görünmeli
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active.clone();
+        let (tx, _rx) = std::sync::mpsc::channel::<crate::app::BackendMsg>();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut st = AppState::new();
+        st.nav.current_path = src_dir.to_string_lossy().to_string();
+        let dir_entry = crate::backend::fs_ops::FileEntry {
+            name: "Proj.v1".into(),
+            path: nested_dir.to_string_lossy().to_string(),
+            is_dir: true,
+            ..Default::default()
+        };
+        let zip_entry = crate::backend::fs_ops::FileEntry {
+            name: "normal_belge.zip".into(),
+            path: fake_zip.to_string_lossy().to_string(),
+            is_dir: false,
+            ..Default::default()
+        };
+        st.dir.entries = std::sync::Arc::new(vec![dir_entry.clone(), zip_entry.clone()]);
+        st.selection.clear();
+        st.selection.selected.insert(dir_entry.path.clone());
+        st.panels.context_menu = Some(crate::state::ContextMenuState {
+            x: 80.0,
+            y: 80.0,
+            target: Some(dir_entry.clone()),
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |c| {
+            crate::ui::context_menu::render(c, &theme, &mut st, &tx, &rt);
+        });
+        let out_dir_menu = ctx.run(raw.clone(), |c| {
+            crate::ui::context_menu::render(c, &theme, &mut st, &tx, &rt);
+        });
+        let mut dir_menu_texts = Vec::new();
+        collect_rendered_text_galleys(&out_dir_menu.shapes, &mut dir_menu_texts);
+        assert!(
+            dir_menu_texts.iter().any(|(t, _)| t.contains("Arşivle")),
+            "Klasör sağ tık menüsünde doğrudan Arşivle / Sıkıştır seçeneği görünmeli"
+        );
+
+        st.selection.clear();
+        st.selection.selected.insert(zip_entry.path.clone());
+        st.panels.context_menu = Some(crate::state::ContextMenuState {
+            x: 80.0,
+            y: 80.0,
+            target: Some(zip_entry.clone()),
+        });
+        let zip_ctx = egui::Context::default();
+        let _ = zip_ctx.run(raw.clone(), |c| {
+            crate::ui::context_menu::render(c, &theme, &mut st, &tx, &rt);
+        });
+        let out_zip_menu = zip_ctx.run(raw, |c| {
+            crate::ui::context_menu::render(c, &theme, &mut st, &tx, &rt);
+        });
+        let mut zip_menu_texts = Vec::new();
+        collect_rendered_text_galleys(&out_zip_menu.shapes, &mut zip_menu_texts);
+        assert!(
+            zip_menu_texts.iter().any(|(t, _)| t.contains("Buraya Çıkart") || t.contains("Klasöre Çıkart")),
+            "ZIP dosyası sağ tık menüsünde Çıkart seçenekleri görünmeli"
+        );
+        assert!(
+            zip_menu_texts.iter().any(|(t, _)| t.contains("Arşivle")),
+            "Arşiv dosyası sağ tık menüsünde de Arşivle / Sıkıştır seçeneği görünmeli"
+        );
+
+        // 2. Süreçler arası pano + KeepBoth (.zip üzerine extract tetiklemeden kopyalamalı) + noktalı klasör + alt klasör
+        let _ = crate::backend::clipboard::clipboard_copy(vec![utf8_file.to_string_lossy().to_string()]);
+        assert!(crate::backend::clipboard::clipboard_has_items_cached());
+        let fresh_clip = crate::backend::clipboard::clipboard_get_fresh();
+        assert_eq!(fresh_clip.unwrap().paths, vec![utf8_file.to_string_lossy().to_string()]);
+
+        // Hedefe önceden aynı isimde kopyaları koy -> çakışma oluştur
+        let dst_zip = dst_dir.join("normal_belge.zip");
+        std::fs::copy(&fake_zip, &dst_zip).unwrap();
+        let dst_nested = dst_dir.join("Proj.v1");
+        std::fs::create_dir_all(&dst_nested).unwrap();
+
+        let mut xfer_st = AppState::new();
+        let srcs = vec![
+            fake_zip.to_string_lossy().to_string(),
+            nested_dir.to_string_lossy().to_string(),
+        ];
+        xfer_st.start_transfer_ex(
+            srcs,
+            dst_dir.to_string_lossy().to_string(),
+            true,
+            true,
+        );
+        // Çakışma çözümlerini Her İkisini Koru (KeepBoth) olarak uygula
+        while xfer_st.conflict_dialog.is_some() {
+            xfer_st.resolve_current_conflict(crate::state::ConflictChoice::KeepBoth);
+        }
+        assert!(
+            dst_dir.join("normal_belge (2).zip").exists(),
+            "ZIP kopyalarken 'Her İkisini Koru' arşiv çıkarmamalı, normal_belge (2).zip oluşturmalı"
+        );
+        assert!(
+            dst_dir.join("Proj.v1 (2)").join("alt.txt").exists(),
+            "Noktalı klasör 'Her İkisini Koru' ile Proj.v1 (2)/alt.txt olarak alt öğeleriyle kopyalanmalı"
+        );
+
+        // 3. Keskin yazı ölçekleme tam piksel boyutlar üretmeli
+        let mut perf = crate::state::PerfSettings::default();
+        perf.crisp_fonts = true;
+        perf.font_scale = 1.13;
+        let crisp_theme = perf.apply_scales_to_theme(&theme);
+        assert_eq!(crisp_theme.typography.size_sm.fract(), 0.0);
+        assert_eq!(crisp_theme.typography.size_base.fract(), 0.0);
+
+        // 4. Mount helper & script yolu mevcut olmalı
+        assert!(std::path::Path::new(crate::backend::mounts::setup_storage_script_path()).exists());
+        crate::backend::mounts::reset_mount_fallback_state();
+        let _ = crate::backend::mounts::storage_polkit_installed();
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

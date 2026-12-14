@@ -173,6 +173,7 @@ pub fn render_bottom_bar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                 let te = ui.add_sized(
                     Vec2::new(input_w, 26.0),
                     egui::TextEdit::singleline(&mut new_filename)
+                        .id(Id::new("fc_filename_edit"))
                         .hint_text(if fc_snapshot.spec.mode == FileChooserMode::SaveFile {
                             "Kaydedilecek dosya adını girin…"
                         } else if fc_snapshot.spec.directory {
@@ -182,6 +183,14 @@ pub fn render_bottom_bar(ctx: &Context, t: &AexTheme, state: &mut AppState) {
                         })
                         .font(FontId::new(t.typography.size_sm, FontFamily::Proportional)),
                 );
+                // Dosya listesine tıklanınca alt isim kutusunun odağını bırak ki Ctrl+C / Ctrl+V çalışsın
+                if te.has_focus() && ui.ctx().input(|i| i.pointer.any_pressed()) {
+                    if let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                        if !te.rect.expand(4.0).contains(p) {
+                            te.surrender_focus();
+                        }
+                    }
+                }
                 if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     confirm_clicked = true;
                 }

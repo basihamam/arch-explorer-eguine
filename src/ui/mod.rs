@@ -23,6 +23,7 @@ pub mod open_with;
 pub mod terminal_panel;
 pub mod theme_assets;
 pub mod file_chooser;
+pub mod theme_studio_window;
 
 use crate::theme::types::{AexTheme, IconStyle};
 use crate::backend::fs_ops::FileEntry;

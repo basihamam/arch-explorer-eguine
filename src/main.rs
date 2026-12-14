@@ -90,6 +90,43 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // ── Ayrı Pencere Theme Studio (--theme-studio) ──────────────────
+    if args.iter().any(|a| a == "--theme-studio") {
+        env_logger::Builder::from_default_env()
+            .filter_level(log::LevelFilter::Info)
+            .filter_module("wgpu_core", log::LevelFilter::Warn)
+            .filter_module("wgpu_hal", log::LevelFilter::Error)
+            .filter_module("egui_wgpu", log::LevelFilter::Error)
+            .filter_module("naga", log::LevelFilter::Warn)
+            .init();
+        let studio_opts = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("Arch Explorer — Theme Studio")
+                .with_inner_size([1080.0, 740.0])
+                .with_min_inner_size([760.0, 520.0])
+                .with_transparent(false)
+                .with_decorations(true)
+                .with_app_id("arch-explorer-studio"),
+            renderer: eframe::Renderer::Wgpu,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                present_mode: if std::env::var("ARCH_EXPLORER_VSYNC").as_deref() == Ok("1") {
+                    eframe::wgpu::PresentMode::AutoVsync
+                } else {
+                    eframe::wgpu::PresentMode::AutoNoVsync
+                },
+                desired_maximum_frame_latency: Some(1),
+                ..Default::default()
+            },
+            persist_window: true,
+            ..Default::default()
+        };
+        return eframe::run_native(
+            "Arch Explorer — Theme Studio",
+            studio_opts,
+            Box::new(|cc| Ok(Box::new(ui::theme_studio_window::ThemeStudioApp::new(cc)))),
+        );
+    }
+
     // ── Native Wayland / Patched Winit DnD Desteği ───────────────────
     // winit 0.30'a smithay-client-toolkit (SCTK) wl_data_device entegrasyonu yamalandı.
     // Artık XWayland zorlamasına gerek kalmadan hem yerel Wayland compositöründe (Hyprland vb.)
@@ -106,13 +143,14 @@ fn main() -> eframe::Result<()> {
 
     let chooser_spec = crate::portal::parse_file_chooser_cli(&args);
 
-    // Nemo tarzı tek süreç (daemon) mimarisi:
-    // Varsayılan olarak mevcut süreç varsa aynı süreç altında yeni bir Wayland penceresi (veya sekme) açılır.
-    // RAM kullanımı katlanmaz (+200MB yerine sadece ~15MB Wayland tamponu).
-    // Bağımsız ayrı süreç istenirse '--standalone' veya '--file-chooser' parametresi verilebilir.
-    let standalone = chooser_spec.is_some()
-        || args.iter().any(|a| a == "--standalone" || a == "--new-instance");
+    // Her pencere kendi bağımsız Wayland sürecinde açılır:
+    // Böylece bir workspace'teki Arch Explorer kapatıldığında diğer workspace'teki pencere
+    // kesinlikle kapanan pencerenin konumuna/workspace'ine ışınlanmaz.
+    // Mevcut pencerede yeni sekme açmak için '--new-tab' bayrağı IPC ile yönlendirilir.
     let force_new_tab = args.iter().any(|a| a == "--new-tab");
+    let standalone = chooser_spec.is_some()
+        || !force_new_tab
+        || args.iter().any(|a| a == "--standalone" || a == "--new-instance");
     let has_explicit_path = args.iter().skip(1).any(|a| !a.starts_with("--"));
     let target_path = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned().map(|raw| {
         crate::portal::file_uri_to_local_path(&raw).unwrap_or(raw)
@@ -123,7 +161,7 @@ fn main() -> eframe::Result<()> {
     });
 
     let forward_target = if has_explicit_path { target_path.as_str() } else { "__NO_PATH__" };
-    if !standalone && try_forward_to_existing_instance(forward_target, !force_new_tab) {
+    if !standalone && force_new_tab && try_forward_to_existing_instance(forward_target, false) {
         return Ok(());
     }
 

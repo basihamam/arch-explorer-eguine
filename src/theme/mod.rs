@@ -253,6 +253,10 @@ pub fn load_theme_with_watches(name: &str) -> Option<(AexTheme, Vec<(PathBuf, Op
     }
 
     if found_external {
+        if let Some(ov_path) = theme_override_path(clean_id) {
+            let ov_mt = ov_path.metadata().ok().and_then(|m| m.modified().ok());
+            watches.push((ov_path, ov_mt));
+        }
         apply_ui_overrides(&mut theme, clean_id, latest_pack_mtime);
         Some((theme, watches))
     } else {
@@ -622,9 +626,9 @@ impl ThemeEngine {
         log::info!("Tema değiştirildi: {}", id);
     }
 
-    /// Hot-reload: .aex / .scss / .lua dosyaları değiştiyse canlı yeniden yükle (eww daemon benzeri)
+    /// Hot-reload: .aex / .scss / .lua / override dosyaları değiştiyse canlı yeniden yükle (eww daemon benzeri)
     pub fn tick_hot_reload(&mut self, ctx: &egui::Context) {
-        if self.watch_files.is_empty() || self.last_check.elapsed().as_secs_f32() < 1.5 {
+        if self.watch_files.is_empty() || self.last_check.elapsed().as_secs_f32() < 0.35 {
             return;
         }
         self.last_check = std::time::Instant::now();
@@ -1644,6 +1648,39 @@ pub fn default_bundle_export_path(theme_id: &str) -> PathBuf {
     exp.join(format!("{}.aexpack", slug))
 }
 
+pub(crate) fn zip_looks_like_theme_bundle(path: &Path) -> bool {
+    let p_str = path.to_string_lossy().to_string();
+    let list_out = std::process::Command::new("unzip")
+        .args(["-Z", "-1", &p_str])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            std::process::Command::new("bsdtar")
+                .args(["-tf", &p_str])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        });
+    let Some(out) = list_out else {
+        return false;
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut has_manifest = false;
+    let mut has_aex = false;
+    for line in txt.lines() {
+        let lower = line.trim().to_lowercase();
+        if lower.ends_with(".aex") {
+            has_aex = true;
+            break;
+        }
+        if lower == "manifest.json" || lower.ends_with("/manifest.json") {
+            has_manifest = true;
+        }
+    }
+    has_aex || has_manifest
+}
+
 pub fn discover_importable_bundles() -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut dirs_to_scan = Vec::new();
@@ -1669,8 +1706,14 @@ pub fn discover_importable_bundles() -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if lower.ends_with(".aexpack") || lower.ends_with(".zip") {
+            if lower.ends_with(".aexpack") {
                 found.push(p);
+            } else if lower.ends_with(".zip") {
+                // Rastgele Downloads .zip dosyalarını tema paketi sanma; yalnızca içinde .aex / manifest bulunanları kabul et!
+                let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
+                if sz > 0 && sz <= 150 * 1024 * 1024 && zip_looks_like_theme_bundle(&p) {
+                    found.push(p);
+                }
             }
         }
     }

@@ -290,6 +290,11 @@ pub fn render(
                                                 target: Some(entry.clone()),
                                             });
                                         }
+                                        let is_pointer_over = ui.ctx().pointer_interact_pos()
+                                            .or_else(|| ui.ctx().pointer_hover_pos())
+                                            .map(|p| rect.contains(p))
+                                            .unwrap_or(false);
+                                        super::file_grid::handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
                                         ui.add_space(2.0);
                                     }
                                 });

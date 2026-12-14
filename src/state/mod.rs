@@ -515,6 +515,9 @@ pub struct PerfSettings {
     /// Dosya Seçici için gizli dosyaları göster durumu (ana pencereden bağımsız)
     #[serde(default)]
     pub chooser_show_hidden: bool,
+    /// Tam piksel yazı netleştirme (bulanıklığı önlemek için feathering kapalı & tam piksel boyutlar)
+    #[serde(default = "default_true")]
+    pub crisp_fonts: bool,
 }
 
 impl Default for PerfSettings {
@@ -546,6 +549,7 @@ impl Default for PerfSettings {
             chooser_sticky_list_headers: true,
             chooser_media_grid_style: default_chooser_media_grid(),
             chooser_show_hidden: false,
+            crisp_fonts: true,
         }
     }
 }
@@ -629,6 +633,14 @@ impl PerfSettings {
             out.typography.size_lg   = (out.typography.size_lg * fs).clamp(12.0, 26.0);
             out.typography.size_xl   = (out.typography.size_xl * fs).clamp(14.0, 32.0);
             out.typography.size_2xl  = (out.typography.size_2xl * fs).clamp(16.0, 38.0);
+        }
+        if self.crisp_fonts {
+            out.typography.size_xs   = out.typography.size_xs.round();
+            out.typography.size_sm   = out.typography.size_sm.round();
+            out.typography.size_base = out.typography.size_base.round();
+            out.typography.size_lg   = out.typography.size_lg.round();
+            out.typography.size_xl   = out.typography.size_xl.round();
+            out.typography.size_2xl  = out.typography.size_2xl.round();
         }
         if (is - 1.0).abs() > 0.005 {
             out.icons.size_sm = (out.icons.size_sm * is).clamp(10.0, 24.0);
@@ -2544,6 +2556,7 @@ pub struct ConflictItem {
     pub dest_size: u64,
     pub src_modified: String,
     pub dest_modified: String,
+    pub extract_archive_on_resolve: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -4158,8 +4171,9 @@ impl AppState {
             let dst = format!("{}/{}", dest_dir.trim_end_matches('/'), fname);
             let dst_path = std::path::Path::new(&dst);
 
-            if dst_path.starts_with(src) && src != &dst {
-                // Klasörü kendi alt klasörüne taşımayı/kopyalamayı engelle
+            if dst_path.starts_with(src_path) && src != &dst {
+                // Klasörü kendi alt klasörüne taşımayı engelle; kullanıcıya net mesaj ver
+                self.notify.warning("Bir klasör kendi alt klasörüne aktarılamaz".to_string());
                 continue;
             }
 
@@ -4187,6 +4201,7 @@ impl AppState {
                     dest_size: dst_sz,
                     src_modified: src_mod,
                     dest_modified: dst_mod,
+                    extract_archive_on_resolve: false,
                 });
             } else {
                 direct_sources.push(src.clone());
@@ -4251,10 +4266,7 @@ impl AppState {
                     diag.policy_file.unwrap_or(choice)
                 };
 
-                let ext = std::path::Path::new(&item.src_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                let is_archive = matches!(ext.as_str(), "zip"|"tar"|"gz"|"tgz"|"bz2"|"xz"|"zst"|"7z"|"rar");
-
-                if is_archive && ch != ConflictChoice::Skip {
+                if item.extract_archive_on_resolve && ch != ConflictChoice::Skip {
                     let out_dir = if ch == ConflictChoice::KeepBoth {
                         let parent = std::path::Path::new(&item.dest_path).parent().unwrap_or_else(|| std::path::Path::new("/"));
                         let name = std::path::Path::new(&item.dest_path).file_name().and_then(|n| n.to_str()).unwrap_or("folder");
@@ -4273,8 +4285,12 @@ impl AppState {
                             _ => std::process::Command::new("7z").args(["x", &src_c, &format!("-o{}", out_dir), "-y"]).status(),
                         };
                     });
-                } else if let Ok(Some(action)) = execute_transfer_item(&item.src_path, &item.dest_path, item.is_copy, ch) {
-                    diag.completed_undo_actions.push(action);
+                } else {
+                    match execute_transfer_item(&item.src_path, &item.dest_path, item.is_copy, ch) {
+                        Ok(Some(action)) => diag.completed_undo_actions.push(action),
+                        Ok(None) => {}
+                        Err(err) => self.notify.error(format!("Aktarım hatası: {}", err)),
+                    }
                 }
             }
 
@@ -4304,10 +4320,8 @@ impl AppState {
             }
         } else {
             let item = diag.queue[diag.current_idx].clone();
-            let ext = std::path::Path::new(&item.src_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            let is_archive = matches!(ext.as_str(), "zip"|"tar"|"gz"|"tgz"|"bz2"|"xz"|"zst"|"7z"|"rar");
 
-            if is_archive && choice != ConflictChoice::Skip {
+            if item.extract_archive_on_resolve && choice != ConflictChoice::Skip {
                 let out_dir = if choice == ConflictChoice::KeepBoth {
                     let parent = std::path::Path::new(&item.dest_path).parent().unwrap_or_else(|| std::path::Path::new("/"));
                     let name = std::path::Path::new(&item.dest_path).file_name().and_then(|n| n.to_str()).unwrap_or("folder");
@@ -4326,8 +4340,12 @@ impl AppState {
                         _ => std::process::Command::new("7z").args(["x", &src_c, &format!("-o{}", out_dir), "-y"]).status(),
                     };
                 });
-            } else if let Ok(Some(action)) = execute_transfer_item(&item.src_path, &item.dest_path, item.is_copy, choice) {
-                diag.completed_undo_actions.push(action);
+            } else {
+                match execute_transfer_item(&item.src_path, &item.dest_path, item.is_copy, choice) {
+                    Ok(Some(action)) => diag.completed_undo_actions.push(action),
+                    Ok(None) => {}
+                    Err(err) => self.notify.error(format!("Aktarım hatası: {}", err)),
+                }
             }
             diag.current_idx += 1;
 
@@ -4409,6 +4427,7 @@ fn collect_dir_conflicts_recursive(
                     dest_size: dst_sz,
                     src_modified: src_mod,
                     dest_modified: dst_mod,
+                    extract_archive_on_resolve: false,
                 });
             }
         } else {
