@@ -238,7 +238,7 @@ pub fn render(
                                         let is_sel = state.selection.is_selected(&entry.path);
                                         let is_renaming = state.rename_target.as_deref() == Some(&entry.path);
                                         let row_w = ui.available_width().max(120.0);
-                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click_and_drag());
                                         if ui.is_rect_visible(rect) {
                                             draw_column_row(ui, t, entry, rect, is_sel, resp.hovered(), !is_renaming, is_renaming);
                                         }
@@ -290,8 +290,14 @@ pub fn render(
                                                 target: Some(entry.clone()),
                                             });
                                         }
+                                        let press_orig = ui.ctx().input(|i| i.pointer.press_origin());
+                                        let drag_orig = press_orig.map_or(false, |p| rect.contains(p));
+                                        if super::file_grid::should_begin_item_drag(ui, state, &resp, drag_orig, is_renaming) {
+                                            super::file_grid::begin_item_drag(ui, t, state, entry, None);
+                                        }
                                         let is_pointer_over = ui.ctx().pointer_interact_pos()
                                             .or_else(|| ui.ctx().pointer_hover_pos())
+                                            .or_else(|| ui.ctx().pointer_latest_pos())
                                             .map(|p| rect.contains(p))
                                             .unwrap_or(false);
                                         super::file_grid::handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);

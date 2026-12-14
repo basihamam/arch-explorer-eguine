@@ -2089,6 +2089,7 @@ impl eframe::App for ArchExplorer {
                 }
             } else {
                 crate::state::record_window_closed(&self.state);
+                crate::backend::clipboard::handoff_clipboard_before_exit();
             }
         }
 
@@ -2238,15 +2239,19 @@ impl eframe::App for ArchExplorer {
         // 6. Klavye kısayolları
         self.handle_shortcuts(ctx);
 
-        // Drag cleanup: Native Wayland DnD (hovered_files) sırasında pointer grab winit tarafından bırakılır;
-        // bu durumda drag'i erken iptal etme ki alt klasör drop hedefi korunabilsin!
+        // Drag cleanup: Pencere dışına çıkıldığında (raw.hovered_files boşaldığında) dahili drag durumunu ve
+        // geçici alt-klasör hedeflerini temizle ki başka pencereye bırakılan sürükleme burada hayalet bırakma tetiklemesin.
         if self.state.drag.dragging {
             let is_mouse_down = ctx.input(|i| i.pointer.primary_down() || i.pointer.button_down(egui::PointerButton::Primary) || i.pointer.any_down());
             let any_released = ctx.input(|i| i.pointer.any_released());
             let has_native_dnd = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty())
-                || self.state.drag.last_drag_time.map_or(false, |t| t.elapsed().as_millis() < 450);
+                || self.state.drag.last_drag_time.map_or(false, |t| t.elapsed().as_millis() < 140);
             if !is_mouse_down && !any_released && !has_native_dnd {
                 self.state.drag.cancel();
+                self.state.drag.last_drag_target_dir = None;
+                ctx.data_mut(|d| {
+                    d.remove_temp::<(String, i64)>(egui::Id::new("hovered_folder_path_for_drop"));
+                });
             }
         }
 
@@ -3896,13 +3901,27 @@ impl ArchExplorer {
             };
 
             let is_internal_drag = state.drag.dragging || is_from_self;
+            let internal_drop_recent = ctx.data_mut(|d| {
+                d.remove_temp::<i64>(egui::Id::new("internal_drop_handled_ms"))
+                    .map_or(false, |ts_ms| (0..1500).contains(&(chrono::Utc::now().timestamp_millis() - ts_ms)))
+            });
+            if is_from_self && internal_drop_recent {
+                state.drag.cancel();
+                state.drag.last_drag_sources.clear();
+                state.drag.last_drag_target_dir = None;
+                state.drag.last_drag_time = None;
+                ctx.data_mut(|d| {
+                    d.remove_temp::<(String, i64)>(egui::Id::new("hovered_folder_path_for_drop"));
+                });
+                return;
+            }
 
             // Target directory calculation (include last hovered subfolder during Wayland OS DnD)
             let hovered_subfolder_drop = ctx.data_mut(|d| {
                 d.remove_temp::<(String, i64)>(egui::Id::new("hovered_folder_path_for_drop"))
                     .and_then(|(p, ts_ms)| {
                         let age_ms = chrono::Utc::now().timestamp_millis() - ts_ms;
-                        if (0..600).contains(&age_ms) { Some(p) } else { None }
+                        if (0..1200).contains(&age_ms) { Some(p) } else { None }
                     })
             });
             let explicit_target_dir = state

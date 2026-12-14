@@ -463,6 +463,7 @@ impl<T: 'static> EventLoop<T> {
         // Handle non-synthetic events.
         self.with_state(|state| {
             state.process_outgoing_drag_requests();
+            state.process_outgoing_clipboard_requests();
             buffer_sink.append(&mut state.events_sink);
         });
         for event in buffer_sink.drain() {

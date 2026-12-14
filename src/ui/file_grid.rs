@@ -1366,6 +1366,7 @@ fn masonry_grid_item(
 
     let is_pointer_over = ui.ctx().pointer_interact_pos()
         .or_else(|| ui.ctx().pointer_hover_pos())
+        .or_else(|| ui.ctx().pointer_latest_pos())
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
     handle_folder_drop_target(ui, t, state, entry, rect, s.radius_md, is_pointer_over);
@@ -1798,6 +1799,7 @@ fn grid_item(
 
     let is_pointer_over = ui.ctx().pointer_interact_pos()
         .or_else(|| ui.ctx().pointer_hover_pos())
+        .or_else(|| ui.ctx().pointer_latest_pos())
         .map(|p| hit_area.contains(p) || rect.contains(p))
         .unwrap_or(false);
     handle_folder_drop_target(ui, t, state, entry, rect, s.radius_md, is_pointer_over);
@@ -2337,6 +2339,7 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 let is_pointer_over = !under_sticky_header
                     && ui.ctx().pointer_interact_pos()
                         .or_else(|| ui.ctx().pointer_hover_pos())
+                        .or_else(|| ui.ctx().pointer_latest_pos())
                         .map(|p| drop_hit.contains(p) && p.y > head_rect.bottom())
                         .unwrap_or(false);
                 handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
@@ -3064,6 +3067,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         // Drop target for folders
                         let is_pointer_over = ui.ctx().pointer_interact_pos()
                             .or_else(|| ui.ctx().pointer_hover_pos())
+                            .or_else(|| ui.ctx().pointer_latest_pos())
                             .map(|p| rect.contains(p))
                             .unwrap_or(false);
                         handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
@@ -3116,15 +3120,16 @@ fn drag_distance_passes(origin: Pos2, cur: Pos2, search_active: bool) -> bool {
     (cur - origin).length() >= min_dist
 }
 
-fn should_begin_item_drag(
+pub(crate) fn should_begin_item_drag(
     ui: &Ui,
     state: &AppState,
     resp: &Response,
     drag_originated_on_item: bool,
     is_renaming: bool,
 ) -> bool {
+    let actively_dragging = resp.drag_started() || (resp.dragged() && !state.drag.dragging);
     if state.file_chooser.is_some()
-        || !resp.drag_started()
+        || !actively_dragging
         || !drag_originated_on_item
         || is_renaming
         || state.is_rubber_banding
@@ -3144,7 +3149,7 @@ fn should_begin_item_drag(
     })
 }
 
-fn begin_item_drag(ui: &Ui, t: &AexTheme, state: &mut AppState, entry: &FileEntry, idx_opt: Option<usize>) {
+pub(crate) fn begin_item_drag(ui: &Ui, t: &AexTheme, state: &mut AppState, entry: &FileEntry, idx_opt: Option<usize>) {
     let selected = if let Some(idx) = idx_opt {
         state.selection.is_selected_at(&entry.path, idx)
     } else {
@@ -3212,6 +3217,11 @@ pub(crate) fn handle_folder_drop_target(
         let sources = state.drag.sources.clone();
         let copy = state.drag.copy_mode;
         state.drag.cancel();
+        state.drag.last_drag_target_dir = None;
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<(String, i64)>(Id::new("hovered_folder_path_for_drop"));
+            d.insert_temp(Id::new("internal_drop_handled_ms"), chrono::Utc::now().timestamp_millis());
+        });
         if !sources.is_empty() && !sources.contains(&dest) {
             state.start_transfer_drag(sources, dest, copy);
         }

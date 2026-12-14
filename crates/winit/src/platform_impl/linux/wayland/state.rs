@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ahash::AHashMap;
@@ -25,7 +25,7 @@ use sctk::subcompositor::SubcompositorState;
 
 use sctk::data_device_manager::data_device::DataDeviceHandler;
 use sctk::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
-use sctk::data_device_manager::data_source::{DataSourceHandler, DragSource};
+use sctk::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler, DragSource};
 use sctk::data_device_manager::{DataDeviceManagerState, WritePipe};
 use sctk::reexports::client::protocol::wl_data_device::WlDataDevice;
 use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -133,6 +133,9 @@ pub struct WinitState {
     /// Outgoing drag sources active on Wayland.
     pub outgoing_drag_sources: Vec<(DragSource, Vec<String>, Option<WlSurface>, Option<SlotPool>)>,
 
+    /// Active clipboard copy/cut source owned by this Wayland window.
+    pub outgoing_clipboard_source: Option<ActiveClipboardSource>,
+
     /// Loop handle to re-register event sources, such as keyboard repeat.
     pub loop_handle: LoopHandle<'static, Self>,
 
@@ -146,14 +149,92 @@ pub struct DragRequest {
     pub preview: Option<(u32, u32, Vec<u8>)>,
 }
 
+pub struct ClipboardRequest {
+    pub paths: Vec<String>,
+    pub is_cut: bool,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+pub struct ActiveClipboardSource {
+    pub source: CopyPasteSource,
+    pub paths: Vec<String>,
+    pub is_cut: bool,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
 pub static OUTGOING_DRAG_REQUEST: Mutex<Option<DragRequest>> = Mutex::new(None);
+pub static OUTGOING_CLIPBOARD_REQUEST: Mutex<Option<ClipboardRequest>> = Mutex::new(None);
 pub static GLOBAL_AWAKENER: Mutex<Option<calloop::ping::Ping>> = Mutex::new(None);
+pub static HAS_ACTIVE_CLIPBOARD: AtomicBool = AtomicBool::new(false);
 
 pub fn request_wayland_drag(paths: Vec<String>, preview: Option<(u32, u32, Vec<u8>)>) {
     *OUTGOING_DRAG_REQUEST.lock().unwrap() = Some(DragRequest { paths, preview });
     if let Some(ref aw) = *GLOBAL_AWAKENER.lock().unwrap() {
         aw.ping();
     }
+}
+
+pub fn request_wayland_clipboard(paths: Vec<String>, is_cut: bool, png_bytes: Option<Vec<u8>>) {
+    *OUTGOING_CLIPBOARD_REQUEST.lock().unwrap() = Some(ClipboardRequest { paths, is_cut, png_bytes });
+    if let Some(ref aw) = *GLOBAL_AWAKENER.lock().unwrap() {
+        aw.ping();
+    }
+}
+
+pub fn is_wayland_event_loop_active() -> bool {
+    GLOBAL_AWAKENER.lock().unwrap().is_some()
+}
+
+pub fn has_active_clipboard_selection() -> bool {
+    HAS_ACTIVE_CLIPBOARD.load(Ordering::Relaxed)
+}
+
+fn encode_file_uri(p: &str) -> String {
+    let clean = p.replace('\\', "/");
+    let parts: Vec<String> = clean
+        .split('/')
+        .map(|seg| {
+            let mut enc = String::new();
+            for b in seg.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                    enc.push(b as char);
+                } else {
+                    enc.push_str(&format!("%{:02X}", b));
+                }
+            }
+            enc
+        })
+        .collect();
+    format!("file://{}", parts.join("/"))
+}
+
+fn write_file_payload(
+    fd: WritePipe,
+    mime: &str,
+    paths: &[String],
+    is_cut: bool,
+    png_bytes: Option<&[u8]>,
+) {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::IntoRawFd;
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+    if mime == "text/uri-list" {
+        let uris: Vec<String> = paths.iter().map(|p| format!("{}\r\n", encode_file_uri(p))).collect();
+        let _ = file.write_all(uris.concat().as_bytes());
+    } else if mime == "x-special/gnome-copied-files" {
+        let uris: Vec<String> = paths.iter().map(|p| encode_file_uri(p)).collect();
+        let action = if is_cut { "cut" } else { "copy" };
+        let body = format!("{}\n{}\n", action, uris.join("\n"));
+        let _ = file.write_all(body.as_bytes());
+    } else if mime == "image/png" {
+        if let Some(bytes) = png_bytes {
+            let _ = file.write_all(bytes);
+        }
+    } else {
+        let _ = file.write_all(paths.join("\n").as_bytes());
+    }
+    let _ = file.flush();
 }
 
 impl WinitState {
@@ -217,6 +298,7 @@ impl WinitState {
             awakener: None,
             queue_handle: queue_handle.clone(),
             outgoing_drag_sources: Vec::new(),
+            outgoing_clipboard_source: None,
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
 
@@ -521,35 +603,13 @@ impl DataSourceHandler for WinitState {
         fd: WritePipe,
     ) {
         if let Some((_, paths, _, _)) = self.outgoing_drag_sources.iter().find(|item| item.0.inner() == source) {
-            use std::io::Write;
-            use std::os::fd::FromRawFd;
-            use std::os::fd::IntoRawFd;
-            let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
-            if mime == "text/uri-list" {
-                let uris: Vec<String> = paths.iter().map(|p| {
-                    let clean = p.replace('\\', "/");
-                    let parts: Vec<String> = clean.split('/').map(|seg| {
-                        let mut enc = String::new();
-                        for b in seg.bytes() {
-                            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' || b == b'/' {
-                                enc.push(b as char);
-                            } else {
-                                enc.push_str(&format!("%{:02X}", b));
-                            }
-                        }
-                        enc
-                    }).collect();
-                    format!("file://{}\r\n", parts.join("/"))
-                }).collect();
-                let _ = file.write_all(uris.concat().as_bytes());
-            } else if mime == "x-special/gnome-copied-files" {
-                let uris: Vec<String> = paths.iter().map(|p| format!("file://{}", p)).collect();
-                let body = format!("copy\n{}", uris.join("\n"));
-                let _ = file.write_all(body.as_bytes());
-            } else {
-                let _ = file.write_all(paths.join("\n").as_bytes());
+            write_file_payload(fd, &mime, paths, false, None);
+            return;
+        }
+        if let Some(ref clip) = self.outgoing_clipboard_source {
+            if clip.source.inner() == source {
+                write_file_payload(fd, &mime, &clip.paths, clip.is_cut, clip.png_bytes.as_deref());
             }
-            let _ = file.flush();
         }
     }
 
@@ -559,8 +619,15 @@ impl DataSourceHandler for WinitState {
         _qh: &QueueHandle<Self>,
         source: &WlDataSource,
     ) {
-        self.outgoing_drag_sources.retain(|item| item.0.inner() != source);
-        self.notify_drag_ended();
+        let was_drag = self.outgoing_drag_sources.iter().any(|item| item.0.inner() == source);
+        if was_drag {
+            self.outgoing_drag_sources.retain(|item| item.0.inner() != source);
+            self.notify_drag_ended();
+        }
+        if self.outgoing_clipboard_source.as_ref().map(|c| c.source.inner() == source).unwrap_or(false) {
+            self.outgoing_clipboard_source = None;
+            HAS_ACTIVE_CLIPBOARD.store(false, Ordering::Relaxed);
+        }
     }
 
     fn dnd_dropped(
@@ -736,6 +803,74 @@ impl WinitState {
 
         self.outgoing_drag_sources.push((drag_source, paths, icon_surf_opt, pool_opt));
     }
+
+    pub fn process_outgoing_clipboard_requests(&mut self) {
+        let req = match OUTGOING_CLIPBOARD_REQUEST.lock().unwrap().take() {
+            Some(r) => r,
+            None => return,
+        };
+        if req.paths.is_empty() {
+            return;
+        }
+
+        let mut target = None;
+        for seat_state in self.seats.values() {
+            if let Some(ref data_device) = seat_state.data_device {
+                let ptr_serial = seat_state
+                    .pointer
+                    .as_ref()
+                    .map(|p| p.pointer().winit_data().latest_button_serial())
+                    .unwrap_or(0);
+                let key_serial = seat_state.latest_key_serial;
+                let serial = match (ptr_serial, key_serial) {
+                    (0, k) => k,
+                    (p, 0) => p,
+                    (p, k) => if (k.wrapping_sub(p) as i32) > 0 { k } else { p },
+                };
+                if serial != 0 {
+                    target = Some((data_device, serial));
+                    break;
+                }
+            }
+        }
+
+        if let Some((data_device, serial)) = target {
+            let mut mimes = vec![
+                "text/uri-list".to_string(),
+                "x-special/gnome-copied-files".to_string(),
+            ];
+            if req.png_bytes.is_some() {
+                mimes.push("image/png".to_string());
+            }
+            let copy_source = self.data_device_manager_state.create_copy_paste_source(&self.queue_handle, mimes);
+            copy_source.set_selection(data_device, serial);
+            self.outgoing_clipboard_source = Some(ActiveClipboardSource {
+                source: copy_source,
+                paths: req.paths,
+                is_cut: req.is_cut,
+                png_bytes: req.png_bytes,
+            });
+            HAS_ACTIVE_CLIPBOARD.store(true, Ordering::Relaxed);
+        } else {
+            // Serial henüz yoksa (pencere odaksızken çağrıldıysa) wl-copy -t text/uri-list yedekle
+            let uri_list: String = req.paths.iter().map(|p| format!("{}\r\n", encode_file_uri(p))).collect();
+            std::thread::spawn(move || {
+                if let Ok(mut child) = std::process::Command::new("wl-copy")
+                    .args(["-t", "text/uri-list"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(uri_list.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+            });
+        }
+    }
 }
 
 fn pick_dnd_mime_type(offer: &DragOffer) -> Option<String> {
@@ -765,7 +900,7 @@ impl DataDeviceHandler for WinitState {
                 if let Some(mime) = pick_dnd_mime_type(&offer) {
                     offer.accept_mime_type(offer.serial, Some(mime));
                 }
-                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
                 self.current_drag_offer = Some((window_id, offer.clone()));
             }
         }
@@ -799,7 +934,7 @@ impl DataDeviceHandler for WinitState {
             if let Some(mime) = pick_dnd_mime_type(offer) {
                 offer.accept_mime_type(offer.serial, Some(mime));
             }
-            offer.set_actions(DndAction::Copy, DndAction::Copy);
+            offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
             let window_id = *window_id;
             let scale_factor = self.windows.borrow().get(&window_id)
                 .map(|w| w.lock().unwrap().scale_factor())
@@ -838,7 +973,7 @@ impl DataDeviceHandler for WinitState {
             );
             let mime = pick_dnd_mime_type(&offer).unwrap_or_else(|| "text/uri-list".to_string());
             offer.accept_mime_type(offer.serial, Some(mime.clone()));
-            offer.set_actions(DndAction::Copy, DndAction::Copy);
+            offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
             if let Ok(mut read_pipe) = offer.receive(mime) {
                 let sink = self.window_events_sink.clone();
                 let awakener = self.awakener.clone();
@@ -857,7 +992,8 @@ impl DataDeviceHandler for WinitState {
                                 continue;
                             }
                             let decoded_opt = if let Some(path_str) = line.strip_prefix("file://") {
-                                Some(decode_uri_component(path_str))
+                                let clean = path_str.strip_prefix("localhost").unwrap_or(path_str);
+                                Some(decode_uri_component(clean))
                             } else if line.starts_with('/') {
                                 Some(line.to_string())
                             } else {

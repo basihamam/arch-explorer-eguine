@@ -221,3 +221,34 @@ pub fn start_drag_files(paths: Vec<String>, preview: Option<(u32, u32, Vec<u8>)>
     #[cfg(feature = "wayland")]
     crate::platform::wayland::start_drag(paths, preview);
 }
+
+/// Put copied/cut file paths (and optional PNG image data) onto the Wayland clipboard
+/// from a single multi-MIME owner (`text/uri-list`, `x-special/gnome-copied-files`, optional `image/png`).
+pub fn set_clipboard_files(paths: Vec<String>, is_cut: bool, png_bytes: Option<Vec<u8>>) {
+    #[cfg(feature = "wayland")]
+    crate::platform::wayland::set_clipboard_files(paths, is_cut, png_bytes);
+    #[cfg(not(feature = "wayland"))]
+    let _ = (paths, is_cut, png_bytes);
+}
+
+pub fn is_wayland_event_loop_active() -> bool {
+    #[cfg(feature = "wayland")]
+    {
+        crate::platform::wayland::is_wayland_event_loop_active()
+    }
+    #[cfg(not(feature = "wayland"))]
+    {
+        false
+    }
+}
+
+pub fn has_active_clipboard_selection() -> bool {
+    #[cfg(feature = "wayland")]
+    {
+        crate::platform::wayland::has_active_clipboard_selection()
+    }
+    #[cfg(not(feature = "wayland"))]
+    {
+        false
+    }
+}

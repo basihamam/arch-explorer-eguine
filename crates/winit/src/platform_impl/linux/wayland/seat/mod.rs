@@ -60,6 +60,9 @@ pub struct WinitSeatState {
 
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
+
+    /// Most recent serial seen on this seat's keyboard (Enter/Key).
+    pub latest_key_serial: u32,
 }
 
 impl WinitSeatState {

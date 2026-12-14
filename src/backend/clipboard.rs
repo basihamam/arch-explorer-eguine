@@ -217,28 +217,54 @@ pub fn copy_to_system_clipboard_async(text: String) {
     });
 }
 
-/// Dosyaları sistem panosuna tüm MIME türleriyle (text/uri-list, x-special/gnome-copied-files, text/plain) yazar
-/// Harici uygulamalarla (Firefox, Chrome, Dolphin, Nautilus vb.) tam uyumlu çalışır
+pub(crate) fn build_single_image_png_bytes(paths: &[String]) -> Option<Vec<u8>> {
+    if paths.len() != 1 {
+        return None;
+    }
+    let p = Path::new(&paths[0]);
+    let ext = p.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") {
+        return None;
+    }
+    let meta = fs::metadata(p).ok()?;
+    if meta.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    if ext == "png" {
+        return fs::read(p).ok();
+    }
+    let img = image::open(p).ok()?;
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(out)
+}
+
+pub(crate) fn encode_uri_bytes_utf8(p: &str) -> String {
+    let mut encoded = String::with_capacity(p.len() + 16);
+    for &b in p.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!("file://{}", encoded)
+}
+
+/// Dosyaları sistem panosuna tüm MIME türleriyle (text/uri-list, x-special/gnome-copied-files ve tek görselde image/png) yazar.
+/// Wayland altında tek bir Selection Owner kullanılır ve düz yol metni (text/plain) ile ASLA ezilmez.
 pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
     if paths.is_empty() { return; }
     std::thread::spawn(move || {
-        let plain_text = paths.join("\n");
-        let uris: Vec<String> = paths.iter().map(|p| {
-            let mut encoded = String::with_capacity(p.len() + 16);
-            for &b in p.as_bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
-                    encoded.push(b as char);
-                } else {
-                    encoded.push_str(&format!("%{:02X}", b));
-                }
-            }
-            format!("file://{}", encoded)
-        }).collect();
-
+        let uris: Vec<String> = paths.iter().map(|p| encode_uri_bytes_utf8(p)).collect();
         let uri_list = uris.join("\r\n") + "\r\n";
 
-        // Wayland wl-copy tek süreç üzerinden text/uri-list yayınlar (arka arkaya 2. wl-copy öncekini ezer)
         if std::env::var("WAYLAND_DISPLAY").is_ok() {
+            let png_bytes = build_single_image_png_bytes(&paths);
+            if winit::is_wayland_event_loop_active() {
+                winit::set_clipboard_files(paths, is_cut, png_bytes);
+                return;
+            }
             if let Ok(mut child) = std::process::Command::new("wl-copy")
                 .args(["-t", "text/uri-list"])
                 .stdin(std::process::Stdio::piped())
@@ -252,9 +278,10 @@ pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
                 }
                 let _ = child.wait();
             }
+            return;
         }
 
-        // 2. X11 ortamında xclip ile yaz
+        // Yalnızca saf X11 oturumu (WAYLAND_DISPLAY yokken) için xclip ile yaz — düz metinle üzerine yazma!
         if std::env::var("DISPLAY").is_ok() {
             let _ = std::process::Command::new("xclip")
                 .args(["-selection", "clipboard", "-t", "text/uri-list"])
@@ -269,22 +296,35 @@ pub fn copy_files_to_system_clipboard_async(paths: Vec<String>, is_cut: bool) {
                     }
                     child.wait()
                 });
-
-            let _ = std::process::Command::new("xclip")
-                .args(["-selection", "clipboard"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(plain_text.as_bytes());
-                    }
-                    child.wait()
-                });
         }
     });
+}
+
+/// Uygulama penceresi kapanırken aktif Wayland clipboard sahibi bu pencereyse seçimi wl-copy'e devreder.
+pub fn handoff_clipboard_before_exit() {
+    if std::env::var("WAYLAND_DISPLAY").is_err() || !winit::has_active_clipboard_selection() {
+        return;
+    }
+    let state = clipboard_get().or_else(read_shared_clipboard_record);
+    let Some(st) = state else { return; };
+    if st.paths.is_empty() {
+        return;
+    }
+    let uris: Vec<String> = st.paths.iter().map(|p| encode_uri_bytes_utf8(p)).collect();
+    let uri_list = uris.join("\r\n") + "\r\n";
+    if let Ok(mut child) = std::process::Command::new("wl-copy")
+        .args(["-t", "text/uri-list"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(uri_list.as_bytes());
+        }
+        let _ = child.wait();
+    }
 }
 
 /// Harici komutları UI donmasını önlemek için ayrı thread'de kısa zaman aşımıyla çalıştırır
@@ -318,20 +358,41 @@ pub fn clipboard_get() -> Option<ClipboardState> {
     None
 }
 
+fn system_clipboard_replaced_by_non_file() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if let Some(out) = get_command_output_fast("wl-paste", &["--list-types"], 50) {
+            let types = String::from_utf8_lossy(&out);
+            let non_empty = types.lines().any(|l| !l.trim().is_empty());
+            let has_files = types
+                .lines()
+                .any(|l| matches!(l.trim(), "text/uri-list" | "x-special/gnome-copied-files"));
+            if non_empty && !has_files {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Portal ve çoklu pencereler için panoda dosya olup olmadığını bloklamadan kontrol eder (450ms TTL)
 pub fn clipboard_has_items_cached() -> bool {
-    if clipboard_get().map(|c| !c.paths.is_empty()).unwrap_or(false) {
-        return true;
-    }
-    if read_shared_clipboard_record().is_some() {
-        return true;
-    }
     if let Ok(cache) = LAST_SYSTEM_CLIPBOARD_CHECK.lock() {
         if let Some((ref st, ts)) = *cache {
             if ts.elapsed().as_millis() < 450 {
-                return st.as_ref().map(|c| !c.paths.is_empty()).unwrap_or(false);
+                if st.as_ref().map(|c| !c.paths.is_empty()).unwrap_or(false) {
+                    return true;
+                }
             }
         }
+    }
+    if clipboard_get().map(|c| !c.paths.is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if read_shared_clipboard_record().is_some() && !system_clipboard_replaced_by_non_file() {
+        return true;
     }
     let sys = get_clipboard_state_from_system().and_then(|s| {
         let valid: Vec<String> = s.paths.into_iter().filter(|p| Path::new(p).exists()).collect();
@@ -348,8 +409,39 @@ pub fn clipboard_has_items_cached() -> bool {
     has
 }
 
-/// Ctrl+V veya yapıştır tıklandığında taze sistem panosunu kontrol et (çoklu süreç paylaşımlı dosya + Wayland/X11)
+/// Ctrl+V veya yapıştır tıklandığında taze sistem panosunu kontrol et (sistem panosu her zaman önceliklidir)
 pub fn clipboard_get_fresh() -> Option<ClipboardState> {
+    if !cfg!(test) {
+        if let Some(sys) = get_clipboard_state_from_system() {
+            let valid_paths: Vec<String> = sys.paths.into_iter()
+                .filter(|p| std::path::Path::new(p).exists())
+                .collect();
+            if !valid_paths.is_empty() {
+                let final_op = if let Some(shared) = read_shared_clipboard_record() {
+                    if shared.paths == valid_paths && sys.op == ClipboardOp::Copy {
+                        shared.op
+                    } else {
+                        sys.op
+                    }
+                } else {
+                    sys.op
+                };
+                let state = ClipboardState { op: final_op, paths: valid_paths };
+                if let Ok(mut cb) = CLIPBOARD.lock() {
+                    *cb = Some(state.clone());
+                }
+                return Some(state);
+            }
+        }
+        if system_clipboard_replaced_by_non_file() {
+            write_shared_clipboard_record(None);
+            if let Ok(mut cb) = CLIPBOARD.lock() {
+                *cb = None;
+            }
+            return None;
+        }
+    }
+
     if let Some(shared) = read_shared_clipboard_record() {
         if let Ok(mut cb) = CLIPBOARD.lock() {
             *cb = Some(shared.clone());
@@ -357,21 +449,6 @@ pub fn clipboard_get_fresh() -> Option<ClipboardState> {
         return Some(shared);
     }
 
-    // 1. Önce sistem panosundan (harici uygulamalardan) yeni kopyalanmış dosya var mı kontrol et
-    if let Some(sys) = get_clipboard_state_from_system() {
-        let valid_paths: Vec<String> = sys.paths.into_iter()
-            .filter(|p| std::path::Path::new(p).exists())
-            .collect();
-        if !valid_paths.is_empty() {
-            let state = ClipboardState { op: sys.op, paths: valid_paths };
-            if let Ok(mut cb) = CLIPBOARD.lock() {
-                *cb = Some(state.clone());
-            }
-            return Some(state);
-        }
-    }
-
-    // 2. Sistem panosunda harici dosya yoksa, dahili panoyu kullan
     if let Ok(cb) = CLIPBOARD.lock() {
         if let Some(ref state) = *cb {
             let valid_paths: Vec<String> = state.paths.iter()
@@ -392,16 +469,16 @@ pub fn clipboard_get_fresh() -> Option<ClipboardState> {
 
 /// Wayland (wl-paste) ve X11 (xclip) üzerinden panodaki dosya yollarını çeker (ASLA arboard ile UI thread'i dondurmaz!)
 pub fn get_clipboard_state_from_system() -> Option<ClipboardState> {
-    // Wayland kontrolü
+    // Wayland kontrolü — önce x-special/gnome-copied-files (cut/copy bilgisini korur), sonra text/uri-list
     if std::env::var("WAYLAND_DISPLAY").is_ok() {
-        if let Some(out) = get_command_output_fast("wl-paste", &["-t", "text/uri-list"], 80) {
+        if let Some(out) = get_command_output_fast("wl-paste", &["-t", "x-special/gnome-copied-files"], 80) {
             let s = String::from_utf8_lossy(&out);
             let (paths, op) = parse_uri_list_with_op(&s);
             if !paths.is_empty() {
                 return Some(ClipboardState { op, paths });
             }
         }
-        if let Some(out) = get_command_output_fast("wl-paste", &["-t", "x-special/gnome-copied-files"], 80) {
+        if let Some(out) = get_command_output_fast("wl-paste", &["-t", "text/uri-list"], 80) {
             let s = String::from_utf8_lossy(&out);
             let (paths, op) = parse_uri_list_with_op(&s);
             if !paths.is_empty() {

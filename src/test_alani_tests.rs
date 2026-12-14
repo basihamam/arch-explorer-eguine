@@ -7088,4 +7088,98 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_102_dnd_slow_drag_start_and_clipboard_uri_image_payload() {
+        use crate::state::AppState;
+
+        // 1. Yavaş sürüklemede Frame 2'de drag_started=true (<10px), Frame 3'te drag_started=false ama dragged=true (>=10px) olur:
+        // should_begin_item_drag Frame 3'te mutlaka true dönmelidir.
+        let ctx = egui::Context::default();
+        let mut st = AppState::new();
+        let mut drag_began_on_slow_pull = false;
+        let item_rect = egui::Rect::from_min_size(egui::pos2(50.0, 50.0), egui::vec2(120.0, 40.0));
+
+        let run_step = |pos: egui::Pos2, pressed: bool, state: &mut AppState| -> bool {
+            let mut started = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let resp = ui.allocate_rect(item_rect, egui::Sense::click_and_drag());
+                    let press_origin = c.input(|i| i.pointer.press_origin());
+                    let orig_on = press_origin.map_or(false, |p| item_rect.contains(p));
+                    if crate::ui::file_grid::should_begin_item_drag(ui, state, &resp, orig_on, false) {
+                        started = true;
+                        state.drag.start(vec!["/tmp/a.txt".into()], false);
+                    }
+                });
+            });
+            started
+        };
+
+        // Basma
+        assert!(!run_step(egui::pos2(100.0, 70.0), true, &mut st));
+        // 3px hareket (<10px eşik): henüz başlamamalı
+        assert!(!run_step(egui::pos2(103.0, 70.0), true, &mut st));
+        // 16px toplam hareket (>=10px): drag_started() artık false olsa bile dragged() ile başlamalı!
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0))),
+                events: vec![egui::Event::PointerMoved(egui::pos2(116.0, 70.0))],
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let resp = ui.allocate_rect(item_rect, egui::Sense::click_and_drag());
+                    let press_origin = c.input(|i| i.pointer.press_origin());
+                    let orig_on = press_origin.map_or(false, |p| item_rect.contains(p));
+                    if crate::ui::file_grid::should_begin_item_drag(ui, &st, &resp, orig_on, false) {
+                        drag_began_on_slow_pull = true;
+                    }
+                });
+            },
+        );
+        assert!(
+            drag_began_on_slow_pull,
+            "Yavaş fare hareketinde 10px eşiği geçildiğinde resp.dragged() ile sürükleme mutlaka başlamalı"
+        );
+
+        // 2. UTF-8 & boşluklu yol URI kodlaması ve tek görsel PNG yükü
+        let uri = crate::backend::clipboard::encode_uri_bytes_utf8("/home/lordblue/ödev resmi #1.png");
+        assert!(uri.starts_with("file:///home/lordblue/"));
+        assert!(uri.contains("%C3%B6dev%20resmi%20%231.png"));
+
+        let tmp = std::env::temp_dir().join(format!("ae_t102_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let jpg_path = tmp.join("test_resim.jpg");
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([240, 80, 120, 255]));
+        image::DynamicImage::ImageRgba8(img).save(&jpg_path).unwrap();
+
+        let png_bytes = crate::backend::clipboard::build_single_image_png_bytes(&[
+            jpg_path.to_string_lossy().to_string(),
+        ])
+        .expect("Tek görsel kopyalamada image/png baytları üretilmeli");
+        assert_eq!(&png_bytes[..4], b"\x89PNG");
+
+        // İki öğede image/png yerine URI listesi kullanılmalı (None dönmeli)
+        assert!(crate::backend::clipboard::build_single_image_png_bytes(&[
+            jpg_path.to_string_lossy().to_string(),
+            "/tmp/other.txt".to_string(),
+        ]).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -61,7 +61,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     warn!("unknown keymap format 0x{:x}", value)
                 },
             },
-            WlKeyboardEvent::Enter { surface, .. } => {
+            WlKeyboardEvent::Enter { surface, serial, .. } => {
+                seat_state.latest_key_serial = serial;
                 let window_id = wayland::make_wid(&surface);
 
                 // Mark the window as focused.
@@ -131,7 +132,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+            WlKeyboardEvent::Key { key, serial, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+                seat_state.latest_key_serial = serial;
                 let key = key + 8;
 
                 key_input(
@@ -203,7 +205,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     })
                     .ok();
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Released), .. } => {
+            WlKeyboardEvent::Key { key, serial, state: WEnum::Value(WlKeyState::Released), .. } => {
+                seat_state.latest_key_serial = serial;
                 let key = key + 8;
 
                 key_input(

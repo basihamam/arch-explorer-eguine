@@ -28,6 +28,20 @@ pub fn start_drag(paths: Vec<String>, preview: Option<(u32, u32, Vec<u8>)>) {
     crate::platform_impl::wayland::state::request_wayland_drag(paths, preview);
 }
 
+/// Set the Wayland clipboard selection with file URIs (and optional PNG payload for single images)
+/// from a single multi-MIME selection owner so external apps receive files rather than path strings.
+pub fn set_clipboard_files(paths: Vec<String>, is_cut: bool, png_bytes: Option<Vec<u8>>) {
+    crate::platform_impl::wayland::state::request_wayland_clipboard(paths, is_cut, png_bytes);
+}
+
+pub fn is_wayland_event_loop_active() -> bool {
+    crate::platform_impl::wayland::state::is_wayland_event_loop_active()
+}
+
+pub fn has_active_clipboard_selection() -> bool {
+    crate::platform_impl::wayland::state::has_active_clipboard_selection()
+}
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.

@@ -303,7 +303,10 @@ impl WinitPointerData {
 
     /// Last button serial.
     pub fn latest_button_serial(&self) -> u32 {
-        self.sctk_data.latest_button_serial().unwrap_or_default()
+        self.sctk_data
+            .latest_button_serial()
+            .filter(|&s| s != 0)
+            .unwrap_or_else(|| self.inner.lock().unwrap().latest_button_serial)
     }
 
     /// Last enter serial.
