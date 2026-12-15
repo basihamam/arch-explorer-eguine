@@ -325,8 +325,9 @@ pub fn render(
 
                     // New Folder / New File
                     if ctx_item(ui, t, icon(t, "new_folder"), "New Folder", Some("Ctrl+Shift+N")).ctx_act() {
+                        let insert_idx = resolve_new_folder_insert_index(state, Some(ctx));
                         let path = unique_new_folder_path(&state.nav.current_path);
-                        try_create_dir_or_elevate(state, path);
+                        try_create_dir_or_elevate_at(state, path, insert_idx);
                         state.panels.close_context_menu();
                     }
                     if ctx_item(ui, t, icon(t, "new_file"), "New File", Some("Ctrl+N")).ctx_act() {
@@ -710,8 +711,9 @@ pub fn render(
                         }
 
                         if ctx_item(ui, t, icon(t, "new_folder"), "New Folder", Some("Ctrl+Shift+N")).ctx_act() {
+                            let insert_idx = resolve_new_folder_insert_index(state, Some(ctx));
                             let path = unique_new_folder_path(&state.active_context_path());
-                            try_create_dir_or_elevate(state, path);
+                            try_create_dir_or_elevate_at(state, path, insert_idx);
                             state.panels.close_context_menu();
                         }
 
@@ -747,7 +749,7 @@ pub fn render(
                     }
 
                     if ctx_item(ui, t, icon(t, "refresh"), "Refresh", Some("F5")).ctx_act() {
-                        state.refresh();
+                        state.manual_refresh();
                         state.panels.close_context_menu();
                     }
                 }
@@ -1170,13 +1172,129 @@ pub fn unique_new_file_path(parent: &str) -> String {
     }
 }
 
+/// İmlecin bulunduğu konuma göre yeni klasörün sıralamadaki (yerinde) eklenme indeksini hesaplar.
+pub fn compute_slot_index_from_cursor(
+    slots: &[(String, Rect)],
+    entries: &[crate::backend::fs_ops::FileEntry],
+    pos: Option<Pos2>,
+) -> Option<usize> {
+    let pos = pos?;
+    if slots.is_empty() || entries.is_empty() {
+        return Some(0);
+    }
+
+    // İmleç doğrudan bir öğenin kutusunun içindeyse hemen onun sağına/sonrasına yerleştir
+    for (path, rect) in slots {
+        if rect.contains(pos) {
+            if let Some(idx) = entries.iter().position(|e| &e.path == path) {
+                return Some(idx + 1);
+            }
+        }
+    }
+
+    // Görsel olarak imleçten önce gelen son öğeyi bul (üst satırlar veya aynı satırda solda kalanlar)
+    let mut best_idx: Option<usize> = None;
+    for (path, rect) in slots {
+        let before = rect.bottom() < pos.y - 2.0
+            || (pos.y >= rect.top() - 2.0 && pos.y <= rect.bottom() + 2.0 && rect.center().x <= pos.x);
+        if before {
+            if let Some(idx) = entries.iter().position(|e| &e.path == path) {
+                best_idx = Some(best_idx.map_or(idx, |cur| cur.max(idx)));
+            }
+        }
+    }
+
+    match best_idx {
+        Some(idx) => Some((idx + 1).min(entries.len())),
+        None => Some(0),
+    }
+}
+
+pub fn resolve_new_folder_insert_index(state: &AppState, ctx: Option<&egui::Context>) -> usize {
+    let fallback_ptr = ctx.and_then(|c| c.pointer_latest_pos().or_else(|| c.pointer_hover_pos()));
+    resolve_new_folder_insert_index_with_pos(state, ctx, fallback_ptr)
+}
+
+pub fn resolve_new_folder_insert_index_with_pos(
+    state: &AppState,
+    ctx: Option<&egui::Context>,
+    explicit_ptr: Option<Pos2>,
+) -> usize {
+    if let Some(ref cm) = state.panels.context_menu {
+        if let Some(ref target) = cm.target {
+            if let Some(idx) = state.dir.entries.iter().position(|e| e.path == target.path) {
+                return (idx + 1).min(state.dir.entries.len());
+            }
+        }
+        let pos = Pos2::new(cm.x, cm.y);
+        if let Some(c) = ctx {
+            let slots: Vec<(String, Rect)> =
+                c.data_mut(|d| d.get_temp(egui::Id::new("last_rendered_item_slots"))).unwrap_or_default();
+            if let Some(idx) = compute_slot_index_from_cursor(&slots, &state.dir.entries, Some(pos)) {
+                return idx;
+            }
+        }
+    }
+
+    if let (Some(c), Some(pos)) = (ctx, explicit_ptr) {
+        let slots: Vec<(String, Rect)> =
+            c.data_mut(|d| d.get_temp(egui::Id::new("last_rendered_item_slots"))).unwrap_or_default();
+        if !slots.is_empty() {
+            if let Some(idx) = compute_slot_index_from_cursor(&slots, &state.dir.entries, Some(pos)) {
+                return idx;
+            }
+        }
+    }
+
+    if let Some(ref sel) = state.selection.last_clicked {
+        if let Some(idx) = state.dir.entries.iter().position(|e| &e.path == sel) {
+            return (idx + 1).min(state.dir.entries.len());
+        }
+    }
+    0
+}
+
+fn synthetic_new_dir_entry(dir_path: &str) -> crate::backend::fs_ops::FileEntry {
+    let p = std::path::Path::new(dir_path);
+    if !dir_path.starts_with("adb://") {
+        if let Some(e) = crate::backend::fs_ops::build_entry(p) {
+            return e;
+        }
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "New Folder".to_string());
+    crate::backend::fs_ops::FileEntry {
+        name,
+        path: dir_path.to_string(),
+        is_dir: true,
+        is_symlink: false,
+        size: 0,
+        modified: String::new(),
+        created: String::new(),
+        accessed: String::new(),
+        permissions: "rwxr-xr-x".to_string(),
+        mime_type: "inode/directory".to_string(),
+        extension: String::new(),
+        hidden: false,
+        is_executable: true,
+    }
+}
+
 pub fn try_create_dir_or_elevate(state: &mut AppState, dir_path: String) {
+    let idx = resolve_new_folder_insert_index(state, None);
+    try_create_dir_or_elevate_at(state, dir_path, idx);
+}
+
+pub fn try_create_dir_or_elevate_at(state: &mut AppState, dir_path: String, insert_idx: usize) {
     if dir_path.starts_with("adb://") {
         if let Some((serial, dev_path)) = crate::backend::adb::parse_adb_path(&dir_path) {
             if let Err(e) = crate::backend::adb::adb_mkdir(&serial, &dev_path) {
                 state.notify.error(format!("ADB klasör oluşturma hatası: {}", e));
             } else {
-                state.refresh();
+                let entry = synthetic_new_dir_entry(&dir_path);
+                state.dir.insert_pinned_entry(entry, insert_idx);
                 state.selection.select_only(dir_path.clone());
                 state.start_rename(&dir_path);
             }
@@ -1195,7 +1313,8 @@ pub fn try_create_dir_or_elevate(state: &mut AppState, dir_path: String) {
             // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
             if crate::backend::fs_ops::run_elevated_3tier("mkdir", &["-p", &dir_path]).is_ok() {
                 state.notify.success("Klasör root yetkisiyle oluşturuldu".into());
-                state.refresh();
+                let entry = synthetic_new_dir_entry(&dir_path);
+                state.dir.insert_pinned_entry(entry, insert_idx);
                 state.selection.select_only(dir_path.clone());
                 state.start_rename(&dir_path);
                 return;
@@ -1215,7 +1334,8 @@ pub fn try_create_dir_or_elevate(state: &mut AppState, dir_path: String) {
             state.notify.error(format!("Klasör oluşturma hatası: {}", e));
         }
     } else {
-        state.refresh();
+        let entry = synthetic_new_dir_entry(&dir_path);
+        state.dir.insert_pinned_entry(entry, insert_idx);
         state.selection.select_only(dir_path.clone());
         state.start_rename(&dir_path);
     }

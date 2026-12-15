@@ -234,11 +234,13 @@ pub fn render(
                                 .max_height((col_box_h - 46.0).max(130.0))
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
+                                    let mut col_slots: Vec<(String, Rect)> = Vec::with_capacity(entries.len());
                                     for entry in entries {
                                         let is_sel = state.selection.is_selected(&entry.path);
                                         let is_renaming = state.rename_target.as_deref() == Some(&entry.path);
                                         let row_w = ui.available_width().max(120.0);
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click_and_drag());
+                                        col_slots.push((entry.path.clone(), rect));
                                         if ui.is_rect_visible(rect) {
                                             draw_column_row(ui, t, entry, rect, is_sel, resp.hovered(), !is_renaming, is_renaming);
                                         }
@@ -303,6 +305,7 @@ pub fn render(
                                         super::file_grid::handle_folder_drop_target(ui, t, state, entry, rect, s.radius_sm, is_pointer_over);
                                         ui.add_space(2.0);
                                     }
+                                    super::file_grid::record_pane_item_slots(ui.ctx(), col_slots);
                                 });
                         });
                     });

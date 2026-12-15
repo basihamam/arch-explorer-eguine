@@ -6745,9 +6745,10 @@ mod tests {
         );
         assert!(
             st_texts.iter().any(|(txt, _)| txt.contains("Window Opacity"))
-                && st_texts.iter().any(|(txt, _)| txt.contains("Canlı Senkron Aktif"))
-                && !st_texts.iter().any(|(txt, _)| txt.contains("CANLI UYGULAMA ÖNİZLEMESİ")),
-            "Theme Studio ayrı mock önizleme olmadan tüm alanı kontrollere ayırmalı"
+                && st_texts.iter().any(|(txt, _)| txt.contains("Canlı Önizleme Aktif"))
+                && st_texts.iter().any(|(txt, _)| txt.contains("Sıfırla"))
+                && st_texts.iter().any(|(txt, _)| txt.contains("Kaydet")),
+            "Theme Studio kontrolleri, Sıfırla ve Kaydet butonlarını göstermeli"
         );
 
         studio_win.set_target_mode(crate::ui::theme_studio_window::StudioTarget::Chooser, &st_ctx);
@@ -7204,6 +7205,148 @@ mod tests {
             jpg_path.to_string_lossy().to_string(),
             "/tmp/other.txt".to_string(),
         ]).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_103_pinned_new_folder_and_theme_studio_save_reset_fork() {
+        use crate::backend::fs_ops::{DirectoryListing, FileEntry};
+        use crate::state::{AppState, PerfSettings, SortBy};
+
+        // 1. Yeni klasör imleç konumuna sabitlenmeli, isim değişince de ışınlanmamalı, yenilenince sıralanmalı
+        let tmp = std::env::temp_dir().join(format!("ae_t103_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for d in ["alpha", "mike", "zulu"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        let mk_dir_entry = |name: &str| FileEntry {
+            name: name.to_string(),
+            path: tmp.join(name).to_string_lossy().to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: String::new(),
+            created: String::new(),
+            accessed: String::new(),
+            permissions: "rwxr-xr-x".into(),
+            mime_type: "inode/directory".into(),
+            extension: String::new(),
+            hidden: false,
+            is_executable: true,
+        };
+
+        let mut st = AppState::new();
+        st.nav.current_path = tmp.to_string_lossy().to_string();
+        st.dir.sort_by = SortBy::Name;
+        st.dir.sort_asc = true;
+        st.dir.load_listing(DirectoryListing {
+            path: st.nav.current_path.clone(),
+            entries: vec![mk_dir_entry("zulu"), mk_dir_entry("alpha"), mk_dir_entry("mike")],
+            parent: None,
+            total_items: 3,
+        });
+        assert_eq!(st.dir.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "mike", "zulu"]);
+
+        // İmlecin son sıranın altına (index 3) sağ tıkladığını simüle et -> "New Folder" M..Z arasına ışınlanmamalı!
+        let slots = vec![
+            (tmp.join("alpha").to_string_lossy().to_string(), egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(200.0, 28.0))),
+            (tmp.join("mike").to_string_lossy().to_string(), egui::Rect::from_min_size(egui::pos2(10.0, 72.0), egui::vec2(200.0, 28.0))),
+            (tmp.join("zulu").to_string_lossy().to_string(), egui::Rect::from_min_size(egui::pos2(10.0, 104.0), egui::vec2(200.0, 28.0))),
+        ];
+        let entry_names_entries = (*st.dir.entries).clone();
+        let insert_idx = crate::ui::context_menu::compute_slot_index_from_cursor(
+            &slots,
+            &entry_names_entries,
+            Some(egui::pos2(80.0, 180.0)),
+        )
+        .unwrap();
+        assert_eq!(insert_idx, 3, "En alttaki boşluğa tıklanınca yeni klasör en sona gelmeli");
+
+        let nf_path = crate::ui::context_menu::unique_new_folder_path(&st.nav.current_path);
+        crate::ui::context_menu::try_create_dir_or_elevate_at(&mut st, nf_path.clone(), insert_idx);
+        assert_eq!(
+            st.dir.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "mike", "zulu", "New Folder"],
+            "Yeni klasör ada göre M-Z arasına değil imleç konumuna yerleşmeli"
+        );
+
+        // Kullanıcı "aaa_yeni" diye adlandırıp Enter'a bastığında ve arka plan watcher dizini yeniden yüklediğinde HALA yerinde kalmalı!
+        st.rename_buf = "aaa_yeni".to_string();
+        st.commit_rename();
+        let renamed_path = tmp.join("aaa_yeni").to_string_lossy().to_string();
+        st.dir.load_listing(DirectoryListing {
+            path: st.nav.current_path.clone(),
+            entries: vec![mk_dir_entry("zulu"), mk_dir_entry("alpha"), mk_dir_entry("aaa_yeni"), mk_dir_entry("mike")],
+            parent: None,
+            total_items: 4,
+        });
+        assert_eq!(
+            st.dir.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "mike", "zulu", "aaa_yeni"],
+            "İsim verildikten hemen sonra sayfa yenilenene kadar yerinde sabit kalmalı"
+        );
+
+        // Dosya Seçici filtresi altındayken de sabit yer korunmalı
+        let fc_state = crate::portal::FileChooserState::from_spec(crate::portal::FileChooserSpec {
+            mode: crate::portal::FileChooserMode::OpenFile,
+            title: "Aç".into(),
+            accept_label: "Aç".into(),
+            current_folder: st.nav.current_path.clone(),
+            current_name: String::new(),
+            multiple: false,
+            directory: false,
+            filters: vec![],
+            result_file: None,
+        });
+        st.file_chooser = Some(fc_state);
+        let vis_fc = st.visible_entries();
+        assert_eq!(
+            vis_fc.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "mike", "zulu", "aaa_yeni"]
+        );
+
+        // Kullanıcı açıkça yenilediğinde (manual_refresh) sabitleme temizlenip resmi A->Z sıralamaya girmeli
+        st.manual_refresh();
+        st.dir.load_listing(DirectoryListing {
+            path: st.nav.current_path.clone(),
+            entries: vec![mk_dir_entry("zulu"), mk_dir_entry("alpha"), mk_dir_entry("aaa_yeni"), mk_dir_entry("mike")],
+            parent: None,
+            total_items: 4,
+        });
+        assert_eq!(
+            st.dir.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["aaa_yeni", "alpha", "mike", "zulu"],
+            "Sayfa yenilenince aaa_yeni resmi sırasına girmeli"
+        );
+        assert!(std::path::Path::new(&renamed_path).is_dir());
+
+        // 2. Keskin Yazı Modu varsayılan olarak kapalı olmalı
+        assert!(!PerfSettings::default().crisp_fonts, "Keskin Yazı Modu varsayılan olarak kapalı olmalı");
+
+        // 3. Theme Studio: ana tema korumalı dallandırma (default -> default-1), kaydetmeden kalıcı yazmama & Sıfırla
+        let st_ctx = egui::Context::default();
+        let mut studio = crate::ui::theme_studio_window::ThemeStudioApp::new_headless();
+        studio.draft_main_id = "default".to_string();
+        studio.draft_main_theme = crate::theme::defaults::default_theme();
+        studio.saved_main_checkpoint = ("default".to_string(), crate::theme::defaults::default_theme());
+
+        let mut working = studio.draft_main_theme.clone();
+        working.effects.window_opacity = 0.52;
+        assert!(studio.fork_active_draft_if_protected(&mut working));
+        assert_eq!(studio.draft_main_id, "default-1");
+        assert_eq!(working.meta.name, "default-1");
+        assert!(studio.engine.active_id != "default-1", "Kaydet'e basılmadan engine.active_id değiştirilmemeli");
+
+        studio.draft_main_theme = working;
+        studio.main_dirty = true;
+
+        // Sıfırla basılınca en son kayıt noktasına ("default") geri dönmeli
+        studio.reset_active_target_to_checkpoint(&st_ctx);
+        assert_eq!(studio.draft_main_id, "default");
+        assert!(!studio.main_dirty);
+        assert!((studio.draft_main_theme.effects.window_opacity - crate::theme::defaults::default_theme().effects.window_opacity).abs() < 0.01);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

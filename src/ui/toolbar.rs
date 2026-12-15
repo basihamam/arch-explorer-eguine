@@ -44,7 +44,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                 state.go_up();
             }).on_hover_text("Parent Directory (Alt+Up)");
             if nav_btn(ui, t, icon(t, "refresh"), true, || {}).on_hover_text("Refresh (F5)").clicked() {
-                state.refresh();
+                state.manual_refresh();
             }
 
             ui.add_space(sp.sm);

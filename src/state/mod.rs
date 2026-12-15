@@ -515,8 +515,8 @@ pub struct PerfSettings {
     /// Dosya Seçici için gizli dosyaları göster durumu (ana pencereden bağımsız)
     #[serde(default)]
     pub chooser_show_hidden: bool,
-    /// Tam piksel yazı netleştirme (bulanıklığı önlemek için feathering kapalı & tam piksel boyutlar)
-    #[serde(default = "default_true")]
+    /// Keskin yazı modu (devre dışı)
+    #[serde(default)]
     pub crisp_fonts: bool,
 }
 
@@ -549,7 +549,7 @@ impl Default for PerfSettings {
             chooser_sticky_list_headers: true,
             chooser_media_grid_style: default_chooser_media_grid(),
             chooser_show_hidden: false,
-            crisp_fonts: true,
+            crisp_fonts: false,
         }
     }
 }
@@ -666,10 +666,12 @@ pub fn load_perf_settings() -> PerfSettings {
     if !p.exists() {
         return PerfSettings::default();
     }
-    std::fs::read_to_string(&p)
+    let mut cfg: PerfSettings = std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.crisp_fonts = false;
+    cfg
 }
 
 pub fn save_perf_settings_to_disk(cfg: &PerfSettings) {
@@ -680,6 +682,36 @@ pub fn save_perf_settings_to_disk(cfg: &PerfSettings) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(p, json);
     }
+}
+
+pub fn studio_preview_perf_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join(".studio_preview_perf.json")
+}
+
+pub fn load_studio_preview_perf() -> Option<PerfSettings> {
+    let p = studio_preview_perf_path();
+    let mut cfg: PerfSettings = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())?;
+    cfg.crisp_fonts = false;
+    Some(cfg)
+}
+
+pub fn save_studio_preview_perf(cfg: &PerfSettings) {
+    let p = studio_preview_perf_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+pub fn clear_studio_preview_perf() {
+    let _ = std::fs::remove_file(studio_preview_perf_path());
 }
 
 // ── Session Persistence (Tabs & Split View State like Firefox) ────────────────
@@ -1101,6 +1133,7 @@ pub struct DirectoryState {
     pub last_query: String,
     pub last_type_filter: crate::backend::fs_ops::SearchTypeFilter,
     pub last_entries_ptr: usize,
+    pub pinned_slots: Vec<(String, usize)>,
 }
 
 impl DirectoryState {
@@ -1117,7 +1150,39 @@ impl DirectoryState {
             last_query: String::new(),
             last_type_filter: crate::backend::fs_ops::SearchTypeFilter::All,
             last_entries_ptr: 0,
+            pinned_slots: Vec::new(),
         }
+    }
+
+    /// Yeni oluşturulan klasör/dosyayı sıralama bozulmadan tam imlecin olduğu yuvaya sabitler.
+    pub fn insert_pinned_entry(&mut self, entry: FileEntry, insert_idx: usize) {
+        let path = entry.path.clone();
+        let mut entries = (*self.entries).clone();
+        entries.retain(|e| e.path != path);
+        self.pinned_slots.retain(|(p, _)| p != &path);
+        let idx = insert_idx.min(entries.len());
+        for (_, slot_idx) in &mut self.pinned_slots {
+            if *slot_idx >= idx {
+                *slot_idx += 1;
+            }
+        }
+        entries.insert(idx, entry);
+        self.pinned_slots.push((path, idx));
+        self.entries = std::sync::Arc::new(entries);
+        self.last_query.clear();
+        self.last_entries_ptr = 0;
+    }
+
+    pub fn rename_pinned_entry(&mut self, old_path: &str, new_path: &str) {
+        for (p, _) in &mut self.pinned_slots {
+            if p == old_path {
+                *p = new_path.to_string();
+            }
+        }
+    }
+
+    pub fn clear_pinned_slots(&mut self) {
+        self.pinned_slots.clear();
     }
 
     /// Zero-allocation cached visible entries (filtre + arama birleşik)
@@ -1227,11 +1292,35 @@ impl DirectoryState {
 
     pub fn load_listing(&mut self, listing: DirectoryListing) {
         let mut entries = listing.entries;
-        Self::sort_slice(&mut entries, self.sort_by, self.sort_asc);
+        if self.pinned_slots.is_empty() {
+            Self::sort_slice(&mut entries, self.sort_by, self.sort_asc);
+        } else {
+            let mut extracted: Vec<(usize, FileEntry)> = Vec::new();
+            let mut surviving_pins: Vec<(String, usize)> = Vec::new();
+            let mut rest: Vec<FileEntry> = Vec::with_capacity(entries.len());
+            for item in entries {
+                if let Some((_, target_idx)) = self.pinned_slots.iter().find(|(p, _)| *p == item.path) {
+                    let t = *target_idx;
+                    surviving_pins.push((item.path.clone(), t));
+                    extracted.push((t, item));
+                } else {
+                    rest.push(item);
+                }
+            }
+            Self::sort_slice(&mut rest, self.sort_by, self.sort_asc);
+            extracted.sort_by_key(|(idx, _)| *idx);
+            for (target_idx, item) in extracted {
+                let pos = target_idx.min(rest.len());
+                rest.insert(pos, item);
+            }
+            self.pinned_slots = surviving_pins;
+            entries = rest;
+        }
         self.entries = std::sync::Arc::new(entries);
         self.is_loading = false;
         self.load_error = None;
         self.last_query.clear();
+        self.last_entries_ptr = 0;
     }
 }
 
@@ -2379,6 +2468,7 @@ pub struct AppState {
     pub list_columns: ListViewColumns,
     pub chooser_list_columns: ListViewColumns,
     pub perf_settings: PerfSettings,
+    pub studio_preview_perf: Option<PerfSettings>,
     pub pending_transfer: Option<TransferRequest>,
     pub last_action: Option<String>,
     pub pending_new_window: Option<Option<String>>,
@@ -2723,6 +2813,7 @@ impl AppState {
             list_columns:             load_list_columns(),
             chooser_list_columns:     load_chooser_list_columns(),
             perf_settings:            load_perf_settings(),
+            studio_preview_perf:      None,
             pending_transfer:         None,
             last_action:              None,
             pending_new_window:       None,
@@ -2992,6 +3083,7 @@ impl AppState {
     }
 
     pub fn toggle_hidden_files(&mut self) {
+        self.dir.clear_pinned_slots();
         self.dir.show_hidden = !self.dir.show_hidden;
         if self.file_chooser.is_some() {
             self.perf_settings.chooser_show_hidden = self.dir.show_hidden;
@@ -3064,10 +3156,12 @@ impl AppState {
             self.dir_sorts.insert(key.to_string(), (sort_by, sort_asc));
             crate::theme::save_dir_sort(key, sort_by_to_str(sort_by), sort_asc);
         }
+        self.dir.clear_pinned_slots();
         self.dir.sort();
     }
 
     fn sync_after_location_change(&mut self, from_cached: bool) {
+        self.dir.clear_pinned_slots();
         let path = self.nav.current_path.clone();
         self.tabs.active_mut().path = path.clone();
         self.tabs.active_mut().update_label();
@@ -3151,6 +3245,7 @@ impl AppState {
     }
 
     pub fn set_dir_type_filter(&mut self, filter: crate::backend::fs_ops::SearchTypeFilter) {
+        self.dir.clear_pinned_slots();
         self.search.type_filter = filter;
         self.dir.type_filter = filter;
         self.dir.last_entries_ptr = 0;
@@ -3696,6 +3791,15 @@ impl AppState {
         self.needs_reload = true;
     }
 
+    /// Kullanıcının açıkça başlattığı sayfa yenileme (F5 / Yenile butonu) — yeni klasör yer tutucularını da temizleyip resmi sıralamaya sokar.
+    pub fn manual_refresh(&mut self) {
+        self.dir.clear_pinned_slots();
+        if let Some(ref mut rp) = self.right_pane {
+            rp.dir.clear_pinned_slots();
+        }
+        self.refresh();
+    }
+
     // ── Pending async results → state'e uygula ────────────────────────────────
 
     pub fn apply_pending(&mut self) {
@@ -4108,6 +4212,7 @@ impl AppState {
                             break;
                         }
                     }
+                    self.dir.rename_pinned_entry(old_path, &new_path);
                     self.dir.last_entries_ptr = 0;
                     self.selection.select_only(new_path.clone());
                     if self.active_preview_path.as_deref() == Some(old_path.as_str()) {

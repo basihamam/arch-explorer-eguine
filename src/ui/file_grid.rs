@@ -35,6 +35,7 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
         // Boş klasör
         let entries = state.visible_entries();
         if entries.is_empty() {
+            record_pane_item_slots(ui.ctx(), Vec::new());
             empty_view(ui, t, state.search.active);
             return;
         }
@@ -57,6 +58,12 @@ pub fn render_tagged(ui: &mut Ui, t: &AexTheme, state: &mut AppState, pane_tag: 
 // ─────────────────────────────────────────────────────────────────────────────
 // Grid View
 // ─────────────────────────────────────────────────────────────────────────────
+
+pub(crate) fn record_pane_item_slots(ctx: &egui::Context, slots: Vec<(String, Rect)>) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("last_rendered_item_slots"), slots);
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridHitArea {
@@ -953,6 +960,12 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 state.selection.selected = next_sel;
             }
 
+            let grid_slots: Vec<(String, Rect)> = rendered_entries
+                .iter()
+                .zip(current_frame_rects.iter())
+                .map(|(e, hit)| (e.path.clone(), hit.thumb_hit.union(hit.label_hit)))
+                .collect();
+            record_pane_item_slots(ui.ctx(), grid_slots);
             ui.ctx().data_mut(|d| d.insert_temp(rects_cache_id, current_frame_rects));
 
             // Allocate empty background area at the bottom so user can always click in empty space to deselect / context menu
@@ -2370,6 +2383,12 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                 state.selection.selected = next_sel;
             }
 
+            let list_slots: Vec<(String, Rect)> = rendered_entries
+                .iter()
+                .zip(current_frame_rects.iter())
+                .map(|(e, hit)| (e.path.clone(), hit.row_rect))
+                .collect();
+            record_pane_item_slots(ui.ctx(), list_slots);
             ui.ctx().data_mut(|d| d.insert_temp(rects_cache_id, current_frame_rects));
 
             // Allocate empty background area at the bottom so user can always click in empty space to deselect / context menu
@@ -3099,6 +3118,12 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                 state.selection.selected = next_sel;
             }
 
+            let compact_slots: Vec<(String, Rect)> = entries
+                .iter()
+                .zip(current_frame_rects.iter())
+                .map(|(e, hit)| (e.path.clone(), hit.thumb_hit))
+                .collect();
+            record_pane_item_slots(ui.ctx(), compact_slots);
             ui.ctx().data_mut(|d| d.insert_temp(rects_cache_id, current_frame_rects));
 
             // Empty background click area

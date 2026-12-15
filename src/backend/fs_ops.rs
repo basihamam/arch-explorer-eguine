@@ -78,7 +78,7 @@ pub(crate) fn format_permissions(meta: &fs::Metadata) -> String {
     perm
 }
 
-fn build_entry(path: &Path) -> Option<FileEntry> {
+pub fn build_entry(path: &Path) -> Option<FileEntry> {
     let meta = fs::symlink_metadata(path).ok()?;
     let name = path.file_name()?.to_string_lossy().to_string();
     let is_symlink = meta.file_type().is_symlink();

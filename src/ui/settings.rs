@@ -400,25 +400,6 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
             save_scale_after = true;
         }
 
-        let mut crisp = state.perf_settings.crisp_fonts;
-        if ui
-            .checkbox(
-                &mut crisp,
-                RichText::new("Keskin Yazı Modu (Feathering Kapat + Tam Piksel Font Hizalama)")
-                    .color(c.text_secondary())
-                    .size(t.typography.size_sm),
-            )
-            .changed()
-        {
-            state.perf_settings.crisp_fonts = crisp;
-            ui.ctx().tessellation_options_mut(|opts| {
-                opts.feathering = !crisp;
-                opts.round_text_to_pixels = true;
-            });
-            scale_changed = true;
-            save_scale_after = true;
-        }
-
         if scale_changed {
             let scaled = state.perf_settings.apply_scales_to_theme(&engine.active);
             ui.ctx().set_zoom_factor(state.perf_settings.effective_ui_scale(state.file_chooser.is_some()));

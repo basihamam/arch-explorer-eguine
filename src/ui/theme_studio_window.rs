@@ -252,8 +252,15 @@ pub enum StudioPaneTab {
 pub struct ThemeStudioApp {
     pub engine: ThemeEngine,
     pub target: StudioTarget,
+    pub draft_main_id: String,
+    pub draft_main_theme: AexTheme,
     pub chooser_working: AexTheme,
+    pub saved_main_checkpoint: (String, AexTheme),
+    pub saved_chooser_checkpoint: (String, AexTheme),
     pub perf: crate::state::PerfSettings,
+    pub saved_perf: crate::state::PerfSettings,
+    pub main_dirty: bool,
+    pub chooser_dirty: bool,
     pub selected_component: String,
     pub active_tab: StudioPaneTab,
     pub auto_apply_css: bool,
@@ -277,25 +284,35 @@ impl ThemeStudioApp {
         s.is_live_window = true;
         touch_studio_heartbeat();
         s.last_heartbeat_at = Some(std::time::Instant::now());
-        cc.egui_ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&s.engine.active));
+        cc.egui_ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&s.draft_main_theme));
         s
     }
 
     pub fn new_headless() -> Self {
         let mut engine = ThemeEngine::init();
         let perf = crate::state::load_perf_settings();
-        let chooser_base = if perf.chooser_theme_id.trim().is_empty() {
-            engine.active_id.clone()
+        let main_id = engine.active_id.clone();
+        let main_theme = engine.active.clone();
+        let chooser_saved_id = perf.chooser_theme_id.clone();
+        let chooser_base = if chooser_saved_id.trim().is_empty() {
+            main_id.clone()
         } else {
-            perf.chooser_theme_id.clone()
+            chooser_saved_id.clone()
         };
         let chooser_working = engine.chooser_theme_for_edit(&chooser_base);
-        let accent = engine.active.colors.accent.clone();
+        let accent = main_theme.colors.accent.clone();
         Self {
             engine,
             target: StudioTarget::Main,
-            chooser_working,
+            draft_main_id: main_id.clone(),
+            draft_main_theme: main_theme.clone(),
+            chooser_working: chooser_working.clone(),
+            saved_main_checkpoint: (main_id, main_theme),
+            saved_chooser_checkpoint: (chooser_saved_id, chooser_working),
+            saved_perf: perf.clone(),
             perf,
+            main_dirty: false,
+            chooser_dirty: false,
             selected_component: "file_card".to_string(),
             active_tab: StudioPaneTab::ThemesAndEffects,
             auto_apply_css: true,
@@ -304,7 +321,7 @@ impl ThemeStudioApp {
             new_ext_badge: String::new(),
             import_path: String::new(),
             status_msg: Some((
-                "Canlı Senkron Aktif — Yaptığın tüm değişiklikler açık Arch Explorer / Dosya Seçici penceresinde otomatik görünür".into(),
+                "Canlı Önizleme Aktif — Değişiklikler açık pencerede önizlenir; kalıcı olması için Kaydet'e basın".into(),
                 true,
             )),
             discovered_bundles: crate::theme::discover_importable_bundles(),
@@ -318,41 +335,203 @@ impl ThemeStudioApp {
     pub fn set_target_mode(&mut self, tgt: StudioTarget, ctx: &Context) {
         self.target = tgt;
         if tgt == StudioTarget::Chooser {
-            let base = self.chooser_base_id();
-            self.chooser_working = self.engine.chooser_theme_for_edit(&base);
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
         } else {
-            ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.engine.active));
+            ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.draft_main_theme));
         }
         ctx.request_repaint();
     }
 
     fn chooser_base_id(&self) -> String {
         if self.perf.chooser_theme_id.trim().is_empty() {
-            self.engine.active_id.trim().trim_end_matches(".aex").to_string()
+            self.draft_main_id.trim().trim_end_matches(".aex").to_string()
         } else {
             self.perf.chooser_theme_id.trim().trim_end_matches(".aex").to_string()
         }
     }
 
+    /// Ana temalar (`default`, `agnes-tachyon`, `kasane-teto` vb.) değiştirilmek istendiğinde
+    /// orijinal temayı korumak için otomatik `<id>-1` taslağına dallandırır.
+    pub fn fork_active_draft_if_protected(&mut self, working: &mut AexTheme) -> bool {
+        let cur_id = match self.target {
+            StudioTarget::Main => self.draft_main_id.clone(),
+            StudioTarget::Chooser => self.chooser_base_id(),
+        };
+        if !crate::theme::is_protected_base_theme(&cur_id) {
+            return false;
+        }
+        let forked = crate::theme::next_forked_theme_id(&cur_id, &self.engine.available);
+        crate::theme::absolutize_relative_assets(working);
+        working.meta.name = forked.clone();
+        match self.target {
+            StudioTarget::Main => self.draft_main_id = forked.clone(),
+            StudioTarget::Chooser => self.perf.chooser_theme_id = forked.clone(),
+        }
+        self.status_msg = Some((
+            format!("Ana tema korundu — yeni kopya üzerinde düzenleniyor: {}", forked),
+            true,
+        ));
+        true
+    }
+
+    /// Seçili hedefteki (Ana Uygulama veya Dosya Seçici) değişiklikleri en son kayıt noktasına geri alır.
+    pub fn reset_active_target_to_checkpoint(&mut self, ctx: &Context) {
+        match self.target {
+            StudioTarget::Main => {
+                self.draft_main_id = self.saved_main_checkpoint.0.clone();
+                self.draft_main_theme = self.saved_main_checkpoint.1.clone();
+                self.perf.ui_scale = self.saved_perf.ui_scale;
+                self.perf.font_scale = self.saved_perf.font_scale;
+                self.perf.icon_scale = self.saved_perf.icon_scale;
+                self.perf.context_menu_scale = self.saved_perf.context_menu_scale;
+                self.main_dirty = false;
+                if self.is_live_window {
+                    crate::theme::clear_studio_preview_main();
+                }
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.draft_main_theme));
+                self.status_msg = Some((
+                    format!("Ana tema son kayıt noktasına sıfırlandı: {}", self.draft_main_id),
+                    true,
+                ));
+            }
+            StudioTarget::Chooser => {
+                self.perf.chooser_theme_id = self.saved_chooser_checkpoint.0.clone();
+                self.chooser_working = self.saved_chooser_checkpoint.1.clone();
+                self.perf.chooser_ui_scale = self.saved_perf.chooser_ui_scale;
+                self.perf.chooser_view_scale = self.saved_perf.chooser_view_scale;
+                self.perf.chooser_sidebar_width = self.saved_perf.chooser_sidebar_width;
+                self.perf.font_scale = self.saved_perf.font_scale;
+                self.chooser_dirty = false;
+                if self.is_live_window {
+                    crate::theme::clear_studio_preview_chooser();
+                }
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
+                let disp = if self.perf.chooser_theme_id.trim().is_empty() {
+                    "Ana Tema Paylaşımı".to_string()
+                } else {
+                    self.perf.chooser_theme_id.clone()
+                };
+                self.status_msg = Some((
+                    format!("Dosya Seçici son kayıt noktasına sıfırlandı: {}", disp),
+                    true,
+                ));
+            }
+        }
+        self.pending_live_sync_at = None;
+        self.pending_perf_sync_at = None;
+        if self.is_live_window {
+            if !self.main_dirty && !self.chooser_dirty {
+                crate::state::clear_studio_preview_perf();
+            } else {
+                crate::state::save_studio_preview_perf(&self.perf);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn commit_save_active_target(&mut self, working: &mut AexTheme, ctx: &Context) {
+        crate::theme::external_style::apply_custom_css_rules(working);
+        match self.target {
+            StudioTarget::Main => {
+                if self.main_dirty && crate::theme::is_protected_base_theme(&self.draft_main_id) {
+                    let _ = self.fork_active_draft_if_protected(working);
+                }
+                crate::theme::absolutize_relative_assets(working);
+                self.draft_main_theme = working.clone();
+                self.engine.active_id = self.draft_main_id.clone();
+                self.engine.active = working.clone();
+                self.engine.save_active_theme();
+                self.saved_perf.ui_scale = self.perf.ui_scale;
+                self.saved_perf.font_scale = self.perf.font_scale;
+                self.saved_perf.icon_scale = self.perf.icon_scale;
+                self.saved_perf.context_menu_scale = self.perf.context_menu_scale;
+                crate::state::save_perf_settings_to_disk(&self.saved_perf);
+                self.saved_main_checkpoint = (self.draft_main_id.clone(), self.draft_main_theme.clone());
+                self.main_dirty = false;
+                if self.is_live_window {
+                    crate::theme::clear_studio_preview_main();
+                }
+                self.engine.refresh_available();
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.draft_main_theme));
+                self.status_msg = Some((
+                    format!(
+                        "Kalıcı olarak kaydedildi: {} ({})",
+                        self.draft_main_theme.meta.name,
+                        crate::theme::main_theme_filename(&self.draft_main_id)
+                    ),
+                    true,
+                ));
+            }
+            StudioTarget::Chooser => {
+                let chooser_base = self.chooser_base_id();
+                if self.chooser_dirty && crate::theme::is_protected_base_theme(&chooser_base) {
+                    let _ = self.fork_active_draft_if_protected(working);
+                }
+                crate::theme::absolutize_relative_assets(working);
+                self.chooser_working = working.clone();
+                let save_id = self.perf.chooser_theme_id.trim().to_string();
+                if save_id.is_empty() {
+                    crate::theme::save_chooser_theme_name("");
+                } else {
+                    self.engine.save_chooser_theme(&save_id, &self.chooser_working);
+                }
+                self.saved_perf.chooser_theme_id = save_id.clone();
+                self.saved_perf.chooser_ui_scale = self.perf.chooser_ui_scale;
+                self.saved_perf.chooser_view_scale = self.perf.chooser_view_scale;
+                self.saved_perf.chooser_sidebar_width = self.perf.chooser_sidebar_width;
+                self.saved_perf.font_scale = self.perf.font_scale;
+                crate::state::save_perf_settings_to_disk(&self.saved_perf);
+                self.saved_chooser_checkpoint = (save_id.clone(), self.chooser_working.clone());
+                self.chooser_dirty = false;
+                if self.is_live_window {
+                    crate::theme::clear_studio_preview_chooser();
+                }
+                self.engine.refresh_available();
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
+                let badge = if save_id.is_empty() {
+                    "Ana Tema Paylaşımı".to_string()
+                } else {
+                    crate::theme::chooser_theme_filename(&save_id)
+                };
+                self.status_msg = Some((
+                    format!("Dosya Seçici teması kalıcı kaydedildi: {}", badge),
+                    true,
+                ));
+            }
+        }
+        self.pending_live_sync_at = None;
+        self.pending_perf_sync_at = None;
+        if self.is_live_window {
+            if !self.main_dirty && !self.chooser_dirty {
+                crate::state::clear_studio_preview_perf();
+            } else {
+                crate::state::save_studio_preview_perf(&self.perf);
+            }
+        }
+        ctx.request_repaint();
+    }
+
     pub fn render_workspace(&mut self, ctx: &Context) {
         ctx.tessellation_options_mut(|o| {
-            o.feathering = !self.perf.crisp_fonts;
+            o.feathering = true;
             o.round_text_to_pixels = true;
         });
 
         let mut working = match self.target {
-            StudioTarget::Main => self.engine.active.clone(),
+            StudioTarget::Main => self.draft_main_theme.clone(),
             StudioTarget::Chooser => self.chooser_working.clone(),
         };
         let ui_theme = working.clone();
         let c = ui_theme.colors.clone();
         let s = ui_theme.shape.clone();
         let mut dirty = false;
-        let mut save_now = false;
+        let mut flush_preview_now = false;
+        let mut commit_save_now = false;
+        let mut reset_now = false;
         let mut perf_dirty = false;
+        let mut switched_base_theme_only = false;
 
-        // ── Top Bar: Target Switcher + Theme Picker + Save ────────────────────
+        // ── Top Bar: Target Switcher + Theme Picker + Reset + Save ────────────
         egui::TopBottomPanel::top("studio_top_bar")
             .exact_height(50.0)
             .frame(egui::Frame {
@@ -389,39 +568,56 @@ impl ThemeStudioApp {
                         {
                             self.set_target_mode(tgt, ctx);
                             working = match self.target {
-                                StudioTarget::Main => self.engine.active.clone(),
+                                StudioTarget::Main => self.draft_main_theme.clone(),
                                 StudioTarget::Chooser => self.chooser_working.clone(),
                             };
                         }
                     }
 
                     ui.add_space(8.0);
+                    let cur_dirty = match self.target {
+                        StudioTarget::Main => self.main_dirty,
+                        StudioTarget::Chooser => self.chooser_dirty,
+                    };
                     let file_badge = match self.target {
-                        StudioTarget::Main => crate::theme::main_theme_filename(&self.engine.active_id),
+                        StudioTarget::Main => crate::theme::main_theme_filename(&self.draft_main_id),
                         StudioTarget::Chooser => crate::theme::chooser_theme_filename(&self.chooser_base_id()),
                     };
+                    let picker_txt = if cur_dirty {
+                        format!("{} ({}) *", working.meta.name, file_badge)
+                    } else {
+                        format!("{} ({})", working.meta.name, file_badge)
+                    };
                     egui::ComboBox::from_id_salt("studio_theme_picker")
-                        .width(210.0)
-                        .selected_text(format!("{} ({})", working.meta.name, file_badge))
+                        .width(220.0)
+                        .selected_text(picker_txt)
                         .show_ui(ui, |ui| {
                             let avail = self.engine.available.clone();
                             for meta in avail {
                                 let is_cur = match self.target {
-                                    StudioTarget::Main => self.engine.active_id == meta.id,
+                                    StudioTarget::Main => self.draft_main_id == meta.id,
                                     StudioTarget::Chooser => self.chooser_base_id() == meta.id,
                                 };
                                 if ui.selectable_label(is_cur, format!("{} [{}]", meta.name, meta.id)).clicked() {
                                     if self.target == StudioTarget::Main {
-                                        self.engine.switch_to(&meta.id, ctx);
-                                        working = self.engine.active.clone();
+                                        let (th, _) = crate::theme::load_theme_with_watches(&meta.id)
+                                            .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
+                                        self.draft_main_id = meta.id.clone();
+                                        self.draft_main_theme = th.clone();
+                                        working = th;
                                     } else {
                                         self.perf.chooser_theme_id = meta.id.clone();
-                                        crate::state::save_perf_settings_to_disk(&self.perf);
                                         self.chooser_working = self.engine.chooser_theme_for_edit(&meta.id);
-                                        self.engine.save_chooser_theme(&meta.id, &self.chooser_working);
                                         working = self.chooser_working.clone();
                                     }
-                                    self.status_msg = Some((format!("Tema açıldı: {}", meta.name), true));
+                                    switched_base_theme_only = true;
+                                    dirty = true;
+                                    flush_preview_now = true;
+                                    perf_dirty = true;
+                                    self.status_msg = Some((
+                                        format!("Tema önizleniyor: {} (Kaydet'e basılmadan diske yazılmaz)", meta.name),
+                                        true,
+                                    ));
                                 }
                             }
                         });
@@ -437,28 +633,45 @@ impl ThemeStudioApp {
                             .clicked()
                         {
                             self.perf.chooser_theme_id.clear();
-                            crate::theme::save_chooser_theme_name("");
-                            crate::state::save_perf_settings_to_disk(&self.perf);
-                            self.engine.invalidate_chooser_theme_cache();
-                            self.chooser_working = self.engine.active.clone();
+                            self.chooser_working = self.draft_main_theme.clone();
                             working = self.chooser_working.clone();
-                            self.status_msg = Some(("Dosya Seçici ana temayı paylaşacak şekilde sıfırlandı".into(), true));
+                            switched_base_theme_only = true;
+                            dirty = true;
+                            flush_preview_now = true;
+                            perf_dirty = true;
+                            self.status_msg = Some(("Ana temayı paylaşma önizleniyor — kaydetmek için Kaydet'e basın".into(), true));
                         }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_lbl = if cur_dirty { "Kaydet *" } else { "Kaydet" };
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Kaydet & Canlı Uygula").color(Color32::WHITE).size(12.0).strong())
+                                egui::Button::new(RichText::new(save_lbl).color(Color32::WHITE).size(12.0).strong())
                                     .fill(c.accent())
                                     .stroke(Stroke::NONE)
                                     .rounding(Rounding::same(s.radius_sm)),
                             )
                             .clicked()
                         {
-                            crate::theme::external_style::apply_custom_css_rules(&mut working);
-                            dirty = true;
-                            save_now = true;
+                            commit_save_now = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Sıfırla")
+                                        .color(if cur_dirty { c.warning() } else { c.text_secondary() })
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .fill(c.bg_surface0())
+                                .stroke(Stroke::new(1.0_f32, if cur_dirty { c.warning() } else { c.border() }))
+                                .rounding(Rounding::same(s.radius_sm)),
+                            )
+                            .on_hover_text("Yapılan değişiklikleri en son kayıt noktasına geri alır")
+                            .clicked()
+                        {
+                            reset_now = true;
                         }
                         if ui
                             .add(
@@ -483,12 +696,12 @@ impl ThemeStudioApp {
 
         if self.is_live_window {
             let now = std::time::Instant::now();
-            if self.last_heartbeat_at.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_millis(1200)) {
+            if self.last_heartbeat_at.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_millis(1000)) {
                 touch_studio_heartbeat();
                 self.last_heartbeat_at = Some(now);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(
-                if self.pending_live_sync_at.is_some() || self.pending_perf_sync_at.is_some() { 90 } else { 1100 },
+                if self.pending_live_sync_at.is_some() || self.pending_perf_sync_at.is_some() { 70 } else { 900 },
             ));
         }
 
@@ -544,79 +757,100 @@ impl ThemeStudioApp {
                     .show(ui, |ui| {
                         match self.active_tab {
                             StudioPaneTab::ThemesAndEffects => {
-                                self.render_themes_and_effects_tab(ui, &ui_theme, &mut working, &mut dirty, &mut save_now, &mut perf_dirty, ctx);
+                                self.render_themes_and_effects_tab(
+                                    ui,
+                                    &ui_theme,
+                                    &mut working,
+                                    &mut dirty,
+                                    &mut flush_preview_now,
+                                    &mut perf_dirty,
+                                    &mut switched_base_theme_only,
+                                    ctx,
+                                );
                             }
                             StudioPaneTab::Visual => {
-                                self.render_visual_tab(ui, &ui_theme, &mut working, &mut dirty, &mut save_now);
+                                self.render_visual_tab(ui, &ui_theme, &mut working, &mut dirty, &mut flush_preview_now);
                             }
                             StudioPaneTab::CssEditor => {
-                                self.render_css_editor_tab(ui, &ui_theme, &mut working, &mut dirty, &mut save_now);
+                                self.render_css_editor_tab(ui, &ui_theme, &mut working, &mut dirty, &mut flush_preview_now);
                             }
                             StudioPaneTab::Extensions => {
-                                self.render_extensions_tab(ui, &ui_theme, &mut working, &mut dirty, &mut save_now);
+                                self.render_extensions_tab(ui, &ui_theme, &mut working, &mut dirty, &mut flush_preview_now);
                             }
                             StudioPaneTab::Bundles => {
-                                self.render_bundles_tab(ui, &ui_theme, &mut working, &mut dirty, &mut save_now, ctx);
+                                self.render_bundles_tab(ui, &ui_theme, &mut working, &mut dirty, &mut flush_preview_now, ctx);
                             }
                         }
                     });
             });
 
+        if reset_now {
+            self.reset_active_target_to_checkpoint(ctx);
+            return;
+        }
+
+        if commit_save_now {
+            self.commit_save_active_target(&mut working, ctx);
+            return;
+        }
+
         if perf_dirty {
-            crate::state::save_perf_settings_to_disk(&self.perf);
+            match self.target {
+                StudioTarget::Main => self.main_dirty = true,
+                StudioTarget::Chooser => self.chooser_dirty = true,
+            }
+            if self.is_live_window {
+                crate::state::save_studio_preview_perf(&self.perf);
+            }
             self.pending_perf_sync_at = None;
         } else if let Some(t0) = self.pending_perf_sync_at {
-            if t0.elapsed() >= std::time::Duration::from_millis(180) {
-                crate::state::save_perf_settings_to_disk(&self.perf);
+            if t0.elapsed() >= std::time::Duration::from_millis(90) {
+                match self.target {
+                    StudioTarget::Main => self.main_dirty = true,
+                    StudioTarget::Chooser => self.chooser_dirty = true,
+                }
+                if self.is_live_window {
+                    crate::state::save_studio_preview_perf(&self.perf);
+                }
                 self.pending_perf_sync_at = None;
             }
         }
 
         if dirty {
+            if !switched_base_theme_only {
+                let _ = self.fork_active_draft_if_protected(&mut working);
+            }
             if self.target == StudioTarget::Main {
-                self.engine.active = working.clone();
-                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.engine.active));
+                self.draft_main_theme = working.clone();
+                self.main_dirty = true;
+                ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.draft_main_theme));
             } else {
                 self.chooser_working = working.clone();
+                self.chooser_dirty = true;
                 ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
             }
-            if !save_now {
+            if !flush_preview_now {
                 self.pending_live_sync_at.get_or_insert_with(std::time::Instant::now);
             }
             ctx.request_repaint();
         }
-        if !save_now {
+        if !flush_preview_now {
             if let Some(t0) = self.pending_live_sync_at {
-                if t0.elapsed() >= std::time::Duration::from_millis(180) {
-                    save_now = true;
+                if t0.elapsed() >= std::time::Duration::from_millis(90) {
+                    flush_preview_now = true;
                 }
             }
         }
-        if save_now {
+        if flush_preview_now {
             self.pending_live_sync_at = None;
-            if self.target == StudioTarget::Main {
-                self.engine.save_active_theme();
-                self.status_msg = Some((
-                    format!(
-                        "Ana tema kaydedildi ({}) — Açık Arch Explorer penceresi otomatik güncellendi",
-                        crate::theme::main_theme_filename(&self.engine.active_id)
-                    ),
-                    true,
-                ));
-            } else {
-                let chooser_base = self.chooser_base_id();
-                if self.perf.chooser_theme_id.trim().is_empty() {
-                    self.perf.chooser_theme_id = chooser_base.clone();
-                    crate::state::save_perf_settings_to_disk(&self.perf);
+            if self.is_live_window {
+                if self.target == StudioTarget::Main {
+                    crate::theme::save_studio_preview_main(&self.draft_main_id, &self.draft_main_theme);
+                } else {
+                    let chooser_base = self.chooser_base_id();
+                    crate::theme::save_studio_preview_chooser(&chooser_base, &self.chooser_working);
+                    crate::state::save_studio_preview_perf(&self.perf);
                 }
-                self.engine.save_chooser_theme(&chooser_base, &self.chooser_working);
-                self.status_msg = Some((
-                    format!(
-                        "Seçici teması kaydedildi ({}) — Açık Dosya Seçici otomatik güncellendi",
-                        crate::theme::chooser_theme_filename(&chooser_base)
-                    ),
-                    true,
-                ));
             }
         }
     }
@@ -629,7 +863,8 @@ impl ThemeStudioApp {
         dirty: &mut bool,
         save_now: &mut bool,
         perf_dirty: &mut bool,
-        ctx: &Context,
+        switched_base_theme_only: &mut bool,
+        _ctx: &Context,
     ) {
         let c = &ui_theme.colors;
         let s = &ui_theme.shape;
@@ -643,7 +878,7 @@ impl ThemeStudioApp {
             let avail = self.engine.available.clone();
             for meta in avail {
                 let is_cur = match self.target {
-                    StudioTarget::Main => self.engine.active_id == meta.id,
+                    StudioTarget::Main => self.draft_main_id == meta.id,
                     StudioTarget::Chooser => self.chooser_base_id() == meta.id,
                 };
                 if ui
@@ -661,16 +896,22 @@ impl ThemeStudioApp {
                     && !is_cur
                 {
                     if self.target == StudioTarget::Main {
-                        self.engine.switch_to(&meta.id, ctx);
-                        *working = self.engine.active.clone();
+                        let (th, _) = crate::theme::load_theme_with_watches(&meta.id)
+                            .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
+                        self.draft_main_id = meta.id.clone();
+                        *working = th;
                     } else {
                         self.perf.chooser_theme_id = meta.id.clone();
                         *perf_dirty = true;
-                        self.chooser_working = self.engine.chooser_theme_for_edit(&meta.id);
-                        self.engine.save_chooser_theme(&meta.id, &self.chooser_working);
-                        *working = self.chooser_working.clone();
+                        *working = self.engine.chooser_theme_for_edit(&meta.id);
                     }
-                    self.status_msg = Some((format!("Tema seçildi: {}", meta.name), true));
+                    *switched_base_theme_only = true;
+                    *dirty = true;
+                    *save_now = true;
+                    self.status_msg = Some((
+                        format!("Tema önizleniyor: {} (kalıcı yapmak için Kaydet'e basın)", meta.name),
+                        true,
+                    ));
                 }
             }
         });
@@ -751,9 +992,9 @@ impl ThemeStudioApp {
 
         ui.add_space(12.0);
         let scale_hdr = if self.target == StudioTarget::Chooser {
-            "DOSYA SEÇİCİ ÖLÇEĞİ & YAZI NETLİĞİ"
+            "DOSYA SEÇİCİ ÖLÇEĞİ"
         } else {
-            "ANA PENCERE ÖLÇEĞİ & YAZI NETLİĞİ"
+            "ANA PENCERE ÖLÇEĞİ"
         };
         studio_section(ui, ui_theme, scale_hdr);
         ui.add_space(6.0);
@@ -797,15 +1038,6 @@ impl ThemeStudioApp {
                     scale_save = true;
                 }
             });
-        }
-        if ui
-            .checkbox(
-                &mut self.perf.crisp_fonts,
-                RichText::new("Keskin Yazı Modu (Feathering Kapat + Tam Piksel Font)").color(c.text_secondary()).size(12.0),
-            )
-            .changed()
-        {
-            scale_save = true;
         }
         if scale_save {
             *perf_dirty = true;
@@ -1014,7 +1246,7 @@ impl ThemeStudioApp {
                 *save_now = true;
             }
             if ui
-                .add(egui::Button::new(RichText::new("CSS Uygula & Kaydet").size(11.5).color(Color32::WHITE)).fill(c.accent()))
+                .add(egui::Button::new(RichText::new("CSS Kurallarını Uygula").size(11.5).color(Color32::WHITE)).fill(c.accent()))
                 .clicked()
             {
                 crate::theme::external_style::apply_custom_css_rules(working);
@@ -1175,7 +1407,7 @@ impl ThemeStudioApp {
         studio_section(ui, ui_theme, "HAZIR TEMA PAKETİ (.aexpack + VARLIKLAR) DIŞA / İÇE AKTAR");
         ui.add_space(6.0);
         let clean_id = match self.target {
-            StudioTarget::Main => self.engine.active_id.trim_end_matches(".aex").to_string(),
+            StudioTarget::Main => self.draft_main_id.trim_end_matches(".aex").to_string(),
             StudioTarget::Chooser => crate::theme::chooser_theme_id_for(&self.chooser_base_id()),
         };
         let exp_path = crate::theme::default_bundle_export_path(&clean_id);
@@ -1230,21 +1462,34 @@ impl ThemeStudioApp {
         }
     }
 
-    fn apply_imported_bundle(&mut self, bundle_path: &std::path::Path, working: &mut AexTheme, ctx: &Context) {
+    fn apply_imported_bundle(&mut self, bundle_path: &std::path::Path, working: &mut AexTheme, _ctx: &Context) {
         match crate::theme::import_theme_bundle(bundle_path) {
             Ok((new_id, _)) => {
                 self.engine.refresh_available();
                 if self.target == StudioTarget::Main {
-                    self.engine.switch_to(&new_id, ctx);
-                    *working = self.engine.active.clone();
+                    let (th, _) = crate::theme::load_theme_with_watches(&new_id)
+                        .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
+                    self.draft_main_id = new_id.clone();
+                    self.draft_main_theme = th.clone();
+                    *working = th;
+                    self.main_dirty = true;
+                    if self.is_live_window {
+                        crate::theme::save_studio_preview_main(&self.draft_main_id, &self.draft_main_theme);
+                    }
                 } else {
                     self.perf.chooser_theme_id = new_id.clone();
-                    crate::state::save_perf_settings_to_disk(&self.perf);
                     self.chooser_working = self.engine.chooser_theme_for_edit(&new_id);
-                    self.engine.save_chooser_theme(&new_id, &self.chooser_working);
                     *working = self.chooser_working.clone();
+                    self.chooser_dirty = true;
+                    if self.is_live_window {
+                        crate::theme::save_studio_preview_chooser(&new_id, &self.chooser_working);
+                        crate::state::save_studio_preview_perf(&self.perf);
+                    }
                 }
-                self.status_msg = Some((format!("Tema paketi yüklendi ve uygulandı: {}", new_id), true));
+                self.status_msg = Some((
+                    format!("Tema paketi önizleniyor: {} (kalıcı yapmak için Kaydet'e basın)", new_id),
+                    true,
+                ));
             }
             Err(err) => self.status_msg = Some((err, false)),
         }
@@ -1259,6 +1504,7 @@ impl eframe::App for ThemeStudioApp {
     fn on_exit(&mut self) {
         if self.is_live_window {
             clear_studio_heartbeat();
+            crate::theme::clear_studio_previews();
         }
     }
 }

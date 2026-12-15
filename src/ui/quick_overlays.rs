@@ -812,6 +812,6 @@ fn execute_palette_action(
                 state.notify.warning("Karşılaştırmak için 2 dosya seçin (veya çift panelde 1'er dosya seçin)".into());
             }
         }
-        PaletteAction::Refresh => state.refresh(),
+        PaletteAction::Refresh => state.manual_refresh(),
     }
 }

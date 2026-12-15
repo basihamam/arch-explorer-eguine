@@ -2234,7 +2234,9 @@ impl eframe::App for ArchExplorer {
         self.state.notify.tick();
 
         // 5. Harici tema hot-reload (.aex / theme.scss / theme.lua / Theme Studio canlı senkronu)
+        let studio_open = crate::ui::theme_studio_window::is_studio_heartbeat_active();
         self.theme.tick_hot_reload(ctx);
+        self.theme.tick_studio_preview_hot_reload(ctx, studio_open);
         if self.state.file_chooser.is_some() {
             self.theme
                 .tick_chooser_hot_reload(&self.state.perf_settings.chooser_theme_id, ctx);
@@ -2242,7 +2244,8 @@ impl eframe::App for ArchExplorer {
         let perf_sync_id = egui::Id::new("perf_settings_sync_ts");
         let last_perf_check = ctx.data_mut(|d| d.get_temp::<f64>(perf_sync_id).unwrap_or(-10.0));
         let now_t = ctx.input(|i| i.time);
-        if now_t - last_perf_check >= 0.45 {
+        let perf_interval = if studio_open { 0.08 } else { 0.45 };
+        if now_t - last_perf_check >= perf_interval {
             ctx.data_mut(|d| d.insert_temp(perf_sync_id, now_t));
             let disk_mt = crate::state::perf_settings_path()
                 .metadata()
@@ -2259,6 +2262,31 @@ impl eframe::App for ArchExplorer {
                 ctx.data_mut(|d| d.insert_temp(prev_mt_id, disk_mt));
                 self.state.perf_settings = crate::state::load_perf_settings();
                 self.theme.invalidate_chooser_theme_cache();
+                ctx.request_repaint();
+            }
+
+            if studio_open {
+                let p_prev_mt = crate::state::studio_preview_perf_path()
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let prev_sp_id = egui::Id::new("studio_perf_disk_ms");
+                let prev_sp = ctx.data_mut(|d| d.get_temp::<i64>(prev_sp_id));
+                if prev_sp != Some(p_prev_mt) || (p_prev_mt == 0 && self.state.studio_preview_perf.is_some()) {
+                    ctx.data_mut(|d| d.insert_temp(prev_sp_id, p_prev_mt));
+                    self.state.studio_preview_perf = if p_prev_mt > 0 {
+                        crate::state::load_studio_preview_perf()
+                    } else {
+                        None
+                    };
+                    ctx.request_repaint();
+                }
+            } else if self.state.studio_preview_perf.is_some() {
+                self.state.studio_preview_perf = None;
+                ctx.data_mut(|d| d.remove_temp::<i64>(egui::Id::new("studio_perf_disk_ms")));
                 ctx.request_repaint();
             }
         }
@@ -2283,13 +2311,15 @@ impl eframe::App for ArchExplorer {
         }
 
         // Sync global dragging flag & active workspace focus status into ctx data
+        // İmleç Theme Studio üzerindeyken (veya stüdyo açıkken) Arch Explorer kaynak tasarrufu yavaşlatmasına girmez.
         crate::backend::workspace_activity::register_repaint_ctx(ctx);
         let (main_vp_focused, main_vp_minimized) = ctx.input(|i| (i.viewport().focused, i.viewport().minimized));
-        let main_effective_active = crate::backend::workspace_activity::compute_effective_activity(
-            main_vp_focused,
-            main_vp_minimized,
-            self.state.perf_settings.pause_when_unfocused,
-        );
+        let main_effective_active = (main_vp_minimized != Some(true) && studio_open)
+            || crate::backend::workspace_activity::compute_effective_activity(
+                main_vp_focused,
+                main_vp_minimized,
+                self.state.perf_settings.pause_when_unfocused,
+            );
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("is_file_dragging"), self.state.drag.dragging);
             d.insert_temp(egui::Id::new("drag_sources"), self.state.drag.sources.clone());
@@ -2380,6 +2410,8 @@ impl eframe::App for ArchExplorer {
 
             // J. Notify tick
             sw.state.notify.tick();
+            sw.state.studio_preview_perf = self.state.studio_preview_perf.clone();
+            sw.state.perf_settings = self.state.perf_settings.clone();
 
             let win_id = sw.id;
             let title = format!("Arch Explorer - {}", sw.state.nav.current_path);
@@ -2450,11 +2482,13 @@ impl eframe::App for ArchExplorer {
 
                     let win_tag = format!("win_{:?}", sw.id);
                     let (sub_vp_focused, sub_vp_minimized) = sub_ctx.input(|i| (i.viewport().focused, i.viewport().minimized));
-                    let sub_focused = crate::backend::workspace_activity::compute_effective_activity(
-                        sub_vp_focused,
-                        sub_vp_minimized,
-                        sw_state.perf_settings.pause_when_unfocused,
-                    );
+                    let sub_studio_open = crate::ui::theme_studio_window::is_studio_heartbeat_active();
+                    let sub_focused = (sub_vp_minimized != Some(true) && sub_studio_open)
+                        || crate::backend::workspace_activity::compute_effective_activity(
+                            sub_vp_focused,
+                            sub_vp_minimized,
+                            sw_state.perf_settings.pause_when_unfocused,
+                        );
                     sub_ctx.data_mut(|d| {
                         d.insert_temp(egui::Id::new("is_file_dragging"), sw_state.drag.dragging);
                         d.insert_temp(egui::Id::new("drag_sources"), sw_state.drag.sources.clone());
@@ -2483,10 +2517,8 @@ impl eframe::App for ArchExplorer {
                     if is_active {
                         let interval_ms = if sub_focused { 33 } else { 180 };
                         sub_ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
-                    } else if sub_vp_minimized != Some(true)
-                        && crate::ui::theme_studio_window::is_studio_heartbeat_active()
-                    {
-                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(320));
+                    } else if sub_vp_minimized != Some(true) && sub_studio_open {
+                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(33));
                     }
                 },
             );
@@ -2540,10 +2572,8 @@ impl eframe::App for ArchExplorer {
         if is_active {
             let interval_ms = if win_focused { 33 } else { 180 };
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
-        } else if main_vp_minimized != Some(true)
-            && crate::ui::theme_studio_window::is_studio_heartbeat_active()
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(320));
+        } else if main_vp_minimized != Some(true) && studio_open {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if let Some(rem_secs) = crate::backend::fs_ops::root_session_remaining_secs() {
             // 5 dakikalık root süresi dolduğunda pencere boşta beklese bile otomatik kilitle
             ctx.request_repaint_after(std::time::Duration::from_secs(rem_secs.min(5).max(1)));
@@ -2569,6 +2599,7 @@ impl ArchExplorer {
         let ctx_wants_kbd = ctx.wants_keyboard_input();
         let mut clear_ctx_menu_data = false;
         let mut clear_bulk_rename_data = false;
+        let mut create_new_folder_at_ptr: Option<Option<egui::Pos2>> = None;
 
         ctx.input(|i| {
             // Escape: Sürüklemeyi iptal et
@@ -2699,10 +2730,10 @@ impl ArchExplorer {
                                 .unwrap_or_default();
                             crate::backend::fs_ops::copy_item(src, format!("{}/{}", dest, fname)).ok();
                         }
-                        state.refresh();
+                        state.manual_refresh();
                     }
                 } else {
-                    state.refresh();
+                    state.manual_refresh();
                 }
             }
 
@@ -2715,8 +2746,7 @@ impl ArchExplorer {
             // Ctrl+Shift+N — New Folder
             if chord(Key::N, true, true, false) && !text_input_active && !any_dialog_open {
                 if !ctrl_held { *last_ctrl_time = None; }
-                let path = crate::ui::context_menu::unique_new_folder_path(&state.nav.current_path);
-                crate::ui::context_menu::try_create_dir_or_elevate(state, path);
+                create_new_folder_at_ptr = Some(i.pointer.latest_pos().or_else(|| i.pointer.hover_pos()));
             }
 
             // Ctrl+N — New File
@@ -3171,6 +3201,12 @@ impl ArchExplorer {
             }
         });
 
+        if let Some(ptr_pos) = create_new_folder_at_ptr {
+            let insert_idx =
+                crate::ui::context_menu::resolve_new_folder_insert_index_with_pos(state, Some(ctx), ptr_pos);
+            let path = crate::ui::context_menu::unique_new_folder_path(&state.nav.current_path);
+            crate::ui::context_menu::try_create_dir_or_elevate_at(state, path, insert_idx);
+        }
         if clear_ctx_menu_data {
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::new("ctx_other_open"), false);
@@ -3196,31 +3232,32 @@ impl ArchExplorer {
     ) {
         let is_chooser = state.file_chooser.is_some();
 
-        // theme_engine.active (veya Dosya Seçici için bağımsız chooser_theme_id) + ölçekler uygulanır
-        let desired_zoom = state.perf_settings.effective_ui_scale(is_chooser);
+        // theme_engine.active (veya Theme Studio canlı önizlemesi / Dosya Seçici için bağımsız chooser_theme_id) + ölçekler uygulanır
+        let eff_perf = state
+            .studio_preview_perf
+            .clone()
+            .unwrap_or_else(|| state.perf_settings.clone());
+        let desired_zoom = eff_perf.effective_ui_scale(is_chooser);
         if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(desired_zoom);
         }
-        let base_theme = if is_chooser {
-            theme_engine.resolve_chooser_theme(&state.perf_settings.chooser_theme_id)
+        let (effective_theme_key, base_theme) = if is_chooser {
+            theme_engine.effective_chooser_theme(&eff_perf.chooser_theme_id)
         } else {
-            theme_engine.active.clone()
+            theme_engine.effective_main_theme()
         };
-        let effective_theme_key = if is_chooser && !state.perf_settings.chooser_theme_id.trim().is_empty() {
-            state.perf_settings.chooser_theme_id.clone()
-        } else {
-            theme_engine.active_id.clone()
-        };
-        let theme = state.perf_settings.apply_scales_to_theme(&base_theme);
+        let mut perf_no_crisp = eff_perf.clone();
+        perf_no_crisp.crisp_fonts = false;
+        let theme = perf_no_crisp.apply_scales_to_theme(&base_theme);
         ctx.tessellation_options_mut(|o| {
-            o.feathering = !state.perf_settings.crisp_fonts;
+            o.feathering = true;
             o.round_text_to_pixels = true;
         });
 
         let scale_sig = (
-            (state.perf_settings.font_scale * 100.0).round() as i32,
-            (state.perf_settings.icon_scale * 100.0).round() as i32,
-            state.perf_settings.crisp_fonts,
+            (eff_perf.font_scale * 100.0).round() as i32,
+            (eff_perf.icon_scale * 100.0).round() as i32,
+            false,
             is_chooser,
             effective_theme_key,
         );
@@ -3306,7 +3343,7 @@ impl ArchExplorer {
         } else {
             format!("sidebar_{}", window_tag)
         };
-        let sidebar_default_w = state.perf_settings.effective_sidebar_width(is_chooser, t.layout.sidebar_width);
+        let sidebar_default_w = eff_perf.effective_sidebar_width(is_chooser, t.layout.sidebar_width);
         let sidebar_resp = egui::SidePanel::left(sidebar_id)
             .width_range(120.0..=380.0)
             .default_width(sidebar_default_w)

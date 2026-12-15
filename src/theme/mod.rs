@@ -452,6 +452,135 @@ pub struct ThemeMeta {
     pub builtin:     bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StudioPreviewDoc {
+    pub theme_id: String,
+    pub theme: AexTheme,
+}
+
+/// Ana/yerleşik temalar üzerinde düzenleme yapıldığında korunan temel tema mı?
+pub fn is_protected_base_theme(id: &str) -> bool {
+    let clean = id.trim().trim_end_matches(".aex");
+    defaults::builtin_themes().contains_key(clean) || clean == "kasane-teto"
+}
+
+/// Bir ana tema kopyalanarak düzenlenmek istendiğinde sıradaki benzersiz ismi üretir (`default` -> `default-1`).
+pub fn next_forked_theme_id(base_id: &str, existing: &[ThemeMeta]) -> String {
+    let clean = base_id.trim().trim_end_matches(".aex");
+    let root = if clean.is_empty() { "default" } else { clean };
+    let themes_dir = custom_themes_dir();
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{}-{}", root, n);
+        let in_list = existing.iter().any(|m| m.id == cand);
+        let on_disk = themes_dir.as_ref().map_or(false, |d| {
+            d.join(format!("{}.aex", cand)).exists() || d.join(&cand).exists()
+        });
+        if !in_list && !on_disk {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Göreli görsel varlık yollarını mutlak yola çevirir ki kopyalanan (forked) temalar da varlıklarını korusun.
+pub fn absolutize_relative_assets(theme: &mut AexTheme) {
+    let base = theme.assets.base_dir.clone();
+    let resolve_slot = |slot: &mut String, base_dir: &Option<PathBuf>| {
+        let trimmed = slot.trim().to_string();
+        if trimmed.is_empty() || trimmed.starts_with("~/") || Path::new(&trimmed).is_absolute() {
+            return;
+        }
+        if let Some(ref b) = base_dir {
+            let joined = b.join(&trimmed);
+            if joined.exists() {
+                *slot = joined.to_string_lossy().to_string();
+            }
+        }
+    };
+    resolve_slot(&mut theme.assets.wallpaper, &base);
+    resolve_slot(&mut theme.assets.sidebar_image, &base);
+    resolve_slot(&mut theme.assets.preview_image, &base);
+    resolve_slot(&mut theme.assets.mascot_gif, &base);
+    resolve_slot(&mut theme.assets.banner_image, &base);
+}
+
+pub fn studio_preview_main_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join(".studio_preview_main.toml")
+}
+
+pub fn studio_preview_chooser_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join(".studio_preview_chooser.toml")
+}
+
+pub fn save_studio_preview_main(theme_id: &str, theme: &AexTheme) {
+    let mut doc_theme = theme.clone();
+    external_style::apply_custom_css_rules(&mut doc_theme);
+    absolutize_relative_assets(&mut doc_theme);
+    let doc = StudioPreviewDoc {
+        theme_id: theme_id.to_string(),
+        theme: doc_theme,
+    };
+    let p = studio_preview_main_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = toml::to_string_pretty(&doc) {
+        let _ = fs::write(p, s);
+    }
+}
+
+pub fn load_studio_preview_main() -> Option<(String, AexTheme)> {
+    let p = studio_preview_main_path();
+    let txt = fs::read_to_string(&p).ok()?;
+    let doc: StudioPreviewDoc = toml::from_str(&txt).ok()?;
+    Some((doc.theme_id, doc.theme))
+}
+
+pub fn save_studio_preview_chooser(base_id: &str, theme: &AexTheme) {
+    let mut doc_theme = theme.clone();
+    external_style::apply_custom_css_rules(&mut doc_theme);
+    absolutize_relative_assets(&mut doc_theme);
+    let doc = StudioPreviewDoc {
+        theme_id: base_id.to_string(),
+        theme: doc_theme,
+    };
+    let p = studio_preview_chooser_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = toml::to_string_pretty(&doc) {
+        let _ = fs::write(p, s);
+    }
+}
+
+pub fn load_studio_preview_chooser() -> Option<(String, AexTheme)> {
+    let p = studio_preview_chooser_path();
+    let txt = fs::read_to_string(&p).ok()?;
+    let doc: StudioPreviewDoc = toml::from_str(&txt).ok()?;
+    Some((doc.theme_id, doc.theme))
+}
+
+pub fn clear_studio_preview_main() {
+    let _ = fs::remove_file(studio_preview_main_path());
+}
+
+pub fn clear_studio_preview_chooser() {
+    let _ = fs::remove_file(studio_preview_chooser_path());
+}
+
+pub fn clear_studio_previews() {
+    clear_studio_preview_main();
+    clear_studio_preview_chooser();
+    crate::state::clear_studio_preview_perf();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ThemeEngine — runtime'da aktif tema + hot-reload
 // ─────────────────────────────────────────────────────────────────────────────
@@ -466,6 +595,11 @@ pub struct ThemeEngine {
     chooser_last_check: std::time::Instant,
     chooser_cached_id: Option<String>,
     chooser_cached_theme: Option<AexTheme>,
+    pub studio_preview_main: Option<(String, AexTheme)>,
+    pub studio_preview_chooser: Option<(String, AexTheme)>,
+    studio_preview_last_check: std::time::Instant,
+    studio_preview_main_mt: Option<SystemTime>,
+    studio_preview_chooser_mt: Option<SystemTime>,
 }
 
 impl ThemeEngine {
@@ -490,6 +624,11 @@ impl ThemeEngine {
             chooser_last_check: std::time::Instant::now(),
             chooser_cached_id: None,
             chooser_cached_theme: None,
+            studio_preview_main: None,
+            studio_preview_chooser: None,
+            studio_preview_last_check: std::time::Instant::now(),
+            studio_preview_main_mt: None,
+            studio_preview_chooser_mt: None,
         }
     }
 
@@ -668,6 +807,66 @@ impl ThemeEngine {
         };
         self.chooser_cached_id = Some(expected);
         self.chooser_cached_theme = Some(theme);
+    }
+
+    /// Theme Studio açıkken geçici canlı önizleme katmanını okur/temizler; Kaydet'e basılmadan kalıcı dosyaları bozmaz.
+    pub fn tick_studio_preview_hot_reload(&mut self, ctx: &egui::Context, studio_active: bool) {
+        if !studio_active {
+            if self.studio_preview_main.is_some() || self.studio_preview_chooser.is_some() {
+                self.studio_preview_main = None;
+                self.studio_preview_chooser = None;
+                self.studio_preview_main_mt = None;
+                self.studio_preview_chooser_mt = None;
+                ctx.set_style(egui_bridge::aex_to_egui_style(&self.active));
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.studio_preview_last_check.elapsed().as_secs_f32() < 0.06 {
+            return;
+        }
+        self.studio_preview_last_check = std::time::Instant::now();
+
+        let main_mt = studio_preview_main_path().metadata().ok().and_then(|m| m.modified().ok());
+        if main_mt != self.studio_preview_main_mt || (main_mt.is_none() && self.studio_preview_main.is_some()) {
+            self.studio_preview_main_mt = main_mt;
+            self.studio_preview_main = load_studio_preview_main();
+            if let Some((_, ref th)) = self.studio_preview_main {
+                ctx.set_style(egui_bridge::aex_to_egui_style(th));
+            } else {
+                ctx.set_style(egui_bridge::aex_to_egui_style(&self.active));
+            }
+            ctx.request_repaint();
+        }
+
+        let chooser_mt = studio_preview_chooser_path().metadata().ok().and_then(|m| m.modified().ok());
+        if chooser_mt != self.studio_preview_chooser_mt || (chooser_mt.is_none() && self.studio_preview_chooser.is_some()) {
+            self.studio_preview_chooser_mt = chooser_mt;
+            self.studio_preview_chooser = load_studio_preview_chooser();
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn effective_main_theme(&self) -> (String, AexTheme) {
+        if let Some((ref id, ref th)) = self.studio_preview_main {
+            (id.clone(), th.clone())
+        } else {
+            (self.active_id.clone(), self.active.clone())
+        }
+    }
+
+    pub fn effective_chooser_theme(&mut self, theme_id: &str) -> (String, AexTheme) {
+        if let Some((ref id, ref th)) = self.studio_preview_chooser {
+            (id.clone(), th.clone())
+        } else {
+            let eff_id = if theme_id.trim().is_empty() {
+                self.active_id.clone()
+            } else {
+                theme_id.to_string()
+            };
+            let th = self.resolve_chooser_theme(theme_id);
+            (eff_id, th)
+        }
     }
 
     /// Tema değiştir
