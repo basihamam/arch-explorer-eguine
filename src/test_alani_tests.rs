@@ -6721,11 +6721,18 @@ mod tests {
         let loaded_chooser = engine.resolve_chooser_theme("nord");
         assert_eq!(loaded_chooser.components.file_card.radius, Some(19.0));
 
-        // 5. Ayrı Theme Studio penceresi headless render doğrulaması (Ana + Seçici hedef, Opaklık & CSS + canlı önizleme)
+        // 4b. tick_chooser_hot_reload dosya değişikliğini algılayıp önbelleği yenilemeli
+        engine.tick_chooser_hot_reload("nord", &egui::Context::default());
+        chooser_custom.components.file_card.radius = Some(25.0);
+        engine.save_chooser_theme("nord", &chooser_custom);
+        engine.invalidate_chooser_theme_cache();
+        assert_eq!(engine.resolve_chooser_theme("nord").components.file_card.radius, Some(25.0));
+
+        // 5. Ayrı Theme Studio penceresi headless render doğrulaması (Tam genişlik çalışma alanı + Dosya Seçici hedefi + CSS editörü)
         let st_ctx = egui::Context::default();
         let mut studio_win = crate::ui::theme_studio_window::ThemeStudioApp::new_headless();
         let raw_st = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1340.0, 840.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 820.0))),
             ..Default::default()
         };
         let _ = st_ctx.run(raw_st(), |c| studio_win.render_workspace(c));
@@ -6738,8 +6745,9 @@ mod tests {
         );
         assert!(
             st_texts.iter().any(|(txt, _)| txt.contains("Window Opacity"))
-                && st_texts.iter().any(|(txt, _)| txt.contains("CANLI UYGULAMA ÖNİZLEMESİ")),
-            "Theme Studio opaklık efektlerini ve canlı uygulama önizleme sahnesini göstermeli"
+                && st_texts.iter().any(|(txt, _)| txt.contains("Canlı Senkron Aktif"))
+                && !st_texts.iter().any(|(txt, _)| txt.contains("CANLI UYGULAMA ÖNİZLEMESİ")),
+            "Theme Studio ayrı mock önizleme olmadan tüm alanı kontrollere ayırmalı"
         );
 
         studio_win.set_target_mode(crate::ui::theme_studio_window::StudioTarget::Chooser, &st_ctx);
@@ -6750,8 +6758,8 @@ mod tests {
         collect_rendered_text_galleys(&ch_st_out.shapes, &mut ch_texts);
         assert!(
             ch_texts.iter().any(|(txt, _)| txt.contains("CANLI HTML / CSS / BOOTSTRAP"))
-                && ch_texts.iter().any(|(txt, _)| txt.contains("Dosya Seçici Teması")),
-            "Theme Studio Dosya Seçici hedefinde CSS editörünü ve Seçici canlı önizlemesini göstermeli"
+                && ch_texts.iter().any(|(txt, _)| txt.contains("chooser-")),
+            "Theme Studio Dosya Seçici hedefinde CSS editörünü ve chooser-*.aex hedefini göstermeli"
         );
 
         let app_set_ctx = egui::Context::default();

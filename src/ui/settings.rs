@@ -305,7 +305,7 @@ fn tab_appearance(ui: &mut Ui, t: &AexTheme, state: &mut AppState, engine: &mut 
     .show(ui, |ui| {
         ui.label(
             RichText::new(
-                "Tüm canlı CSS/Bootstrap kodlaması, saydamlık/blur efektleri, duvar kağıdı/maskot varlıkları, 14 UI öğesi ve Dosya Seçici temalandırması geniş canlı uygulama önizlemeli ayrı Theme Studio penceresinden yönetilir.",
+                "Tüm canlı CSS/Bootstrap kodlaması, saydamlık/blur efektleri, duvar kağıdı/maskot varlıkları, 14 UI öğesi ve Dosya Seçici temalandırması geniş ayrı Theme Studio penceresinden yönetilir; değişiklikler açık Arch Explorer ve Dosya Seçici pencerelerine anında yansır.",
             )
             .color(c.text_secondary())
             .size(t.typography.size_xs),

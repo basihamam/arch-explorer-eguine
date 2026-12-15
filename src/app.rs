@@ -2235,6 +2235,10 @@ impl eframe::App for ArchExplorer {
 
         // 5. Harici tema hot-reload (.aex / theme.scss / theme.lua / Theme Studio canlı senkronu)
         self.theme.tick_hot_reload(ctx);
+        if self.state.file_chooser.is_some() {
+            self.theme
+                .tick_chooser_hot_reload(&self.state.perf_settings.chooser_theme_id, ctx);
+        }
         let perf_sync_id = egui::Id::new("perf_settings_sync_ts");
         let last_perf_check = ctx.data_mut(|d| d.get_temp::<f64>(perf_sync_id).unwrap_or(-10.0));
         let now_t = ctx.input(|i| i.time);
@@ -2479,6 +2483,10 @@ impl eframe::App for ArchExplorer {
                     if is_active {
                         let interval_ms = if sub_focused { 33 } else { 180 };
                         sub_ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
+                    } else if sub_vp_minimized != Some(true)
+                        && crate::ui::theme_studio_window::is_studio_heartbeat_active()
+                    {
+                        sub_ctx.request_repaint_after(std::time::Duration::from_millis(320));
                     }
                 },
             );
@@ -2532,6 +2540,10 @@ impl eframe::App for ArchExplorer {
         if is_active {
             let interval_ms = if win_focused { 33 } else { 180 };
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
+        } else if main_vp_minimized != Some(true)
+            && crate::ui::theme_studio_window::is_studio_heartbeat_active()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(320));
         } else if let Some(rem_secs) = crate::backend::fs_ops::root_session_remaining_secs() {
             // 5 dakikalık root süresi dolduğunda pencere boşta beklese bile otomatik kilitle
             ctx.request_repaint_after(std::time::Duration::from_secs(rem_secs.min(5).max(1)));

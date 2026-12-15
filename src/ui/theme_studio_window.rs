@@ -7,7 +7,6 @@ use crate::theme::{
     types::{AexTheme, COMPONENT_META, ElementStyle, IconStyle, hex_to_color32},
     ThemeEngine,
 };
-use super::icon;
 
 pub fn spawn_theme_studio_process() -> Result<(), String> {
     spawn_theme_studio_process_with_target(false)
@@ -23,6 +22,40 @@ pub fn spawn_theme_studio_process_with_target(for_chooser: bool) -> Result<(), S
     cmd.spawn()
         .map_err(|e| format!("Theme Studio penceresi başlatılamadı: {}", e))?;
     Ok(())
+}
+
+pub fn studio_heartbeat_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("arch-explorer")
+        .join(".theme_studio_live")
+}
+
+pub fn touch_studio_heartbeat() {
+    let p = studio_heartbeat_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = std::fs::write(&p, format!("{}", ts));
+}
+
+pub fn is_studio_heartbeat_active() -> bool {
+    let p = studio_heartbeat_path();
+    match p.metadata().and_then(|m| m.modified()) {
+        Ok(mt) => mt
+            .elapsed()
+            .map(|d| d < std::time::Duration::from_secs(4))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+pub fn clear_studio_heartbeat() {
+    let _ = std::fs::remove_file(studio_heartbeat_path());
 }
 
 fn format_color32_hex(c32: Color32) -> String {
@@ -216,13 +249,6 @@ pub enum StudioPaneTab {
     Bundles,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PreviewMode {
-    MainCards,
-    MainList,
-    FileChooser,
-}
-
 pub struct ThemeStudioApp {
     pub engine: ThemeEngine,
     pub target: StudioTarget,
@@ -230,8 +256,6 @@ pub struct ThemeStudioApp {
     pub perf: crate::state::PerfSettings,
     pub selected_component: String,
     pub active_tab: StudioPaneTab,
-    pub preview_mode: PreviewMode,
-    pub preview_context_menu: bool,
     pub auto_apply_css: bool,
     pub new_ext: String,
     pub new_ext_color: String,
@@ -239,14 +263,20 @@ pub struct ThemeStudioApp {
     pub import_path: String,
     pub status_msg: Option<(String, bool)>,
     pub discovered_bundles: Vec<std::path::PathBuf>,
-    pub hover_preview_card: bool,
+    pub is_live_window: bool,
+    pub pending_live_sync_at: Option<std::time::Instant>,
+    pub pending_perf_sync_at: Option<std::time::Instant>,
+    pub last_heartbeat_at: Option<std::time::Instant>,
 }
 
 impl ThemeStudioApp {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let _ = crate::font_loader::load_fonts(&cc.egui_ctx);
-        let s = Self::new_headless();
+        let mut s = Self::new_headless();
+        s.is_live_window = true;
+        touch_studio_heartbeat();
+        s.last_heartbeat_at = Some(std::time::Instant::now());
         cc.egui_ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&s.engine.active));
         s
     }
@@ -268,19 +298,20 @@ impl ThemeStudioApp {
             perf,
             selected_component: "file_card".to_string(),
             active_tab: StudioPaneTab::ThemesAndEffects,
-            preview_mode: PreviewMode::MainCards,
-            preview_context_menu: false,
             auto_apply_css: true,
             new_ext: String::new(),
             new_ext_color: accent,
             new_ext_badge: String::new(),
             import_path: String::new(),
             status_msg: Some((
-                "Canlı Senkron Aktif — Tüm değişiklikler açık Arch Explorer ve Dosya Seçici pencerelerine anında yansır".into(),
+                "Canlı Senkron Aktif — Yaptığın tüm değişiklikler açık Arch Explorer / Dosya Seçici penceresinde otomatik görünür".into(),
                 true,
             )),
             discovered_bundles: crate::theme::discover_importable_bundles(),
-            hover_preview_card: false,
+            is_live_window: false,
+            pending_live_sync_at: None,
+            pending_perf_sync_at: None,
+            last_heartbeat_at: None,
         }
     }
 
@@ -289,10 +320,8 @@ impl ThemeStudioApp {
         if tgt == StudioTarget::Chooser {
             let base = self.chooser_base_id();
             self.chooser_working = self.engine.chooser_theme_for_edit(&base);
-            self.preview_mode = PreviewMode::FileChooser;
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
         } else {
-            self.preview_mode = PreviewMode::MainCards;
             ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.engine.active));
         }
         ctx.request_repaint();
@@ -452,22 +481,18 @@ impl ThemeStudioApp {
                 });
             });
 
-        // ── Right Live Application Preview Stage (Geniş İnteraktif Sahne) ────
-        egui::SidePanel::right("studio_live_preview_stage")
-            .resizable(true)
-            .default_width(550.0)
-            .width_range(420.0..=780.0)
-            .frame(egui::Frame {
-                fill: c.bg_mantle(),
-                stroke: Stroke::new(1.0_f32, c.border()),
-                inner_margin: Margin::same(14.0),
-                ..Default::default()
-            })
-            .show(ctx, |ui| {
-                self.render_live_preview_stage(ui, &working);
-            });
+        if self.is_live_window {
+            let now = std::time::Instant::now();
+            if self.last_heartbeat_at.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_millis(1200)) {
+                touch_studio_heartbeat();
+                self.last_heartbeat_at = Some(now);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                if self.pending_live_sync_at.is_some() || self.pending_perf_sync_at.is_some() { 90 } else { 1100 },
+            ));
+        }
 
-        // ── Left/Center Control Workspace ─────────────────────────────────────
+        // ── Tam Ekran Çalışma Alanı (Canlı önizleme açık Arch Explorer penceresinde) ──
         egui::CentralPanel::default()
             .frame(egui::Frame {
                 fill: c.bg_base(),
@@ -539,6 +564,12 @@ impl ThemeStudioApp {
 
         if perf_dirty {
             crate::state::save_perf_settings_to_disk(&self.perf);
+            self.pending_perf_sync_at = None;
+        } else if let Some(t0) = self.pending_perf_sync_at {
+            if t0.elapsed() >= std::time::Duration::from_millis(180) {
+                crate::state::save_perf_settings_to_disk(&self.perf);
+                self.pending_perf_sync_at = None;
+            }
         }
 
         if dirty {
@@ -549,14 +580,25 @@ impl ThemeStudioApp {
                 self.chooser_working = working.clone();
                 ctx.set_style(crate::theme::egui_bridge::aex_to_egui_style(&self.chooser_working));
             }
+            if !save_now {
+                self.pending_live_sync_at.get_or_insert_with(std::time::Instant::now);
+            }
             ctx.request_repaint();
         }
+        if !save_now {
+            if let Some(t0) = self.pending_live_sync_at {
+                if t0.elapsed() >= std::time::Duration::from_millis(180) {
+                    save_now = true;
+                }
+            }
+        }
         if save_now {
+            self.pending_live_sync_at = None;
             if self.target == StudioTarget::Main {
                 self.engine.save_active_theme();
                 self.status_msg = Some((
                     format!(
-                        "Ana tema kaydedildi ({}) — Açık Arch Explorer penceresi <0.5sn içinde güncellenir",
+                        "Ana tema kaydedildi ({}) — Açık Arch Explorer penceresi otomatik güncellendi",
                         crate::theme::main_theme_filename(&self.engine.active_id)
                     ),
                     true,
@@ -570,7 +612,7 @@ impl ThemeStudioApp {
                 self.engine.save_chooser_theme(&chooser_base, &self.chooser_working);
                 self.status_msg = Some((
                     format!(
-                        "Seçici teması kaydedildi ({}) — Açık Dosya Seçici <0.5sn içinde güncellenir",
+                        "Seçici teması kaydedildi ({}) — Açık Dosya Seçici otomatik güncellendi",
                         crate::theme::chooser_theme_filename(&chooser_base)
                     ),
                     true,
@@ -664,20 +706,23 @@ impl ThemeStudioApp {
             }
         });
         ui.add_space(6.0);
-        studio_pct_slider(ui, ui_theme, "Window Opacity", &mut working.effects.window_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Sidebar Opacity", &mut working.effects.sidebar_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "File Cards Opacity", &mut working.effects.card_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Toolbar & Tabs Opacity", &mut working.effects.toolbar_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Dialog & Panel Opacity", &mut working.effects.panel_opacity, 0.0..=1.0, dirty, save_now);
+        ui.columns(2, |cols| {
+            studio_pct_slider(&mut cols[0], ui_theme, "Window Opacity", &mut working.effects.window_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[0], ui_theme, "Sidebar Opacity", &mut working.effects.sidebar_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[0], ui_theme, "File Cards Opacity", &mut working.effects.card_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[0], ui_theme, "Toolbar & Tabs Opacity", &mut working.effects.toolbar_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[0], ui_theme, "Dialog & Panel Opacity", &mut working.effects.panel_opacity, 0.0..=1.0, dirty, save_now);
+
+            studio_pct_slider(&mut cols[1], ui_theme, "Wallpaper Opacity", &mut working.assets.wallpaper_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[1], ui_theme, "Wallpaper Tint", &mut working.assets.wallpaper_tint_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[1], ui_theme, "Sidebar Art Opacity", &mut working.assets.sidebar_image_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[1], ui_theme, "Preview Art Opacity", &mut working.assets.preview_image_opacity, 0.0..=1.0, dirty, save_now);
+            studio_pct_slider(&mut cols[1], ui_theme, "Mascot GIF Opacity", &mut working.assets.mascot_opacity, 0.0..=1.0, dirty, save_now);
+        });
 
         ui.add_space(12.0);
-        studio_section(ui, ui_theme, "ARKA PLAN, DUVAR KAĞIDI & MASKOT VARLIKLARI");
+        studio_section(ui, ui_theme, "DUVAR KAĞIDI & MASKOT VARLIK YOLLARI");
         ui.add_space(6.0);
-        studio_pct_slider(ui, ui_theme, "Wallpaper Opacity", &mut working.assets.wallpaper_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Wallpaper Tint", &mut working.assets.wallpaper_tint_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Sidebar Art Opacity", &mut working.assets.sidebar_image_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Preview Art Opacity", &mut working.assets.preview_image_opacity, 0.0..=1.0, dirty, save_now);
-        studio_pct_slider(ui, ui_theme, "Mascot GIF Opacity", &mut working.assets.mascot_opacity, 0.0..=1.0, dirty, save_now);
 
         for (lbl, path_val) in [
             ("Wallpaper Dosyası", &mut working.assets.wallpaper),
@@ -745,6 +790,9 @@ impl ThemeStudioApp {
                             }
                         }),
                 );
+                if r.changed() && r.dragged() {
+                    self.pending_perf_sync_at.get_or_insert_with(std::time::Instant::now);
+                }
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     scale_save = true;
                 }
@@ -919,13 +967,16 @@ impl ThemeStudioApp {
                     studio_color_row(&mut cols[1], ui_theme, "Gölge Rengi", &mut el.shadow_color, true, dirty, save_now);
                 });
                 ui.add_space(6.0);
-                studio_opt_slider(ui, ui_theme, "Köşe Yuvarlaklık", &mut el.radius, 10.0, 0.0..=32.0, "px", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Kenarlık Kalınlığı", &mut el.border_width, 1.5, 0.0..=6.0, "px", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Yatay Dolgu (px)", &mut el.padding_x, 8.0, 0.0..=32.0, "px", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Dikey Dolgu (py)", &mut el.padding_y, 6.0, 0.0..=24.0, "px", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Yazı Boyutu", &mut el.font_size, 13.0, 9.0..=24.0, "px", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Opaklık", &mut el.opacity, 0.90, 0.15..=1.0, "", dirty, save_now);
-                studio_opt_slider(ui, ui_theme, "Gölge Bulanıklık", &mut el.shadow_blur, 12.0, 0.0..=36.0, "px", dirty, save_now);
+                ui.columns(2, |cols| {
+                    studio_opt_slider(&mut cols[0], ui_theme, "Köşe Yuvarlaklık", &mut el.radius, 10.0, 0.0..=32.0, "px", dirty, save_now);
+                    studio_opt_slider(&mut cols[0], ui_theme, "Kenarlık Kalınlığı", &mut el.border_width, 1.5, 0.0..=6.0, "px", dirty, save_now);
+                    studio_opt_slider(&mut cols[0], ui_theme, "Yatay Dolgu (px)", &mut el.padding_x, 8.0, 0.0..=32.0, "px", dirty, save_now);
+                    studio_opt_slider(&mut cols[0], ui_theme, "Dikey Dolgu (py)", &mut el.padding_y, 6.0, 0.0..=24.0, "px", dirty, save_now);
+
+                    studio_opt_slider(&mut cols[1], ui_theme, "Yazı Boyutu", &mut el.font_size, 13.0, 9.0..=24.0, "px", dirty, save_now);
+                    studio_opt_slider(&mut cols[1], ui_theme, "Opaklık", &mut el.opacity, 0.90, 0.15..=1.0, "", dirty, save_now);
+                    studio_opt_slider(&mut cols[1], ui_theme, "Gölge Bulanıklık", &mut el.shadow_blur, 12.0, 0.0..=36.0, "px", dirty, save_now);
+                });
             });
         }
     }
@@ -990,7 +1041,7 @@ impl ThemeStudioApp {
                 *dirty = true;
                 *save_now = true;
             }
-            ui.checkbox(&mut self.auto_apply_css, RichText::new("Yazarken Canlı Önizle").color(c.text_secondary()).size(11.5));
+            ui.checkbox(&mut self.auto_apply_css, RichText::new("Yazarken Canlı Uygula (Açık Pencerede)").color(c.text_secondary()).size(11.5));
         });
 
         ui.add_space(6.0);
@@ -1021,17 +1072,15 @@ impl ThemeStudioApp {
         });
 
         ui.add_space(8.0);
-        let editor_h = (ui.available_height() - 16.0).max(400.0);
+        let editor_h = (ui.available_height() - 12.0).max(460.0);
         let te = ui.add_sized(
             [ui.available_width(), editor_h],
             egui::TextEdit::multiline(&mut working.components.custom_css)
                 .code_editor()
                 .hint_text(":root { --bs-primary: #ff6b9d; }\n.file-card { border-radius: 14px; }\n.file-card:hover { border-color: var(--bs-primary); }"),
         );
-        if te.changed() {
-            if self.auto_apply_css {
-                crate::theme::external_style::apply_custom_css_rules(working);
-            }
+        if te.changed() && self.auto_apply_css {
+            crate::theme::external_style::apply_custom_css_rules(working);
             *dirty = true;
         }
         if te.lost_focus() {
@@ -1200,367 +1249,16 @@ impl ThemeStudioApp {
             Err(err) => self.status_msg = Some((err, false)),
         }
     }
-
-    fn render_live_preview_stage(&mut self, ui: &mut Ui, w: &AexTheme) {
-        let wc = &w.colors;
-        let ws = &w.shape;
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("CANLI UYGULAMA ÖNİZLEMESİ").color(wc.accent()).size(11.5).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.checkbox(&mut self.preview_context_menu, RichText::new("Sağ Tık Menüsü").color(wc.text_secondary()).size(10.5));
-                for (m, lbl) in [
-                    (PreviewMode::FileChooser, "Seçici"),
-                    (PreviewMode::MainList, "Liste"),
-                    (PreviewMode::MainCards, "Kartlar"),
-                ] {
-                    let act = self.preview_mode == m;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(lbl).color(if act { Color32::WHITE } else { wc.text_secondary() }).size(10.5))
-                                .fill(if act { wc.accent() } else { wc.bg_surface0() })
-                                .rounding(Rounding::same(ws.radius_sm)),
-                        )
-                        .clicked()
-                    {
-                        self.preview_mode = m;
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
-
-        let win_c = &w.components.window;
-        let base_bg = win_c.bg_color().unwrap_or_else(|| wc.bg_base());
-        let alpha = (w.effects.window_opacity.clamp(0.25, 1.0) * 255.0) as u8;
-        let win_fill = Color32::from_rgba_unmultiplied(base_bg.r(), base_bg.g(), base_bg.b(), alpha);
-
-        egui::Frame {
-            fill: win_fill,
-            stroke: Stroke::new(win_c.border_width.unwrap_or(1.2), win_c.border_color_val().unwrap_or_else(|| wc.border())),
-            rounding: Rounding::same(win_c.radius.unwrap_or(ws.radius_lg)),
-            inner_margin: Margin::same(10.0),
-            ..Default::default()
-        }
-        .show(ui, |ui| {
-            // Mock OS Titlebar + Tab Bar
-            let tb_bar = &w.components.tab_bar;
-            egui::Frame {
-                fill: tb_bar.bg_color().unwrap_or_else(|| wc.bg_crust()),
-                stroke: Stroke::new(tb_bar.border_width.unwrap_or(1.0), tb_bar.border_color_val().unwrap_or_else(|| wc.border())),
-                rounding: Rounding::same(tb_bar.radius.unwrap_or(ws.radius_sm)),
-                inner_margin: Margin::symmetric(10.0, 6.0),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let title = if self.preview_mode == PreviewMode::FileChooser {
-                        "Arch Explorer — Dosya Seçici"
-                    } else {
-                        "Arch Explorer"
-                    };
-                    ui.label(RichText::new(format!("{} {}", icon(w, "folder"), title)).color(wc.text_primary()).size(12.0).strong());
-                    ui.add_space(10.0);
-                    if self.preview_mode != PreviewMode::FileChooser {
-                        egui::Frame {
-                            fill: wc.bg_surface1(),
-                            rounding: Rounding::same(ws.radius_sm),
-                            inner_margin: Margin::symmetric(8.0, 3.0),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Projeler").color(wc.accent()).size(10.5).strong());
-                        });
-                        ui.label(RichText::new("İndirilenler").color(wc.text_hint()).size(10.5));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.5, wc.danger());
-                        let (y, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                        ui.painter().circle_filled(y.center(), 4.5, wc.warning());
-                        let (g, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                        ui.painter().circle_filled(g.center(), 4.5, wc.success());
-                    });
-                });
-            });
-
-            ui.add_space(6.0);
-
-            // Toolbar + Breadcrumb + Form Control + Button
-            let tb_comp = &w.components.toolbar;
-            let bc_comp = &w.components.breadcrumb;
-            let inp_comp = &w.components.input;
-            let btn_comp = &w.components.button;
-            egui::Frame {
-                fill: tb_comp.bg_color().unwrap_or_else(|| wc.bg_surface0()),
-                stroke: Stroke::new(tb_comp.border_width.unwrap_or(1.0), tb_comp.border_color_val().unwrap_or_else(|| wc.border())),
-                rounding: Rounding::same(tb_comp.radius.unwrap_or(ws.radius_sm)),
-                inner_margin: Margin::symmetric(tb_comp.padding_x.unwrap_or(8.0), tb_comp.padding_y.unwrap_or(5.0)),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    egui::Frame {
-                        fill: bc_comp.bg_color().unwrap_or_else(|| wc.bg_mantle()),
-                        rounding: Rounding::same(bc_comp.radius.unwrap_or(ws.radius_sm)),
-                        inner_margin: Margin::symmetric(8.0, 3.0),
-                        ..Default::default()
-                    }
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("/home / lordblue / Projeler")
-                                .color(bc_comp.fg_color().unwrap_or_else(|| wc.text_primary()))
-                                .size(bc_comp.font_size.unwrap_or(11.0)),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let _ = ui.add(
-                            egui::Button::new(RichText::new("Yeni (.btn)").color(btn_comp.fg_color().unwrap_or(Color32::WHITE)).size(btn_comp.font_size.unwrap_or(10.5)))
-                                .fill(btn_comp.bg_color().unwrap_or_else(|| wc.accent()))
-                                .stroke(Stroke::new(btn_comp.border_width.unwrap_or(1.0), btn_comp.border_color_val().unwrap_or_else(|| wc.accent())))
-                                .rounding(Rounding::same(btn_comp.radius.unwrap_or(ws.radius_sm))),
-                        );
-                        egui::Frame {
-                            fill: inp_comp.bg_color().unwrap_or_else(|| wc.bg_base()),
-                            stroke: Stroke::new(inp_comp.border_width.unwrap_or(1.0), inp_comp.border_color_val().unwrap_or_else(|| wc.border())),
-                            rounding: Rounding::same(inp_comp.radius.unwrap_or(ws.radius_sm)),
-                            inner_margin: Margin::symmetric(8.0, 3.0),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Ara...").color(wc.text_hint()).size(10.5));
-                        });
-                    });
-                });
-            });
-
-            ui.add_space(6.0);
-
-            // Split body: Sidebar + Center Files + Optional Preview Pane
-            ui.horizontal(|ui| {
-                let sb_c = &w.components.sidebar;
-                let sbi_c = &w.components.sidebar_item;
-                egui::Frame {
-                    fill: sb_c.bg_color().unwrap_or_else(|| wc.bg_mantle()),
-                    stroke: Stroke::new(sb_c.border_width.unwrap_or(1.0), sb_c.border_color_val().unwrap_or_else(|| wc.border())),
-                    rounding: Rounding::same(sb_c.radius.unwrap_or(ws.radius_sm)),
-                    inner_margin: Margin::same(8.0),
-                    ..Default::default()
-                }
-                .show(ui, |ui| {
-                    ui.set_width(126.0);
-                    ui.set_min_height(240.0);
-                    ui.label(RichText::new("YER İMLERİ").color(wc.text_hint()).size(9.5).strong());
-                    for (active, lbl) in [(true, "Ev Dizini"), (false, "İndirilenler"), (false, "Belgeler"), (false, "USB Disk")] {
-                        egui::Frame {
-                            fill: if active { sbi_c.bg_active_color().unwrap_or_else(|| wc.bg_surface2()) } else { sbi_c.bg_color().unwrap_or(Color32::TRANSPARENT) },
-                            rounding: Rounding::same(sbi_c.radius.unwrap_or(ws.radius_sm)),
-                            stroke: if active { Stroke::new(sbi_c.border_width.unwrap_or(1.0), sbi_c.border_color_val().unwrap_or_else(|| wc.accent())) } else { Stroke::NONE },
-                            inner_margin: Margin::symmetric(6.0, 4.0),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.set_width(106.0);
-                            ui.label(
-                                RichText::new(lbl)
-                                    .color(if active { sbi_c.fg_active_color().unwrap_or_else(|| wc.accent()) } else { sbi_c.fg_color().unwrap_or_else(|| wc.text_secondary()) })
-                                    .size(sbi_c.font_size.unwrap_or(11.0)),
-                            );
-                        });
-                    }
-                    if !w.assets.sidebar_image.is_empty() {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(format!("Sidebar Art: {:.0}%", w.assets.sidebar_image_opacity * 100.0)).color(wc.accent_dim()).size(9.5));
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                ui.vertical(|ui| {
-                    let fc_c = &w.components.file_card;
-                    let fr_c = &w.components.file_row;
-                    let bdg_c = &w.components.badge;
-
-                    if self.preview_mode == PreviewMode::MainCards {
-                        ui.horizontal_wrapped(|ui| {
-                            let rs_col = crate::ui::extension_badge_for_entry(w, "rs").and_then(|(_, c)| c).unwrap_or_else(|| Color32::from_rgb(222, 114, 60));
-                            let rs_badge = crate::ui::extension_badge_for_entry(w, "rs").map(|(l, _)| l).unwrap_or_else(|| "RS".to_string());
-                            let py_col = crate::ui::extension_badge_for_entry(w, "py").and_then(|(_, c)| c).unwrap_or_else(|| Color32::from_rgb(75, 139, 190));
-                            let py_badge = crate::ui::extension_badge_for_entry(w, "py").map(|(l, _)| l).unwrap_or_else(|| "PY".to_string());
-
-                            for (state_kind, title, ico, icol, bdg) in [
-                                (0u8, "Projeler", icon(w, "folder"), wc.tag_color_by_name("purple"), None),
-                                (1u8, "main.rs", icon(w, "code"), rs_col, Some(rs_badge)),
-                                (2u8, "app.py", icon(w, "code"), py_col, Some(py_badge)),
-                            ] {
-                                let fill = match state_kind {
-                                    1 => fc_c.bg_hover_color().unwrap_or_else(|| wc.bg_surface1()),
-                                    2 => fc_c.bg_active_color().unwrap_or_else(|| wc.bg_surface2()),
-                                    _ => fc_c.bg_color().unwrap_or_else(|| wc.bg_surface0()),
-                                };
-                                let border_col = if state_kind > 0 {
-                                    fc_c.border_color_val().unwrap_or_else(|| wc.accent())
-                                } else {
-                                    fc_c.border_color_val().unwrap_or_else(|| wc.border())
-                                };
-                                let resp = egui::Frame {
-                                    fill,
-                                    stroke: Stroke::new(fc_c.border_width.unwrap_or(if state_kind > 0 { 1.5 } else { 1.0 }), border_col),
-                                    rounding: Rounding::same(fc_c.radius.unwrap_or(ws.radius_md)),
-                                    inner_margin: Margin::symmetric(fc_c.padding_x.unwrap_or(10.0), fc_c.padding_y.unwrap_or(8.0)),
-                                    ..Default::default()
-                                }
-                                .show(ui, |ui| {
-                                    ui.set_min_size(Vec2::new(82.0, 74.0));
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(RichText::new(ico).color(icol).size(22.0));
-                                        ui.label(RichText::new(title).color(if state_kind == 1 { fc_c.fg_hover_color().unwrap_or_else(|| wc.text_primary()) } else { fc_c.fg_color().unwrap_or_else(|| wc.text_primary()) }).size(fc_c.font_size.unwrap_or(11.0)));
-                                        if let Some(b) = bdg {
-                                            egui::Frame {
-                                                fill: bdg_c.bg_color().unwrap_or_else(|| Color32::from_rgba_unmultiplied(icol.r(), icol.g(), icol.b(), 36)),
-                                                rounding: Rounding::same(bdg_c.radius.unwrap_or(4.0)),
-                                                inner_margin: Margin::symmetric(4.0, 1.0),
-                                                ..Default::default()
-                                            }
-                                            .show(ui, |ui| {
-                                                ui.label(RichText::new(b).color(bdg_c.fg_color().unwrap_or(icol)).size(9.0).strong());
-                                            });
-                                        }
-                                    });
-                                });
-                                if resp.response.hovered() {
-                                    self.hover_preview_card = state_kind == 1;
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-                    }
-
-                    // List Rows preview (always shown cleanly in List/Chooser or under cards)
-                    for (active_r, fname, sz) in [
-                        (false, "tasarim_dokumani.pdf", "1.4 MB"),
-                        (true, "örnek_kod.rs  (.file-row)", "18.2 KB"),
-                        (false, "yedek_arsiv.zip", "24.8 MB"),
-                    ] {
-                        egui::Frame {
-                            fill: if active_r { fr_c.bg_active_color().unwrap_or_else(|| wc.bg_surface2()) } else { fr_c.bg_color().unwrap_or_else(|| wc.bg_surface0()) },
-                            stroke: Stroke::new(fr_c.border_width.unwrap_or(1.0), if active_r { wc.accent() } else { fr_c.border_color_val().unwrap_or_else(|| wc.border()) }),
-                            rounding: Rounding::same(fr_c.radius.unwrap_or(ws.radius_sm)),
-                            inner_margin: Margin::symmetric(fr_c.padding_x.unwrap_or(8.0), fr_c.padding_y.unwrap_or(5.0)),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(fname).color(fr_c.fg_color().unwrap_or_else(|| wc.text_primary())).size(fr_c.font_size.unwrap_or(11.0)));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(sz).color(wc.text_hint()).size(10.0));
-                                });
-                            });
-                        });
-                        ui.add_space(3.0);
-                    }
-
-                    if self.preview_context_menu {
-                        ui.add_space(4.0);
-                        let cm_c = &w.components.context_menu;
-                        egui::Frame {
-                            fill: cm_c.bg_color().unwrap_or_else(|| wc.bg_mantle()),
-                            stroke: Stroke::new(cm_c.border_width.unwrap_or(1.0), cm_c.border_color_val().unwrap_or_else(|| wc.border())),
-                            rounding: Rounding::same(cm_c.radius.unwrap_or(ws.radius_md)),
-                            inner_margin: Margin::same(8.0),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.set_width(180.0);
-                            for (hl, item) in [(false, "Copy (Ctrl+C)"), (true, "Arşivle / Sıkıştır…"), (false, "Buraya Çıkart")] {
-                                ui.label(RichText::new(item).color(if hl { cm_c.fg_hover_color().unwrap_or_else(|| wc.accent()) } else { cm_c.fg_color().unwrap_or_else(|| wc.text_primary()) }).size(11.0));
-                            }
-                        });
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Preview Panel + Mascot Box preview
-                let pv_c = &w.components.preview_panel;
-                egui::Frame {
-                    fill: pv_c.bg_color().unwrap_or_else(|| wc.bg_mantle()),
-                    stroke: Stroke::new(pv_c.border_width.unwrap_or(1.0), pv_c.border_color_val().unwrap_or_else(|| wc.border())),
-                    rounding: Rounding::same(pv_c.radius.unwrap_or(ws.radius_sm)),
-                    inner_margin: Margin::same(8.0),
-                    ..Default::default()
-                }
-                .show(ui, |ui| {
-                    ui.set_width(116.0);
-                    ui.set_min_height(240.0);
-                    ui.label(RichText::new("ÖNİZLEME PANELİ").color(wc.text_hint()).size(9.5).strong());
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("main.rs").color(pv_c.fg_color().unwrap_or_else(|| wc.text_primary())).size(11.0).strong());
-                    ui.label(RichText::new(format!("Blur: {}", if w.effects.glass_panels { "Açık" } else { "Kapalı" })).color(wc.text_hint()).size(9.5));
-                    ui.label(RichText::new(format!("Opaklık: {:.0}%", w.effects.window_opacity * 100.0)).color(wc.accent()).size(9.5));
-                    if !w.assets.wallpaper.is_empty() {
-                        ui.label(RichText::new(format!("WP: {:.0}%", w.assets.wallpaper_opacity * 100.0)).color(wc.info()).size(9.5));
-                    }
-                    ui.add_space(12.0);
-                    if w.assets.mascot_frame {
-                        egui::Frame {
-                            fill: wc.bg_surface0(),
-                            stroke: Stroke::new(1.0_f32, wc.accent_dim()),
-                            rounding: Rounding::same(ws.radius_sm),
-                            inner_margin: Margin::same(6.0),
-                            ..Default::default()
-                        }
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(format!("Mascot ({:.0}%)", w.assets.mascot_opacity * 100.0)).color(wc.text_secondary()).size(9.5));
-                        });
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-
-            if self.preview_mode == PreviewMode::FileChooser {
-                ui.horizontal(|ui| {
-                    egui::Frame {
-                        fill: w.components.input.bg_color().unwrap_or_else(|| wc.bg_base()),
-                        stroke: Stroke::new(1.0_f32, wc.border()),
-                        rounding: Rounding::same(ws.radius_sm),
-                        inner_margin: Margin::symmetric(8.0, 5.0),
-                        ..Default::default()
-                    }
-                    .show(ui, |ui| {
-                        ui.set_min_width(240.0);
-                        ui.label(RichText::new("Dosya adı: örnek_kod.rs").color(wc.text_primary()).size(11.0));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let _ = ui.add(egui::Button::new(RichText::new("Aç").color(Color32::WHITE).size(11.0)).fill(wc.accent()));
-                        let _ = ui.add(egui::Button::new(RichText::new("İptal").color(wc.text_secondary()).size(11.0)).fill(wc.bg_surface0()));
-                    });
-                });
-                ui.add_space(6.0);
-            }
-
-            // Statusbar preview
-            let sb = &w.components.statusbar;
-            egui::Frame {
-                fill: sb.bg_color().unwrap_or_else(|| wc.bg_crust()),
-                stroke: Stroke::new(sb.border_width.unwrap_or(1.0), sb.border_color_val().unwrap_or_else(|| wc.border())),
-                rounding: Rounding::same(sb.radius.unwrap_or(ws.radius_sm)),
-                inner_margin: Margin::symmetric(sb.padding_x.unwrap_or(8.0), sb.padding_y.unwrap_or(4.0)),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let tgt_txt = if self.target == StudioTarget::Chooser { "Dosya Seçici Teması" } else { "Ana Pencere Teması" };
-                    ui.label(RichText::new(format!("{} • .statusbar • 3 öğe", tgt_txt)).color(sb.fg_color().unwrap_or_else(|| wc.text_hint())).size(sb.font_size.unwrap_or(10.5)));
-                });
-            });
-        });
-    }
 }
 
 impl eframe::App for ThemeStudioApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.render_workspace(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        if self.is_live_window {
+            clear_studio_heartbeat();
+        }
     }
 }

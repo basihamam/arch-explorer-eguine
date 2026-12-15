@@ -103,8 +103,8 @@ fn main() -> eframe::Result<()> {
         let studio_opts = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Arch Explorer — Theme Studio")
-                .with_inner_size([1340.0, 840.0])
-                .with_min_inner_size([880.0, 580.0])
+                .with_inner_size([860.0, 820.0])
+                .with_min_inner_size([620.0, 520.0])
                 .with_transparent(false)
                 .with_decorations(true)
                 .with_app_id("arch-explorer-studio"),

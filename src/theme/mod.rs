@@ -462,6 +462,8 @@ pub struct ThemeEngine {
     pub available: Vec<ThemeMeta>,
     last_check: std::time::Instant,
     watch_files: Vec<(PathBuf, Option<SystemTime>)>,
+    chooser_watch_files: Vec<(PathBuf, Option<SystemTime>)>,
+    chooser_last_check: std::time::Instant,
     chooser_cached_id: Option<String>,
     chooser_cached_theme: Option<AexTheme>,
 }
@@ -484,6 +486,8 @@ impl ThemeEngine {
             available,
             last_check: std::time::Instant::now(),
             watch_files,
+            chooser_watch_files: Vec::new(),
+            chooser_last_check: std::time::Instant::now(),
             chooser_cached_id: None,
             chooser_cached_theme: None,
         }
@@ -604,6 +608,56 @@ impl ThemeEngine {
     pub fn invalidate_chooser_theme_cache(&mut self) {
         self.chooser_cached_id = None;
         self.chooser_cached_theme = None;
+        self.chooser_watch_files.clear();
+    }
+
+    /// Açık Dosya Seçici penceresi için bağımsız `chooser-*.aex` ve override dosyalarındaki değişiklikleri izler.
+    pub fn tick_chooser_hot_reload(&mut self, chooser_theme_id: &str, ctx: &egui::Context) {
+        if self.chooser_last_check.elapsed().as_secs_f32() < 0.35 {
+            return;
+        }
+        self.chooser_last_check = std::time::Instant::now();
+
+        let effective_base = if chooser_theme_id.trim().is_empty() {
+            load_saved_chooser_theme_name().unwrap_or_default()
+        } else {
+            chooser_theme_id_for(chooser_theme_id)
+        };
+        if effective_base.trim().is_empty() {
+            return;
+        }
+
+        let chooser_key = chooser_theme_id_for(&effective_base);
+        let themes_dir = custom_themes_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let expected_aex = themes_dir.join(format!("{}.aex", chooser_key));
+        let expected_ov = theme_override_path(&chooser_key);
+
+        if self.chooser_watch_files.is_empty() || self.chooser_watch_files[0].0 != expected_aex {
+            let mut list = vec![(
+                expected_aex.clone(),
+                expected_aex.metadata().ok().and_then(|m| m.modified().ok()),
+            )];
+            if let Some(ov) = expected_ov {
+                list.push((ov.clone(), ov.metadata().ok().and_then(|m| m.modified().ok())));
+            }
+            self.chooser_watch_files = list;
+            return;
+        }
+
+        let mut changed = false;
+        for (p, old_mt) in &mut self.chooser_watch_files {
+            let cur_mt = p.metadata().ok().and_then(|m| m.modified().ok());
+            if cur_mt != *old_mt {
+                *old_mt = cur_mt;
+                changed = true;
+            }
+        }
+        if changed {
+            self.chooser_cached_id = None;
+            self.chooser_cached_theme = None;
+            ctx.request_repaint();
+            log::info!("Hot-reload: Dosya Seçici teması güncellendi ({})", chooser_key);
+        }
     }
 
     pub fn set_chooser_preview(&mut self, base_id: &str, theme: AexTheme) {
