@@ -2139,11 +2139,11 @@ impl eframe::App for ArchExplorer {
                 let delta = i.raw_scroll_delta.y;
                 if delta.abs() > 0.1 {
                     let step = (delta / 53.0).clamp(-0.5, 0.5) * 0.15;
-                    self.state.view_scale = (self.state.view_scale + step).clamp(0.5, 2.5);
+                    self.state.view_scale = (self.state.view_scale + step).clamp(0.28, 2.5);
                 } else {
                     let zd = i.zoom_delta();
                     if (zd - 1.0).abs() > 0.001 {
-                        self.state.view_scale = (self.state.view_scale * zd).clamp(0.5, 2.5);
+                        self.state.view_scale = (self.state.view_scale * zd).clamp(0.28, 2.5);
                     }
                 }
             }
@@ -2457,11 +2457,11 @@ impl eframe::App for ArchExplorer {
                             let delta = i.raw_scroll_delta.y;
                             if delta.abs() > 0.1 {
                                 let step = (delta / 53.0).clamp(-0.5, 0.5) * 0.15;
-                                sw_state.view_scale = (sw_state.view_scale + step).clamp(0.5, 2.5);
+                                sw_state.view_scale = (sw_state.view_scale + step).clamp(0.28, 2.5);
                             } else {
                                 let zd = i.zoom_delta();
                                 if (zd - 1.0).abs() > 0.001 {
-                                    sw_state.view_scale = (sw_state.view_scale * zd).clamp(0.5, 2.5);
+                                    sw_state.view_scale = (sw_state.view_scale * zd).clamp(0.28, 2.5);
                                 }
                             }
                         }

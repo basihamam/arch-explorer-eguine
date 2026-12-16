@@ -385,7 +385,41 @@ pub fn confirm_chooser(ctx: &Context, state: &mut AppState) {
             };
             finish_with_paths(ctx, fc, vec![chosen]);
         }
-        FileChooserMode::SaveFile | FileChooserMode::SaveFiles => {
+        FileChooserMode::SaveFiles => {
+            if !fc.spec.save_files_names.is_empty() {
+                let target_dir = if sel_paths.len() == 1 && std::path::Path::new(&sel_paths[0]).is_dir() {
+                    sel_paths[0].clone()
+                } else {
+                    cur_dir.clone()
+                };
+                let out: Vec<String> = fc
+                    .spec
+                    .save_files_names
+                    .iter()
+                    .map(|name| {
+                        let clean = std::path::Path::new(name)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| name.clone());
+                        std::path::Path::new(&target_dir).join(clean).to_string_lossy().to_string()
+                    })
+                    .collect();
+                finish_with_paths(ctx, fc, out);
+                return;
+            }
+            let raw = fc.filename_input.trim();
+            if raw.is_empty() {
+                fc.error = Some("Lütfen bir dosya adı girin.".to_string());
+                return;
+            }
+            let target = if raw.starts_with('/') {
+                std::path::PathBuf::from(raw)
+            } else {
+                std::path::Path::new(&cur_dir).join(raw)
+            };
+            finish_with_paths(ctx, fc, vec![target.to_string_lossy().to_string()]);
+        }
+        FileChooserMode::SaveFile => {
             let raw = fc.filename_input.trim();
             if raw.is_empty() {
                 fc.error = Some("Lütfen bir dosya adı girin.".to_string());

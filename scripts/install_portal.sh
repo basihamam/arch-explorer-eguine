@@ -82,7 +82,7 @@ Exec=$BIN_PATH --xdg-portal
 SystemdService=arch-explorer-portal.service
 EOF
 
-# org.freedesktop.FileManager1 D-Bus servisi + sistem FileManager1 dosya adlarını maskele (dbus-broker nemo'yu başlatamasın!)
+# org.freedesktop.FileManager1 D-Bus servisi + sistem Nemo/FileManager1 servis adlarını maskele (dbus-broker nemo'yu başlatamasın!)
 for fm_svc in org.freedesktop.FileManager1.service nemo.FileManager1.service org.kde.dolphin.FileManager1.service org.xfce.Thunar.FileManager1.service; do
 cat << EOF > "$DBUS_USER_DIR/$fm_svc"
 [D-BUS Service]
@@ -92,30 +92,113 @@ SystemdService=arch-explorer-portal.service
 EOF
 done
 
-# GTK3 / GTK4 / Electron / Firefox uygulamalarının dahili GTK/Nemo penceresi yerine XDG Portal'ı seçmesi için:
-cat << EOF > "$ENV_D_DIR/90-arch-explorer-portal.conf"
-GTK_USE_PORTAL=1
+cat << EOF > "$DBUS_USER_DIR/nemo.service"
+[D-BUS Service]
+Name=org.Nemo
+Exec=$BIN_PATH --xdg-portal
+SystemdService=arch-explorer-portal.service
 EOF
 
-# Hyprland oturum ortamı varsa GTK_USE_PORTAL=1 güvenceye al
-HYPR_ENV="$TARGET_HOME/.config/hypr/conf/environment.conf"
-if [ -f "$HYPR_ENV" ] && ! grep -q "GTK_USE_PORTAL" "$HYPR_ENV" 2>/dev/null; then
-    printf '\n# Arch Explorer portal dosya secici zorlamasi\nenv = GTK_USE_PORTAL,1\n' >> "$HYPR_ENV"
-fi
+cat << EOF > "$DBUS_USER_DIR/org.nemo.Preview.service"
+[D-BUS Service]
+Name=org.nemo.Preview
+Exec=$BIN_PATH --xdg-portal
+SystemdService=arch-explorer-portal.service
+EOF
 
-# Firefox / Zen Browser profillerinde widget.use-xdg-desktop-portal.file-picker=1 ayarını etkinleştir (Save Image dahil!)
-for prof_dir in "$TARGET_HOME"/.mozilla/firefox/*/ "$TARGET_HOME"/.zen/*/; do
-    if [ -d "$prof_dir" ] && [ -f "${prof_dir}prefs.js" ]; then
-        UJS="${prof_dir}user.js"
-        touch "$UJS"
-        if ! grep -q "widget.use-xdg-desktop-portal.file-picker" "$UJS" 2>/dev/null; then
-            echo 'user_pref("widget.use-xdg-desktop-portal.file-picker", 1);' >> "$UJS"
-        fi
-        if ! grep -q "widget.use-xdg-desktop-portal.mime-handler" "$UJS" 2>/dev/null; then
-            echo 'user_pref("widget.use-xdg-desktop-portal.mime-handler", 1);' >> "$UJS"
+# GTK3 / GTK4 / Electron / Chrome / Qt5 / Qt6 uygulamalarının dahili diyalog yerine XDG Portal'ı seçmesi için:
+cat << EOF > "$ENV_D_DIR/90-arch-explorer-portal.conf"
+GTK_USE_PORTAL=1
+GDK_DEBUG=portals
+QT_QPA_PLATFORMTHEME=xdgdesktopportal
+EOF
+
+# Qt5ct / Qt6ct konfigürasyonu varsa veya eklenecekse standart diyalogları xdgdesktopportal yap
+for qt_ver in qt5ct qt6ct; do
+    QT_DIR="$TARGET_HOME/.config/$qt_ver"
+    QT_CONF="$QT_DIR/$qt_ver.conf"
+    if [ -d "$QT_DIR" ] || grep -q "$qt_ver" "$TARGET_HOME/.config/hypr/conf/environment.conf" 2>/dev/null; then
+        install -d -m 755 "$QT_DIR"
+        if [ -f "$QT_CONF" ]; then
+            if grep -q "^standard_dialogs=" "$QT_CONF" 2>/dev/null; then
+                sed -i 's/^standard_dialogs=.*/standard_dialogs=xdgdesktopportal/' "$QT_CONF"
+            elif grep -q "^\[Appearance\]" "$QT_CONF" 2>/dev/null; then
+                sed -i '/^\[Appearance\]/a standard_dialogs=xdgdesktopportal' "$QT_CONF"
+            else
+                printf '\n[Appearance]\nstandard_dialogs=xdgdesktopportal\n' >> "$QT_CONF"
+            fi
+        else
+            printf '[Appearance]\nstandard_dialogs=xdgdesktopportal\n' > "$QT_CONF"
         fi
     fi
 done
+
+# Hyprland oturum ortamı ve autostart D-Bus export'unda GTK_USE_PORTAL, GDK_DEBUG ve QT_QPA_PLATFORMTHEME güvenceye al
+HYPR_ENV="$TARGET_HOME/.config/hypr/conf/environment.conf"
+if [ -f "$HYPR_ENV" ]; then
+    grep -q "GTK_USE_PORTAL" "$HYPR_ENV" 2>/dev/null || printf '\n# Arch Explorer portal dosya secici zorlamasi\nenv = GTK_USE_PORTAL,1\n' >> "$HYPR_ENV"
+    grep -q "GDK_DEBUG" "$HYPR_ENV" 2>/dev/null || printf 'env = GDK_DEBUG,portals\n' >> "$HYPR_ENV"
+    if grep -q "QT_QPA_PLATFORMTHEME" "$HYPR_ENV" 2>/dev/null; then
+        sed -i 's/^env = QT_QPA_PLATFORMTHEME,.*/env = QT_QPA_PLATFORMTHEME,xdgdesktopportal/' "$HYPR_ENV"
+    else
+        printf 'env = QT_QPA_PLATFORMTHEME,xdgdesktopportal\n' >> "$HYPR_ENV"
+    fi
+fi
+
+HYPR_AUTO="$TARGET_HOME/.config/hypr/conf/autostart.conf"
+if [ -f "$HYPR_AUTO" ] && grep -q "dbus-update-activation-environment" "$HYPR_AUTO" 2>/dev/null; then
+    if ! grep -q "GTK_USE_PORTAL" "$HYPR_AUTO" 2>/dev/null; then
+        printf '\nexec-once = dbus-update-activation-environment --systemd GTK_USE_PORTAL=1 GDK_DEBUG=portals QT_QPA_PLATFORMTHEME=xdgdesktopportal\n' >> "$HYPR_AUTO"
+    fi
+fi
+
+# Firefox / Zen Browser tüm olası profil yollarında (.mozilla, .config/.mozilla, .zen, .config/zen) portal dosya seçiciyi aç
+shopt -s nullglob
+for prof_dir in \
+    "$TARGET_HOME"/.mozilla/firefox/*/ \
+    "$TARGET_HOME"/.config/.mozilla/firefox/*/ \
+    "$TARGET_HOME"/.zen/*/ \
+    "$TARGET_HOME"/.config/zen/*/; do
+    if [ -d "$prof_dir" ] && [ -f "${prof_dir}prefs.js" ]; then
+        UJS="${prof_dir}user.js"
+        touch "$UJS"
+        sed -i '/widget\.use-xdg-desktop-portal\.file-picker/d;/widget\.use-xdg-desktop-portal\.mime-handler/d' "$UJS" 2>/dev/null || true
+        echo 'user_pref("widget.use-xdg-desktop-portal.file-picker", 1);' >> "$UJS"
+        echo 'user_pref("widget.use-xdg-desktop-portal.mime-handler", 1);' >> "$UJS"
+    fi
+done
+shopt -u nullglob
+
+# Chromium / Google Chrome / Electron bayrak dosyaları — GTK native seçici yerine XDG Portal
+for flags_file in "$TARGET_HOME/.config/chrome-flags.conf" "$TARGET_HOME/.config/chromium-flags.conf" "$TARGET_HOME/.config/electron-flags.conf"; do
+    touch "$flags_file"
+    if ! grep -q "xdg-desktop-portal" "$flags_file" 2>/dev/null; then
+        echo "--xdg-desktop-portal" >> "$flags_file"
+    fi
+done
+
+# Nemo masaüstü girdilerini yerel kullanıcı seviyesinde gizle ve mimeapps listesindeki nemo referanslarını temizle
+cat << EOF > "$APP_USER_DIR/nemo.desktop"
+[Desktop Entry]
+Type=Application
+Name=Nemo
+Exec=arch-explorer %U
+NoDisplay=true
+Hidden=true
+EOF
+
+cat << EOF > "$APP_USER_DIR/nemo-autorun-software.desktop"
+[Desktop Entry]
+Type=Application
+Name=Nemo Autorun
+NoDisplay=true
+Hidden=true
+EOF
+
+MIME_LIST="$TARGET_HOME/.config/mimeapps.list"
+if [ -f "$MIME_LIST" ]; then
+    sed -i 's/nemo\.desktop/arch-explorer.desktop/g;s/nemo-autorun-software\.desktop;//g;s/;;/;/g;s/=;/=/g;s/;$//' "$MIME_LIST" 2>/dev/null || true
+fi
 
 # Varsayılan dosya yöneticisi (.desktop & inode/directory MIME) -> tam ikili yoluyla güvenceye al
 cat << EOF > "$APP_USER_DIR/arch-explorer.desktop"
@@ -163,7 +246,7 @@ run_user_cmd() {
 echo "Systemd, D-Bus ve MIME varsayılanları yenileniyor..."
 run_user_cmd xdg-mime default arch-explorer.desktop inode/directory application/x-directory x-directory/normal 2>/dev/null || true
 run_user_cmd update-desktop-database "$APP_USER_DIR" 2>/dev/null || true
-run_user_cmd dbus-update-activation-environment --systemd GTK_USE_PORTAL=1 WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY 2>/dev/null || true
+run_user_cmd dbus-update-activation-environment --systemd GTK_USE_PORTAL=1 GDK_DEBUG=portals QT_QPA_PLATFORMTHEME=xdgdesktopportal WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY 2>/dev/null || true
 run_user_cmd systemctl --user daemon-reload || true
 run_user_cmd systemctl --user enable arch-explorer-portal.service 2>/dev/null || true
 run_user_cmd busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null || true

@@ -35,6 +35,8 @@ pub struct FileChooserSpec {
     pub accept_label: String,
     pub current_folder: String,
     pub current_name: String,
+    #[serde(default)]
+    pub save_files_names: Vec<String>,
     pub multiple: bool,
     pub directory: bool,
     pub filters: Vec<FileFilterSpec>,
@@ -52,6 +54,7 @@ impl Default for FileChooserSpec {
             accept_label: "Aç".to_string(),
             current_folder: home,
             current_name: String::new(),
+            save_files_names: Vec::new(),
             multiple: false,
             directory: false,
             filters: Vec::new(),
@@ -953,6 +956,48 @@ fn extract_filters_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>) -> Ve
     out
 }
 
+fn extract_bytes_array_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Vec<String> {
+    let Some(v) = opts.get(key) else {
+        return Vec::new();
+    };
+    let zbus::zvariant::Value::Array(arr) = &**v else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter() {
+        match item {
+            zbus::zvariant::Value::Array(inner) => {
+                let raw: Vec<u8> = inner
+                    .iter()
+                    .filter_map(|b| match b {
+                        zbus::zvariant::Value::U8(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(s) = cbytes_to_path_string(&raw) {
+                    out.push(s);
+                }
+            }
+            zbus::zvariant::Value::Str(s) if !s.is_empty() => {
+                out.push(s.as_str().to_string());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_filter_name_opt(opts: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<String> {
+    let v = opts.get(key)?;
+    let zbus::zvariant::Value::Structure(st) = &**v else {
+        return None;
+    };
+    match st.fields().first()? {
+        zbus::zvariant::Value::Str(s) if !s.is_empty() => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
 pub fn build_spec_from_portal_options(
     mode: FileChooserMode,
     title: &str,
@@ -974,17 +1019,23 @@ pub fn build_spec_from_portal_options(
         _ => "Aç".into(),
     });
     spec.multiple = extract_bool_opt(options, "multiple");
-    spec.directory = extract_bool_opt(options, "directory") || mode == FileChooserMode::SelectFolder;
-    if spec.directory {
+    spec.directory = extract_bool_opt(options, "directory")
+        || mode == FileChooserMode::SelectFolder
+        || mode == FileChooserMode::SaveFiles;
+    if mode != FileChooserMode::SaveFiles && spec.directory {
         spec.mode = FileChooserMode::SelectFolder;
     }
-    if let Some(raw_folder) = extract_bytes_opt(options, "current_folder") {
+    if let Some(raw_folder) = extract_bytes_opt(options, "current_folder")
+        .or_else(|| extract_string_opt(options, "current_folder"))
+    {
         let folder = file_uri_to_local_path(&raw_folder).unwrap_or(raw_folder);
         if std::path::Path::new(&folder).is_dir() {
             spec.current_folder = folder;
         }
     }
-    if let Some(raw_file) = extract_bytes_opt(options, "current_file") {
+    if let Some(raw_file) = extract_bytes_opt(options, "current_file")
+        .or_else(|| extract_string_opt(options, "current_file"))
+    {
         let file_p = file_uri_to_local_path(&raw_file).unwrap_or(raw_file);
         let p = PathBuf::from(&file_p);
         if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
@@ -997,7 +1048,21 @@ pub fn build_spec_from_portal_options(
     if let Some(name) = extract_string_opt(options, "current_name") {
         spec.current_name = name;
     }
+    if mode == FileChooserMode::SaveFiles {
+        spec.save_files_names = extract_bytes_array_opt(options, "files");
+        if spec.current_name.is_empty() && !spec.save_files_names.is_empty() {
+            spec.current_name = spec.save_files_names.join(", ");
+        }
+    }
     spec.filters = extract_filters_opt(options);
+    if let Some(cf_name) = extract_filter_name_opt(options, "current_filter") {
+        if let Some(pos) = spec.filters.iter().position(|f| f.name == cf_name) {
+            if pos > 0 {
+                let f = spec.filters.remove(pos);
+                spec.filters.insert(0, f);
+            }
+        }
+    }
     spec
 }
 
@@ -1118,6 +1183,9 @@ impl ArchExplorerPortalBackend {
                 let mut map: HashMap<String, zbus::zvariant::OwnedValue> = HashMap::new();
                 if let Ok(val) = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(uris)) {
                     map.insert("uris".to_string(), val);
+                }
+                if let Ok(wval) = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(true)) {
+                    map.insert("writable".to_string(), wval);
                 }
                 Ok((0, map))
             }

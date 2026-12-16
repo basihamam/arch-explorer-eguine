@@ -7295,6 +7295,7 @@ mod tests {
             accept_label: "Aç".into(),
             current_folder: st.nav.current_path.clone(),
             current_name: String::new(),
+            save_files_names: vec![],
             multiple: false,
             directory: false,
             filters: vec![],
@@ -7852,5 +7853,204 @@ mod tests {
             label_rect.center().x,
             x_diff
         );
+    }
+
+    #[test]
+    fn test_109_portal_save_files_options_and_installer_coverage() {
+        use crate::portal::{build_spec_from_portal_options, FileChooserMode};
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value};
+
+        let mut opts: HashMap<String, OwnedValue> = HashMap::new();
+        opts.insert("current_folder".into(), OwnedValue::try_from(Value::from("/tmp")).unwrap());
+        let files: Vec<Vec<u8>> = vec![b"shot1.png\0".to_vec(), b"note.txt\0".to_vec()];
+        opts.insert("files".into(), OwnedValue::try_from(Value::from(files)).unwrap());
+
+        let spec = build_spec_from_portal_options(FileChooserMode::SaveFiles, "Toplu Kaydet", &opts);
+        assert_eq!(spec.mode, FileChooserMode::SaveFiles);
+        assert!(spec.directory);
+        assert_eq!(spec.current_folder, "/tmp");
+        assert_eq!(spec.save_files_names, vec!["shot1.png", "note.txt"]);
+
+        let script = std::fs::read_to_string("scripts/install_portal.sh").expect("install_portal.sh okunabilmeli");
+        assert!(script.contains("GDK_DEBUG=portals"), "GTK4 için GDK_DEBUG=portals ekli olmalı");
+        assert!(script.contains("QT_QPA_PLATFORMTHEME=xdgdesktopportal"), "Qt5/Qt6 portal ayarı olmalı");
+        assert!(script.contains("nemo.service"), "org.Nemo D-Bus servisi maskelenmeli");
+        assert!(script.contains(".config/.mozilla/firefox"), "XDG .config/.mozilla Firefox yolları da kapsanmalı");
+        assert!(script.contains("chrome-flags.conf"), "Chrome/Electron portal bayrakları ayarlanmalı");
+    }
+
+    #[test]
+    fn test_110_archive_preview_tree_connectors_backdrop_and_search_style() {
+        use crate::backend::preview::{ArchivePreviewEntry, FilePreview};
+        use crate::state::AppState;
+        use crate::ui::preview_panel::build_archive_tree_rows;
+
+        let e_root = ArchivePreviewEntry { inner_path: ".build-id/".into(), is_dir: true, size: 0 };
+        let e_sub = ArchivePreviewEntry { inner_path: ".build-id/4a/".into(), is_dir: true, size: 0 };
+        let e_file = ArchivePreviewEntry { inner_path: ".build-id/4a/arch-explorer-bin.debug".into(), is_dir: false, size: 2048 };
+        let e_pkg = ArchivePreviewEntry { inner_path: ".PKGINFO".into(), is_dir: false, size: 231 };
+        let refs = vec![&e_root, &e_sub, &e_file, &e_pkg];
+
+        let tree = build_archive_tree_rows(&refs);
+        assert_eq!(tree[0].depth, 0);
+        assert_eq!(tree[0].leaf, ".build-id");
+        assert_eq!(tree[1].depth, 1);
+        assert_eq!(tree[1].leaf, "4a");
+        assert_eq!(tree[2].depth, 2);
+        assert_eq!(tree[3].depth, 0);
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let arch_path = "/tmp/extremely_long_package_arch_explorer_bin_debug_0.2.0_2_x86_64.pkg.tar.zst";
+        st.preview_cache.insert(
+            arch_path.to_string(),
+            Ok(FilePreview {
+                kind: "archive".to_string(),
+                mime_type: "application/zstd".to_string(),
+                size: 4096,
+                line_count: Some(4),
+                archive_entries: Some(vec![e_root, e_sub, e_file, e_pkg]),
+                ..Default::default()
+            }),
+        );
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 620.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |c| {
+                egui::SidePanel::right("test_arch_pv")
+                    .exact_width(340.0)
+                    .show(c, |ui| {
+                        crate::ui::preview_panel::render_path_preview_into_ui(ui, &theme, &mut st, arch_path, &tx, true);
+                    });
+            },
+        );
+
+        let mut poly_count = 0usize;
+        let mut search_non_black = false;
+        let mut panel_rects = Vec::new();
+        fn walk(s: &egui::Shape, poly: &mut usize, search_ok: &mut bool, rects: &mut Vec<(egui::Rect, egui::Color32)>, expected_search: egui::Color32) {
+            match s {
+                egui::Shape::Path(_) => *poly += 1,
+                egui::Shape::Rect(rs) => {
+                    rects.push((rs.rect, rs.fill));
+                    if rs.fill.r() == expected_search.r()
+                        && rs.fill.g() == expected_search.g()
+                        && rs.fill.b() == expected_search.b()
+                        && rs.rect.height() >= 20.0
+                        && rs.rect.width() >= 120.0
+                    {
+                        *search_ok = true;
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for item in v {
+                        walk(item, poly, search_ok, rects, expected_search);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let s1 = theme.colors.bg_surface1();
+        let expected_search = egui::Color32::from_rgba_unmultiplied(s1.r(), s1.g(), s1.b(), 215);
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut poly_count, &mut search_non_black, &mut panel_rects, expected_search);
+        }
+        assert!(poly_count >= 2, "İç içe arşiv dalları için '--->' ok üçgenleri çizilmeli, çizilen={}", poly_count);
+        assert!(search_non_black, "Arama kutusu aşırı siyah yerine temalı bg_surface1 zeminine sahip olmalı");
+    }
+
+    #[test]
+    fn test_111_grid_ultra_compact_zoom_icon_only_hides_labels() {
+        use crate::state::{AppState, ViewMode};
+        use crate::backend::fs_ops::FileEntry;
+        use crate::ui::file_grid::GridHitArea;
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::Grid;
+        st.view_scale = 0.30; // item_size <= 54.0 -> icon-only mode!
+        st.nav.current_path = "/tmp/compact_icon_zoom".to_string();
+
+        let dir = FileEntry {
+            name: "discord-rofi-fix".to_string(),
+            path: "/tmp/compact_icon_zoom/discord-rofi-fix".to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "".to_string(),
+            created: "".to_string(),
+            accessed: "".to_string(),
+            permissions: "rwxr-xr-x".to_string(),
+            mime_type: "inode/directory".to_string(),
+            extension: "".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        let img = FileEntry {
+            name: "shot-200403.png".to_string(),
+            path: "/tmp/compact_icon_zoom/shot-200403.png".to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size: 4096,
+            modified: "".to_string(),
+            created: "".to_string(),
+            accessed: "".to_string(),
+            permissions: "rw-r--r--".to_string(),
+            mime_type: "image/png".to_string(),
+            extension: "png".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        st.dir.entries = vec![dir, img].into();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut painted_texts = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    crate::ui::file_grid::render(ui, &theme, &mut st);
+                });
+            },
+        );
+        fn collect(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for i in v {
+                        collect(i, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut painted_texts);
+        }
+
+        assert!(
+            !painted_texts.iter().any(|t| t.contains("discord") || t.contains("shot-200403")),
+            "Aşırı küçültülen Grid modunda metin etiketleri gizlenmeli, çizilenler: {:?}",
+            painted_texts
+        );
+        let hits: Vec<GridHitArea> = ctx
+            .data_mut(|d| d.get_temp(egui::Id::new("rendered_rects_grid_single")))
+            .expect("rendered_rects_grid_single should exist");
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].label_lines().is_empty(), "Sadece-ikon modunda metin hitbox satırı olmamalı");
+        assert!(hits[1].label_lines().is_empty());
     }
 }

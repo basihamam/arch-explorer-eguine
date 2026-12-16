@@ -2848,6 +2848,116 @@ fn render_generic(ui: &mut Ui, t: &AexTheme, preview: &FilePreview) {
 
 // ── Archive Inspector & Single-File Extraction ───────────────────────────────
 
+pub(crate) fn fit_archive_extract_button_label(
+    ui: &Ui,
+    stem: &str,
+    font_id: &FontId,
+    max_text_w: f32,
+) -> (String, String, bool) {
+    let full = format!("Klasöre Çıkart ({}/)", stem);
+    let full_w = ui.fonts(|f| f.layout_no_wrap(full.clone(), font_id.clone(), Color32::WHITE).size().x);
+    if full_w <= max_text_w {
+        return (full.clone(), full, false);
+    }
+    let chars: Vec<char> = stem.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let head: String = chars[..mid].iter().collect();
+        let cand = format!("Klasöre Çıkart ({}…/)", head);
+        let w = ui.fonts(|f| f.layout_no_wrap(cand, font_id.clone(), Color32::WHITE).size().x);
+        if w <= max_text_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo > 0 {
+        let head: String = chars[..lo].iter().collect();
+        (format!("Klasöre Çıkart ({}…/)", head), full, true)
+    } else {
+        ("Klasöre Çıkart".to_string(), full, true)
+    }
+}
+
+pub(crate) struct ArchiveTreeRowMeta<'a> {
+    pub entry: &'a crate::backend::preview::ArchivePreviewEntry,
+    pub leaf: &'a str,
+    pub depth: usize,
+    /// Her derinlik seviyesi `d < depth` için o dikey dal çizgisinin aşağıda devam edip etmediği
+    pub ancestor_continues: [bool; 5],
+    pub has_next_sibling: bool,
+}
+
+pub(crate) fn build_archive_tree_rows<'a>(
+    filtered: &[&'a crate::backend::preview::ArchivePreviewEntry],
+) -> Vec<ArchiveTreeRowMeta<'a>> {
+    let norm_paths: Vec<(&str, &str)> = filtered
+        .iter()
+        .map(|e| {
+            let trimmed = e.inner_path.trim_end_matches('/');
+            let parent = trimmed.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            (trimmed, parent)
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(filtered.len());
+    for (idx, item) in filtered.iter().enumerate() {
+        let (trimmed, parent) = norm_paths[idx];
+        let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        let depth = if trimmed.is_empty() { 0 } else { trimmed.matches('/').count().min(5) };
+
+        let has_next_sibling = ((idx + 1)..norm_paths.len()).any(|j| {
+            let (other_trim, other_parent) = norm_paths[j];
+            let other_depth = if other_trim.is_empty() { 0 } else { other_trim.matches('/').count().min(5) };
+            if other_depth < depth {
+                return false;
+            }
+            other_depth == depth && other_parent == parent
+        });
+
+        let mut ancestor_continues = [false; 5];
+        if depth > 0 {
+            let prefix_parts = trimmed.split('/').take(depth).collect::<Vec<_>>();
+            // Yukarıdan aşağı her ata katmanı için sonraki kardeş kontrolü
+            for anc_d in 0..depth.saturating_sub(1) {
+                let anc_parent = if anc_d == 0 {
+                    String::new()
+                } else {
+                    prefix_parts[..anc_d].join("/")
+                };
+                let anc_target = prefix_parts[..=anc_d].join("/");
+                let mut found_later_sibling = false;
+                for j in (idx + 1)..norm_paths.len() {
+                    let (other_trim, _) = norm_paths[j];
+                    let od = if other_trim.is_empty() { 0 } else { other_trim.matches('/').count().min(5) };
+                    if od < anc_d {
+                        break;
+                    }
+                    if !other_trim.starts_with(&anc_target)
+                        && (anc_parent.is_empty() || other_trim.starts_with(&format!("{}/", anc_parent)))
+                    {
+                        found_later_sibling = true;
+                        break;
+                    }
+                }
+                ancestor_continues[anc_d] = found_later_sibling;
+            }
+            let _ = prefix_parts.len();
+        }
+
+        out.push(ArchiveTreeRowMeta {
+            entry: item,
+            leaf,
+            depth,
+            ancestor_continues,
+            has_next_sibling,
+        });
+    }
+    out
+}
+
 fn render_archive(
     ui: &mut Ui,
     t: &AexTheme,
@@ -2865,24 +2975,34 @@ fn render_archive(
     let filter_id = Id::new(("archive_preview_filter", path));
     let mut filter_txt: String = ui.ctx().data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
 
+    let header_txt = format!("ARŞİV İÇERİĞİ ({} öğe)", total_count);
+    let header_font = FontId::proportional(t.typography.size_xs);
+    let header_w = ui.fonts(|f| f.layout_no_wrap(header_txt.clone(), header_font, Color32::WHITE).size().x);
+    let btn_font = FontId::proportional(10.0);
+    let avail_header_w = ui.available_width();
+    let max_btn_text_w = (avail_header_w - header_w - 28.0).max(76.0);
+    let stem = crate::app::ArchExplorer::archive_folder_stem(path);
+    let (btn_lbl, btn_full_lbl, btn_trunc) =
+        fit_archive_extract_button_label(ui, &stem, &btn_font, max_btn_text_w);
+
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("ARŞİV İÇERİĞİ ({} öğe)", total_count))
+            RichText::new(header_txt)
                 .color(c.text_hint())
                 .size(t.typography.size_xs)
                 .strong(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let stem = crate::app::ArchExplorer::archive_folder_stem(path);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(format!("Klasöre Çıkart ({}/)", stem)).size(10.0).color(Color32::WHITE))
-                        .fill(c.accent())
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(s.radius_sm)),
-                )
-                .clicked()
-            {
+            let mut extract_all_btn = ui.add(
+                egui::Button::new(RichText::new(btn_lbl).size(10.0).color(Color32::WHITE))
+                    .fill(c.accent())
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(s.radius_sm)),
+            );
+            if btn_trunc {
+                extract_all_btn = extract_all_btn.on_hover_text(btn_full_lbl);
+            }
+            if extract_all_btn.clicked() {
                 let dest = std::path::Path::new(path)
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
@@ -2897,13 +3017,52 @@ fn render_archive(
     });
 
     ui.add_space(sp.xs);
-    let te = ui.add_sized(
-        [ui.available_width(), 22.0],
-        egui::TextEdit::singleline(&mut filter_txt).hint_text("Arşiv içinde dosya ara..."),
+    // Arama kutusu: aşırı siyah default zemin yerine tema yüzeyi + yumuşak kenarlık
+    let search_fill = Color32::from_rgba_unmultiplied(
+        c.bg_surface1().r(),
+        c.bg_surface1().g(),
+        c.bg_surface1().b(),
+        215,
     );
-    if te.changed() {
-        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter_txt.clone()));
+    egui::Frame {
+        fill: search_fill,
+        rounding: Rounding::same(s.radius_sm),
+        stroke: Stroke::new(1.0_f32, c.border()),
+        inner_margin: Margin::symmetric(8.0, 4.0),
+        ..Default::default()
     }
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon(t, "search")).color(c.text_hint()).size(11.5));
+            ui.add_space(4.0);
+            let clear_reserve = if filter_txt.is_empty() { 0.0 } else { 22.0 };
+            let edit_w = (ui.available_width() - clear_reserve).max(40.0);
+            let te = ui.add_sized(
+                [edit_w, 18.0],
+                egui::TextEdit::singleline(&mut filter_txt)
+                    .frame(false)
+                    .text_color(c.text_primary())
+                    .hint_text(RichText::new("Arşiv içinde dosya ara...").color(c.text_hint())),
+            );
+            if te.changed() {
+                ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter_txt.clone()));
+            }
+            if !filter_txt.is_empty() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("✕").color(c.text_hint()).size(10.0))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .on_hover_text("Aramayı temizle")
+                    .clicked()
+                {
+                    filter_txt.clear();
+                    ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter_txt.clone()));
+                }
+            }
+        });
+    });
     ui.add_space(sp.xs);
 
     let q = filter_txt.trim().to_lowercase();
@@ -2917,94 +3076,183 @@ fn render_archive(
         return;
     }
 
+    let tree_rows = build_archive_tree_rows(&filtered);
     let max_h = (ui.available_height() - 24.0).clamp(160.0, 380.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("archive_entries_scroll", path))
-        .max_height(max_h)
-        .show(ui, |ui| {
-            let dest_dir = std::path::Path::new(path)
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| state.active_context_path());
+    // Arşiv içerik listesinin arka planını hafifçe karartarak ikon/ağaç çizgisi okunurluğunu artır
+    let list_backdrop = Color32::from_rgba_unmultiplied(
+        c.bg_crust().r(),
+        c.bg_crust().g(),
+        c.bg_crust().b(),
+        168,
+    );
+    egui::Frame {
+        fill: list_backdrop,
+        rounding: Rounding::same(s.radius_md),
+        stroke: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(c.border().r(), c.border().g(), c.border().b(), 180)),
+        inner_margin: Margin::symmetric(6.0, 6.0),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("archive_entries_scroll", path))
+            .max_height(max_h)
+            .show(ui, |ui| {
+                let dest_dir = std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| state.active_context_path());
 
-            for item in &filtered {
-                let leaf = item.inner_path.rsplit('/').next().unwrap_or(&item.inner_path);
-                let depth = item.inner_path.matches('/').count().min(4);
-                let indent = depth as f32 * 10.0;
-                let ext = std::path::Path::new(leaf)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let dummy = crate::backend::fs_ops::FileEntry {
-                    name: leaf.to_string(),
-                    path: item.inner_path.clone(),
-                    is_dir: item.is_dir,
-                    extension: ext,
-                    ..Default::default()
-                };
-                let ico = crate::ui::file_icon(t, &dummy);
-                let ico_col = crate::ui::icon_color_for_entry(t, &dummy);
+                let tree_line_col = Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 150);
+                let arrow_col = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 200);
+                let step_w = 14.0_f32;
+                let row_h = 22.0_f32;
 
-                ui.horizontal(|ui| {
-                    if indent > 0.0 {
-                        ui.add_space(indent);
-                    }
-                    ui.label(RichText::new(ico).color(ico_col).size(12.0));
-                    let sz_lbl = if item.is_dir {
-                        String::new()
-                    } else {
-                        human_size(item.size)
+                for (r_idx, row) in tree_rows.iter().enumerate() {
+                    let item = row.entry;
+                    let leaf = row.leaf;
+                    let depth = row.depth;
+                    let ext = std::path::Path::new(leaf)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let dummy = crate::backend::fs_ops::FileEntry {
+                        name: leaf.to_string(),
+                        path: item.inner_path.clone(),
+                        is_dir: item.is_dir,
+                        extension: ext,
+                        ..Default::default()
                     };
-                    let reserve = if item.is_dir { 20.0 } else { 98.0 };
-                    let name_w = (ui.available_width() - reserve).max(60.0);
-                    ui.allocate_ui(Vec2::new(name_w, 18.0), |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(leaf).color(c.text_primary()).size(11.0))
-                                .wrap_mode(egui::TextWrapMode::Truncate),
-                        )
-                        .on_hover_text(&item.inner_path);
-                    });
-                    if !sz_lbl.is_empty() {
-                        ui.label(RichText::new(sz_lbl).color(c.text_hint()).size(10.0));
+                    let ico = crate::ui::file_icon(t, &dummy);
+                    let ico_col = crate::ui::icon_color_for_entry(t, &dummy);
+
+                    let row_w = ui.available_width().max(140.0);
+                    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+                    if r_idx % 2 == 1 {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            Rounding::same(3.0),
+                            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 55),
+                        );
                     }
-                    if !item.is_dir {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Çıkart").size(9.5).color(c.accent()))
-                                    .fill(c.bg_surface0())
-                                    .stroke(Stroke::new(1.0_f32, c.accent_dim()))
-                                    .rounding(Rounding::same(s.radius_sm)),
-                            )
-                            .on_hover_text(format!("Sadece '{}' dosyasını buraya çıkar", item.inner_path))
-                            .clicked()
-                        {
-                            let arch_p = path.to_string();
-                            let inner_p = item.inner_path.clone();
-                            let out_d = dest_dir.clone();
-                            let tx_bg = tx.clone();
-                            std::thread::spawn(move || {
-                                match crate::backend::preview::extract_single_archive_entry(&arch_p, &inner_p, &out_d) {
-                                    Ok(saved) => {
-                                        let fname = saved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
-                                            success: true,
-                                            message: format!("Dosya çıkarıldı: {}", fname),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
-                                            success: false,
-                                            message: e,
-                                        });
-                                    }
-                                }
-                            });
+
+                    let mut cur_x = row_rect.min.x + 4.0;
+                    let mid_y = row_rect.center().y;
+
+                    // Ağaç dikey rehberleri ve yatay "--->" ok bağlayıcıları
+                    if depth > 0 {
+                        for anc in 0..(depth - 1) {
+                            if row.ancestor_continues[anc] {
+                                let vx = cur_x + anc as f32 * step_w + 5.0;
+                                ui.painter().vline(vx, row_rect.min.y..=row_rect.max.y, Stroke::new(1.0_f32, tree_line_col));
+                            }
                         }
+                        let branch_x = cur_x + (depth - 1) as f32 * step_w + 5.0;
+                        let arrow_tip_x = cur_x + depth as f32 * step_w + 8.0;
+                        let v_end = if row.has_next_sibling { row_rect.max.y } else { mid_y };
+                        ui.painter().vline(branch_x, row_rect.min.y..=v_end, Stroke::new(1.0_f32, tree_line_col));
+                        ui.painter().hline(branch_x..=(arrow_tip_x - 4.0), mid_y, Stroke::new(1.0_f32, tree_line_col));
+                        // Küçük ---> ok ucu
+                        let ah = 3.0_f32;
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(arrow_tip_x, mid_y),
+                                Pos2::new(arrow_tip_x - 4.5, mid_y - ah),
+                                Pos2::new(arrow_tip_x - 4.5, mid_y + ah),
+                            ],
+                            arrow_col,
+                            Stroke::NONE,
+                        ));
+                        cur_x = arrow_tip_x + 5.0;
                     }
-                });
-            }
-        });
+
+                    // İkon (metinle yapışmaması için mesh_bounds ile merkezlenmiş + net nefes payı)
+                    let icon_center = Pos2::new(cur_x + 7.0, mid_y);
+                    let (ico_galley, ico_pos, _) = ui.fonts(|f| {
+                        crate::ui::file_grid::compute_centered_icon_galley(
+                            f,
+                            icon_center,
+                            ico,
+                            FontId::new(12.5, FontFamily::Proportional),
+                            ico_col,
+                        )
+                    });
+                    ui.painter().galley(ico_pos, ico_galley, ico_col);
+                    cur_x += 23.0; // 14px ikon kutusu + 9px net nefes payı
+
+                    // Sağdaki sabit sütunlar: "Çıkart" butonu + boyut
+                    let extract_btn_w = if item.is_dir { 0.0 } else { 48.0 };
+                    let size_col_w = if item.is_dir { 0.0 } else { 52.0 };
+                    let right_reserved = extract_btn_w + size_col_w + if item.is_dir { 4.0 } else { 14.0 };
+                    let name_w = (row_rect.max.x - right_reserved - cur_x).max(40.0);
+
+                    let name_rect = Rect::from_min_size(Pos2::new(cur_x, row_rect.min.y), Vec2::new(name_w, row_h));
+                    ui.allocate_ui_at_rect(name_rect, |ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(leaf).color(c.text_primary()).size(11.0))
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                            )
+                            .on_hover_text(&item.inner_path);
+                        });
+                    });
+
+                    if !item.is_dir {
+                        let sz_rect = Rect::from_min_size(
+                            Pos2::new(row_rect.max.x - extract_btn_w - size_col_w - 8.0, row_rect.min.y),
+                            Vec2::new(size_col_w, row_h),
+                        );
+                        ui.painter().text(
+                            Pos2::new(sz_rect.max.x, mid_y),
+                            Align2::RIGHT_CENTER,
+                            human_size(item.size),
+                            FontId::proportional(10.0),
+                            c.text_hint(),
+                        );
+
+                        let btn_rect = Rect::from_min_size(
+                            Pos2::new(row_rect.max.x - extract_btn_w - 2.0, row_rect.min.y + 2.0),
+                            Vec2::new(extract_btn_w, row_h - 4.0),
+                        );
+                        ui.allocate_ui_at_rect(btn_rect, |ui| {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(extract_btn_w, row_h - 4.0),
+                                    egui::Button::new(RichText::new("Çıkart").size(9.5).color(c.accent()))
+                                        .fill(c.bg_surface0())
+                                        .stroke(Stroke::new(1.0_f32, c.accent_dim()))
+                                        .rounding(Rounding::same(s.radius_sm)),
+                                )
+                                .on_hover_text(format!("Sadece '{}' dosyasını buraya çıkar", item.inner_path))
+                                .clicked()
+                            {
+                                let arch_p = path.to_string();
+                                let inner_p = item.inner_path.clone();
+                                let out_d = dest_dir.clone();
+                                let tx_bg = tx.clone();
+                                std::thread::spawn(move || {
+                                    match crate::backend::preview::extract_single_archive_entry(&arch_p, &inner_p, &out_d) {
+                                        Ok(saved) => {
+                                            let fname = saved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                            let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                                success: true,
+                                                message: format!("Dosya çıkarıldı: {}", fname),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                                success: false,
+                                                message: e,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            });
+    });
 
     if preview.is_truncated {
         ui.add_space(sp.xs);

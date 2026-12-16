@@ -355,7 +355,7 @@ pub fn render(ui: &mut Ui, t: &AexTheme, state: &mut AppState) {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Boyut:").size(10.0).color(c.text_secondary()));
                                     let mut scale_val = state.view_scale;
-                                    if ui.add(egui::Slider::new(&mut scale_val, 0.5..=2.5)
+                                    if ui.add(egui::Slider::new(&mut scale_val, 0.28..=2.5)
                                         .show_value(true)
                                         .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
                                         state.set_view_scale_for_current_dir(scale_val);
