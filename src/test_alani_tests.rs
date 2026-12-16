@@ -7492,4 +7492,365 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_105_context_menu_extract_labels_fit_inside_menu() {
+        use crate::state::{AppState, ContextMenuState};
+        use crate::backend::fs_ops::FileEntry;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.nav.current_path = "/tmp".to_string();
+
+        let archive_name = "extremely_long_project_release_backup_v2026_final_edition_archive.tar.zst";
+        let archive_path = format!("/tmp/{}", archive_name);
+        st.panels.context_menu = Some(ContextMenuState {
+            x: 40.0,
+            y: 40.0,
+            target: Some(FileEntry {
+                name: archive_name.to_string(),
+                path: archive_path,
+                is_dir: false,
+                is_symlink: false,
+                size: 4096,
+                modified: "".to_string(),
+                created: "".to_string(),
+                accessed: "".to_string(),
+                permissions: "rw-r--r--".to_string(),
+                mime_type: "application/zstd".to_string(),
+                extension: "zst".to_string(),
+                hidden: false,
+                is_executable: false,
+            }),
+        });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 900.0));
+        let run_menu = |time: f64, state: &mut AppState| -> (Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |c| crate::ui::context_menu::render(c, &theme, state, &tx, &rt),
+            );
+            fn walk(s: &egui::Shape, rects: &mut Vec<egui::Rect>, texts: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Rect(rs) => rects.push(rs.rect),
+                    egui::Shape::Text(ts) => {
+                        let trect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        texts.push((ts.galley.job.text.clone(), trect));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for i in v {
+                            walk(i, rects, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut rects, &mut texts);
+            }
+            (rects, texts)
+        };
+
+        let _ = run_menu(0.5, &mut st);
+        let (rects, texts) = run_menu(0.55, &mut st);
+
+        let menu_rect = rects
+            .iter()
+            .copied()
+            .filter(|r| r.width() >= 180.0 && r.height() >= 200.0 && r.min.x >= 35.0)
+            .max_by(|a, b| a.area().partial_cmp(&b.area()).unwrap_or(std::cmp::Ordering::Equal))
+            .expect("Context menu frame rect should be rendered");
+
+        let extract_folder_lbl = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Klasöre Çıkart ("))
+            .unwrap_or_else(|| panic!("Klasöre Çıkart etiketi çizilmeli: {:?}", texts));
+        assert!(
+            extract_folder_lbl.0.ends_with("…/)"),
+            "Uzun arşiv ismi '…/)' soneki korunarak kısaltılmalıydı: {}",
+            extract_folder_lbl.0
+        );
+        for (txt, trect) in &texts {
+            assert!(
+                trect.max.x <= menu_rect.max.x + 0.5,
+                "Context menu öğesi '{}' sağ kenardan taşıyor ({} > {})",
+                txt,
+                trect.max.x,
+                menu_rect.max.x
+            );
+        }
+    }
+
+    #[test]
+    fn test_106_grid_rectangular_thumbnail_hitbox_matches_aspect() {
+        use crate::state::{AppState, ViewMode};
+        use crate::backend::fs_ops::FileEntry;
+        use crate::ui::file_grid::GridHitArea;
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::Grid;
+        st.nav.current_path = "/tmp/grid_rect_test".to_string();
+
+        let make_media = |name: &str| FileEntry {
+            name: name.to_string(),
+            path: format!("/tmp/grid_rect_test/{}", name),
+            is_dir: false,
+            is_symlink: false,
+            size: 12345,
+            modified: "".to_string(),
+            created: "".to_string(),
+            accessed: "".to_string(),
+            permissions: "rw-r--r--".to_string(),
+            mime_type: "image/png".to_string(),
+            extension: "png".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        let wide = make_media("wide_landscape.png");
+        let tall = make_media("tall_portrait.png");
+        st.dir.entries = vec![wide.clone(), tall.clone()].into();
+
+        let root_epoch = crate::backend::fs_ops::root_vault_epoch();
+        let wide_img = egui::ColorImage::new([320, 80], egui::Color32::RED);
+        let tall_img = egui::ColorImage::new([80, 320], egui::Color32::BLUE);
+        let h_wide = ctx.load_texture("h_wide", wide_img, egui::TextureOptions::LINEAR);
+        let h_tall = ctx.load_texture("h_tall", tall_img, egui::TextureOptions::LINEAR);
+
+        for q in [
+            crate::backend::thumbnails::ThumbQuality::Low,
+            crate::backend::thumbnails::ThumbQuality::Mid,
+            crate::backend::thumbnails::ThumbQuality::High,
+        ] {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new(format!("thumb_{}_{}_{}", wide.path, q.suffix(), root_epoch)),
+                    h_wide.clone(),
+                );
+                d.insert_temp(
+                    egui::Id::new(format!("thumb_{}_{}_{}", tall.path, q.suffix(), root_epoch)),
+                    h_tall.clone(),
+                );
+            });
+        }
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run_grid = |time: f64, state: &mut AppState| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        crate::ui::file_grid::render(ui, &theme, state);
+                    });
+                },
+            );
+        };
+        run_grid(0.5, &mut st);
+        run_grid(0.55, &mut st);
+
+        let hits: Vec<GridHitArea> = ctx
+            .data_mut(|d| d.get_temp(egui::Id::new("rendered_rects_grid_single")))
+            .expect("rendered_rects_grid_single should exist");
+        assert_eq!(hits.len(), 2);
+
+        let wide_hit = hits[0];
+        let tall_hit = hits[1];
+        assert!(
+            wide_hit.thumb_hit.width() > wide_hit.thumb_hit.height() * 2.2,
+            "Wide thumbnail hitbox must be landscape rectangular, not square: {:?}",
+            wide_hit.thumb_hit
+        );
+        assert!(
+            tall_hit.thumb_hit.height() > tall_hit.thumb_hit.width() * 2.0,
+            "Tall thumbnail hitbox must be portrait rectangular, not square: {:?}",
+            tall_hit.thumb_hit
+        );
+        // Far-right edge inside wide thumbnail is a hit
+        assert!(wide_hit.contains(egui::pos2(wide_hit.thumb_hit.max.x - 2.0, wide_hit.thumb_hit.center().y)));
+        // Empty margin horizontally beside narrow tall thumbnail must NOT hit
+        assert!(!tall_hit.contains(egui::pos2(tall_hit.thumb_hit.min.x - 6.0, tall_hit.thumb_hit.center().y)));
+        assert!(!tall_hit.contains(egui::pos2(tall_hit.thumb_hit.max.x + 6.0, tall_hit.thumb_hit.center().y)));
+    }
+
+    #[test]
+    fn test_107_grid_label_per_line_tight_nemo_hitbox() {
+        use crate::state::{AppState, ViewMode};
+        use crate::backend::fs_ops::FileEntry;
+        use crate::ui::file_grid::GridHitArea;
+
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::Grid;
+        st.view_scale = 1.1;
+        st.nav.current_path = "/tmp/grid_label_test".to_string();
+
+        // First wrapped line will be wide, second wrapped line & sublines will be narrow
+        let dir = FileEntry {
+            name: "very_long_folder_prefix_segment_x".to_string(),
+            path: "/tmp/grid_label_test/very_long_folder_prefix_segment_x".to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "".to_string(),
+            created: "".to_string(),
+            accessed: "".to_string(),
+            permissions: "rwxr-xr-x".to_string(),
+            mime_type: "inode/directory".to_string(),
+            extension: "".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        st.du_sizes.insert(dir.path.clone(), 10 * 1024);
+        st.dir.entries = vec![dir].into();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run_grid = |time: f64, state: &mut AppState| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        crate::ui::file_grid::render(ui, &theme, state);
+                    });
+                },
+            );
+        };
+        run_grid(0.5, &mut st);
+        run_grid(0.55, &mut st);
+
+        let hits: Vec<GridHitArea> = ctx
+            .data_mut(|d| d.get_temp(egui::Id::new("rendered_rects_grid_single")))
+            .expect("rendered_rects_grid_single should exist");
+        let hit = hits[0];
+        let lines = hit.label_lines();
+        assert!(lines.len() >= 3, "Wrapped lines + subline expected, got {:?}", lines);
+
+        let widest = lines.iter().max_by(|a, b| a.width().partial_cmp(&b.width()).unwrap()).unwrap();
+        let narrowest = lines.iter().min_by(|a, b| a.width().partial_cmp(&b.width()).unwrap()).unwrap();
+        assert!(
+            narrowest.width() < widest.width() - 10.0,
+            "Narrow bottom/subline hitbox ({}) should be strictly narrower than wide top line ({})",
+            narrowest.width(),
+            widest.width()
+        );
+
+        // Center of narrow line hits
+        assert!(hit.contains(narrowest.center()));
+        // Empty whitespace aligned horizontally with the wide line's edge at the narrow line's Y must NOT hit!
+        assert!(
+            !hit.contains(egui::pos2(widest.max.x - 1.0, narrowest.center().y)),
+            "Empty space beside narrow line should not falsely register a hit"
+        );
+    }
+
+    #[test]
+    fn test_108_grid_icon_visual_bounds_aligned_with_label() {
+        use crate::state::{AppState, ViewMode};
+        use crate::backend::fs_ops::FileEntry;
+
+        let ctx = egui::Context::default();
+        let _ = crate::font_loader::load_fonts(&ctx);
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.view_mode = ViewMode::Grid;
+        st.nav.current_path = "/tmp/grid_align_test".to_string();
+
+        let dir = FileEntry {
+            name: "tto-cli-v2".to_string(),
+            path: "/tmp/grid_align_test/tto-cli-v2".to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: "".to_string(),
+            created: "".to_string(),
+            accessed: "".to_string(),
+            permissions: "rwxr-xr-x".to_string(),
+            mime_type: "inode/directory".to_string(),
+            extension: "".to_string(),
+            hidden: false,
+            is_executable: false,
+        };
+        let folder_glyph = crate::ui::file_icon(&theme, &dir).to_string();
+        st.dir.entries = vec![dir].into();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run_grid = |time: f64, state: &mut AppState| -> Vec<(String, egui::Rect)> {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        crate::ui::file_grid::render(ui, &theme, state);
+                    });
+                },
+            );
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(ts) => {
+                        let bounds = if ts.galley.mesh_bounds.is_finite() && ts.galley.mesh_bounds.is_positive() {
+                            ts.galley.mesh_bounds
+                        } else {
+                            ts.galley.rect
+                        };
+                        out.push((ts.galley.job.text.clone(), bounds.translate(ts.pos.to_vec2())));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for i in v {
+                            walk(i, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut res = Vec::new();
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut res);
+            }
+            res
+        };
+
+        let _ = run_grid(0.5, &mut st);
+        let items = run_grid(0.55, &mut st);
+
+        let icon_rect = items
+            .iter()
+            .find(|(txt, _)| *txt == folder_glyph)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Folder icon glyph should be painted: {:?}", items));
+        let label_rect = items
+            .iter()
+            .find(|(txt, _)| txt == "tto-cli-v2")
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Folder label should be painted: {:?}", items));
+
+        let x_diff = (icon_rect.center().x - label_rect.center().x).abs();
+        assert!(
+            x_diff < 1.5,
+            "Folder icon visual center X ({}) must align with label center X ({}), diff={}",
+            icon_rect.center().x,
+            label_rect.center().x,
+            x_diff
+        );
+    }
 }

@@ -30,7 +30,7 @@ pub fn render(
 
     let screen  = ctx.screen_rect();
     let cm_scale = (ih / 28.0).clamp(0.75, 1.40);
-    let menu_w  = (230.0_f32 * cm_scale).clamp(175.0, 320.0);
+    let menu_w  = (248.0_f32 * cm_scale).clamp(195.0, 340.0);
 
     let is_archive_ctx = cm.target.as_ref()
         .map(|e| {
@@ -169,7 +169,14 @@ pub fn render(
                     if let Some(arch_path) = resolved_archive_path {
                         let dest_dir = state.active_context_path();
                         let stem = crate::app::ArchExplorer::archive_folder_stem(&arch_path);
-                        let extract_to_lbl = format!("Klasöre Çıkart ({}/)", stem);
+                        let cm_scale_lbl = (ih / 28.0).clamp(0.75, 1.35);
+                        let lbl_sz = (t.typography.size_sm * cm_scale_lbl).clamp(9.5, 19.0);
+                        let lbl_font = FontId::new(lbl_sz, FontFamily::Proportional);
+                        let left_x = if t.context_menu.show_icons { sp.md + 20.0 } else { sp.md };
+                        let max_lbl_w = (ui.available_width() - left_x - sp.md).max(32.0);
+                        let (extract_to_lbl, extract_full_lbl, extract_trunc) =
+                            fit_extract_folder_label(ui, &stem, &lbl_font, max_lbl_w);
+
                         if ctx_item_colored(ui, t, icon(t, "archive"), "Buraya Çıkart (Extract Here)", None, c.accent()).ctx_act() {
                             state.pending_extract = Some(crate::state::ExtractRequest {
                                 archive_path: arch_path.clone(),
@@ -178,7 +185,11 @@ pub fn render(
                             });
                             state.panels.close_context_menu();
                         }
-                        if ctx_item_colored(ui, t, icon(t, "folder_open"), &extract_to_lbl, None, c.accent()).ctx_act() {
+                        let mut ext_resp = ctx_item_colored(ui, t, icon(t, "folder_open"), &extract_to_lbl, None, c.accent());
+                        if extract_trunc {
+                            ext_resp = ext_resp.on_hover_text(extract_full_lbl);
+                        }
+                        if ext_resp.ctx_act() {
                             state.pending_extract = Some(crate::state::ExtractRequest {
                                 archive_path: arch_path,
                                 dest_dir,
@@ -458,7 +469,7 @@ pub fn render(
                     if is_other_open {
                         // Context menu'nun sol veya sağ tarafında aç (ekran taşmasını engelle)
                         let cm_rect = ui.min_rect();
-                        let sub_w   = 220.0_f32;
+                        let sub_w   = 244.0_f32;
                         let is_other_left = cm_rect.min.x >= sub_w + 8.0;
                         let sub_x   = if is_other_left { cm_rect.min.x - sub_w - 4.0 } else { cm_rect.max.x + 4.0 };
                         let sub_y   = other_resp.rect.min.y;
@@ -523,6 +534,14 @@ pub fn render(
                                     if is_archive {
                                         let dest_dir = state.active_context_path();
                                         let stem = crate::app::ArchExplorer::archive_folder_stem(&entry.path);
+                                        let cm_scale_lbl = (t.context_menu.item_height / 28.0).clamp(0.75, 1.35);
+                                        let lbl_sz = (t.typography.size_sm * cm_scale_lbl).clamp(9.5, 19.0);
+                                        let lbl_font = FontId::new(lbl_sz, FontFamily::Proportional);
+                                        let left_x = if t.context_menu.show_icons { sp.md + 20.0 } else { sp.md };
+                                        let max_lbl_w = (ui.available_width() - left_x - sp.md).max(32.0);
+                                        let (extract_to_lbl, extract_full_lbl, extract_trunc) =
+                                            fit_extract_folder_label(ui, &stem, &lbl_font, max_lbl_w);
+
                                         if ctx_item(ui, t, icon(t, "archive"), "Buraya Çıkart", None).ctx_act() {
                                             state.pending_extract = Some(crate::state::ExtractRequest {
                                                 archive_path: entry.path.clone(),
@@ -532,7 +551,11 @@ pub fn render(
                                             state.panels.close_context_menu();
                                             ui.ctx().data_mut(|d| d.insert_temp(other_id, false));
                                         }
-                                        if ctx_item(ui, t, icon(t, "folder_open"), &format!("Klasöre Çıkart ({}/)", stem), None).ctx_act() {
+                                        let mut ext_resp = ctx_item(ui, t, icon(t, "folder_open"), &extract_to_lbl, None);
+                                        if extract_trunc {
+                                            ext_resp = ext_resp.on_hover_text(extract_full_lbl);
+                                        }
+                                        if ext_resp.ctx_act() {
                                             state.pending_extract = Some(crate::state::ExtractRequest {
                                                 archive_path: entry.path.clone(),
                                                 dest_dir,
@@ -976,6 +999,67 @@ pub fn render(
 
 // ── Widget helpers ────────────────────────────────────────────────────────────
 
+/// Fits arbitrary context menu label text into `max_w` with a single-line ellipsis.
+pub(crate) fn truncate_ctx_label(ui: &Ui, text: &str, font_id: &FontId, max_w: f32) -> (String, bool) {
+    if max_w <= 6.0 {
+        return ("…".to_string(), !text.is_empty());
+    }
+    let full_w = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE).size().x);
+    if full_w <= max_w {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let w = ui.fonts(|f| f.layout_no_wrap(candidate, font_id.clone(), Color32::WHITE).size().x);
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        ("…".to_string(), true)
+    } else {
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        (out, true)
+    }
+}
+
+/// Formats `"Klasöre Çıkart (<stem>/)"` so it never overflows `max_w`, preserving the trailing `/)`.
+pub(crate) fn fit_extract_folder_label(ui: &Ui, stem: &str, font_id: &FontId, max_w: f32) -> (String, String, bool) {
+    let full = format!("Klasöre Çıkart ({}/)", stem);
+    let full_w = ui.fonts(|f| f.layout_no_wrap(full.clone(), font_id.clone(), Color32::WHITE).size().x);
+    if full_w <= max_w {
+        return (full.clone(), full, false);
+    }
+    let chars: Vec<char> = stem.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let part: String = chars[..mid].iter().collect();
+        let candidate = format!("Klasöre Çıkart ({}…/)", part);
+        let w = ui.fonts(|f| f.layout_no_wrap(candidate, font_id.clone(), Color32::WHITE).size().x);
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo > 0 {
+        let part: String = chars[..lo].iter().collect();
+        return (format!("Klasöre Çıkart ({}…/)", part), full, true);
+    }
+    let (short_fallback, _) = truncate_ctx_label(ui, "Klasöre Çıkart", font_id, max_w);
+    (short_fallback, full, true)
+}
+
 fn ctx_item(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shortcut: Option<&str>) -> Response {
     ctx_item_colored(ui, t, icon_str, label, shortcut, t.colors.text_secondary())
 }
@@ -985,28 +1069,37 @@ fn ctx_item_arrow(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str) -> Res
     let s  = &t.shape;
     let h  = t.context_menu.item_height;
     let w  = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let mut was_trunc = false;
     if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let bg = if resp.hovered() { c.bg_surface1() } else { Color32::TRANSPARENT };
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
-        ui.painter().text(
+        painter.rect_filled(rect, Rounding::same(s.radius_sm), bg);
+        painter.text(
             rect.min + Vec2::new(t.spacing.md, h / 2.0),
             Align2::LEFT_CENTER, icon_str,
             FontId::new(t.icons.size_sm, FontFamily::Monospace), c.text_secondary(),
         );
         let lx = t.spacing.md + 20.0;
         let lbl_sz = (t.typography.size_sm * (h / 28.0).clamp(0.75, 1.35)).clamp(9.5, 19.0);
-        ui.painter().text(
+        let lbl_font = FontId::new(lbl_sz, FontFamily::Proportional);
+        let max_lbl_w = (w - lx - t.spacing.md - 14.0).max(20.0);
+        let (disp_label, truncated) = truncate_ctx_label(ui, label, &lbl_font, max_lbl_w);
+        was_trunc = truncated;
+        painter.text(
             rect.min + Vec2::new(lx, h / 2.0),
-            Align2::LEFT_CENTER, label,
-            FontId::new(lbl_sz, FontFamily::Proportional), c.text_secondary(),
+            Align2::LEFT_CENTER, &disp_label,
+            lbl_font, c.text_secondary(),
         );
         // Arrow ▶
-        ui.painter().text(
+        painter.text(
             rect.max - Vec2::new(t.spacing.md, h / 2.0),
             Align2::RIGHT_CENTER, "▶",
             FontId::new(8.0, FontFamily::Proportional), c.text_hint(),
         );
+    }
+    if was_trunc {
+        resp = resp.on_hover_text(label);
     }
     resp
 }
@@ -1015,10 +1108,13 @@ fn ctx_item_app(ui: &mut Ui, t: &AexTheme, app: &crate::backend::open_with::AppE
     let c = &t.colors; let s = &t.shape;
     let h = (t.context_menu.item_height + 4.0).max(28.0);
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let full_label = if is_default { format!("★ {}", app.name) } else { app.name.clone() };
+    let mut was_trunc = false;
     if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let bg = if resp.hovered() { c.bg_surface1() } else { Color32::TRANSPARENT };
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+        painter.rect_filled(rect, Rounding::same(s.radius_sm), bg);
 
         // App Icon
         let icon_size = 18.0_f32;
@@ -1028,7 +1124,7 @@ fn ctx_item_app(ui: &mut Ui, t: &AexTheme, app: &crate::backend::open_with::AppE
         );
 
         if let Some(tex) = crate::ui::open_with::get_or_load_app_icon(ui.ctx(), app) {
-            ui.painter().image(
+            painter.image(
                 tex.id(),
                 icon_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -1036,8 +1132,8 @@ fn ctx_item_app(ui: &mut Ui, t: &AexTheme, app: &crate::backend::open_with::AppE
             );
         } else {
             let fb_char = app.name.chars().next().unwrap_or('A').to_uppercase().to_string();
-            ui.painter().rect_filled(icon_rect, Rounding::same(4.0), c.bg_surface2());
-            ui.painter().text(
+            painter.rect_filled(icon_rect, Rounding::same(4.0), c.bg_surface2());
+            painter.text(
                 icon_rect.center(),
                 Align2::CENTER_CENTER,
                 &fb_char,
@@ -1047,13 +1143,19 @@ fn ctx_item_app(ui: &mut Ui, t: &AexTheme, app: &crate::backend::open_with::AppE
         }
 
         let color = if is_default { c.accent() } else { c.text_secondary() };
-        let label = if is_default { format!("★ {}", app.name) } else { app.name.clone() };
         let text_x = t.spacing.md + icon_size + 8.0;
-        ui.painter().text(
+        let lbl_font = FontId::new(t.typography.size_sm, FontFamily::Proportional);
+        let max_lbl_w = (w - text_x - t.spacing.md).max(20.0);
+        let (disp_label, truncated) = truncate_ctx_label(ui, &full_label, &lbl_font, max_lbl_w);
+        was_trunc = truncated;
+        painter.text(
             rect.min + Vec2::new(text_x, h / 2.0),
-            Align2::LEFT_CENTER, &label,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional), color,
+            Align2::LEFT_CENTER, &disp_label,
+            lbl_font, color,
         );
+    }
+    if was_trunc {
+        resp = resp.on_hover_text(full_label);
     }
     resp
 }
@@ -1064,12 +1166,14 @@ fn ctx_item_colored(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shor
     let s  = &t.shape;
     let h  = t.context_menu.item_height;
     let w  = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let mut was_trunc = false;
     if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let bg = if resp.hovered() { c.bg_surface1() } else { Color32::TRANSPARENT };
-        ui.painter().rect_filled(rect, Rounding::same(s.radius_sm), bg);
+        painter.rect_filled(rect, Rounding::same(s.radius_sm), bg);
         if t.context_menu.show_icons {
-            ui.painter().text(
+            painter.text(
                 rect.min + Vec2::new(t.spacing.md, h / 2.0),
                 Align2::LEFT_CENTER, icon_str,
                 FontId::new(t.icons.size_sm, FontFamily::Monospace), color,
@@ -1078,21 +1182,36 @@ fn ctx_item_colored(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, shor
         let cm_scale = (h / 28.0).clamp(0.75, 1.35);
         let lbl_sz = (t.typography.size_sm * cm_scale).clamp(9.5, 19.0);
         let sc_sz = (t.typography.size_xs * cm_scale).clamp(8.5, 16.0);
+        let sc_font = FontId::new(sc_sz, FontFamily::Monospace);
+        let sc_reserve = if t.context_menu.show_shortcuts {
+            shortcut.map(|sc| {
+                ui.fonts(|f| f.layout_no_wrap(sc.to_string(), sc_font.clone(), Color32::WHITE).size().x) + 8.0
+            }).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let lx = if t.context_menu.show_icons { t.spacing.md + 20.0 } else { t.spacing.md };
-        ui.painter().text(
+        let lbl_font = FontId::new(lbl_sz, FontFamily::Proportional);
+        let max_lbl_w = (w - lx - t.spacing.md - sc_reserve).max(20.0);
+        let (disp_label, truncated) = truncate_ctx_label(ui, label, &lbl_font, max_lbl_w);
+        was_trunc = truncated;
+        painter.text(
             rect.min + Vec2::new(lx, h / 2.0),
-            Align2::LEFT_CENTER, label,
-            FontId::new(lbl_sz, FontFamily::Proportional), color,
+            Align2::LEFT_CENTER, &disp_label,
+            lbl_font, color,
         );
         if t.context_menu.show_shortcuts {
             if let Some(sc) = shortcut {
-                ui.painter().text(
+                painter.text(
                     rect.max - Vec2::new(t.spacing.md, h / 2.0),
                     Align2::RIGHT_CENTER, sc,
-                    FontId::new(sc_sz, FontFamily::Monospace), c.text_hint(),
+                    sc_font, c.text_hint(),
                 );
             }
         }
+    }
+    if was_trunc {
+        resp = resp.on_hover_text(label);
     }
     resp
 }
@@ -1101,30 +1220,47 @@ fn ctx_item_disabled(ui: &mut Ui, t: &AexTheme, icon_str: &str, label: &str, sho
     let c  = &t.colors;
     let h  = t.context_menu.item_height;
     let w  = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let mut was_trunc = false;
     if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         if t.context_menu.show_icons {
-            ui.painter().text(
+            painter.text(
                 rect.min + Vec2::new(t.spacing.md, h / 2.0),
                 Align2::LEFT_CENTER, icon_str,
                 FontId::new(t.icons.size_sm, FontFamily::Monospace), c.text_disabled(),
             );
         }
+        let sc_font = FontId::new(t.typography.size_xs, FontFamily::Monospace);
+        let sc_reserve = if t.context_menu.show_shortcuts {
+            shortcut.map(|sc| {
+                ui.fonts(|f| f.layout_no_wrap(sc.to_string(), sc_font.clone(), Color32::WHITE).size().x) + 8.0
+            }).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let lx = if t.context_menu.show_icons { t.spacing.md + 20.0 } else { t.spacing.md };
-        ui.painter().text(
+        let lbl_font = FontId::new(t.typography.size_sm, FontFamily::Proportional);
+        let max_lbl_w = (w - lx - t.spacing.md - sc_reserve).max(20.0);
+        let (disp_label, truncated) = truncate_ctx_label(ui, label, &lbl_font, max_lbl_w);
+        was_trunc = truncated;
+        painter.text(
             rect.min + Vec2::new(lx, h / 2.0),
-            Align2::LEFT_CENTER, label,
-            FontId::new(t.typography.size_sm, FontFamily::Proportional), c.text_disabled(),
+            Align2::LEFT_CENTER, &disp_label,
+            lbl_font, c.text_disabled(),
         );
         if t.context_menu.show_shortcuts {
             if let Some(sc) = shortcut {
-                ui.painter().text(
+                painter.text(
                     rect.max - Vec2::new(t.spacing.md, h / 2.0),
                     Align2::RIGHT_CENTER, sc,
-                    FontId::new(t.typography.size_xs, FontFamily::Monospace), c.text_disabled(),
+                    sc_font, c.text_disabled(),
                 );
             }
         }
+    }
+    if was_trunc {
+        resp = resp.on_hover_text(label);
     }
     resp
 }

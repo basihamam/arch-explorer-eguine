@@ -65,10 +65,14 @@ pub(crate) fn record_pane_item_slots(ctx: &egui::Context, slots: Vec<(String, Re
     });
 }
 
+pub const MAX_GRID_LINE_HITS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridHitArea {
     pub thumb_hit: Rect,
     pub label_hit: Rect,
+    line_hits: [Rect; MAX_GRID_LINE_HITS],
+    line_count: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -327,14 +331,71 @@ pub(crate) fn render_inline_rename_edit(
 }
 
 impl GridHitArea {
+    pub fn new(thumb_hit: Rect, label_hit: Rect) -> Self {
+        Self {
+            thumb_hit,
+            label_hit,
+            line_hits: [Rect::NOTHING; MAX_GRID_LINE_HITS],
+            line_count: 0,
+        }
+    }
+
+    pub fn with_lines(thumb_hit: Rect, lines: &[Rect]) -> Self {
+        let mut line_hits = [Rect::NOTHING; MAX_GRID_LINE_HITS];
+        let mut label_hit = Rect::NOTHING;
+        let mut count = 0usize;
+        for &lr in lines {
+            if lr == Rect::NOTHING {
+                continue;
+            }
+            label_hit = if label_hit == Rect::NOTHING { lr } else { label_hit.union(lr) };
+            if count < MAX_GRID_LINE_HITS {
+                line_hits[count] = lr;
+                count += 1;
+            } else {
+                line_hits[MAX_GRID_LINE_HITS - 1] = line_hits[MAX_GRID_LINE_HITS - 1].union(lr);
+            }
+        }
+        Self {
+            thumb_hit,
+            label_hit,
+            line_hits,
+            line_count: count as u8,
+        }
+    }
+
+    #[inline]
+    pub fn label_lines(&self) -> &[Rect] {
+        &self.line_hits[..self.line_count as usize]
+    }
+
     #[inline]
     pub fn contains(&self, p: Pos2) -> bool {
-        self.thumb_hit.contains(p) || self.label_hit.contains(p)
+        if self.thumb_hit.contains(p) {
+            return true;
+        }
+        if self.line_count == 0 {
+            self.label_hit.contains(p)
+        } else {
+            self.line_lines_contain(p)
+        }
+    }
+
+    #[inline]
+    fn line_lines_contain(&self, p: Pos2) -> bool {
+        self.line_hits[..self.line_count as usize].iter().any(|r| r.contains(p))
     }
 
     #[inline]
     pub fn intersects(&self, r: &Rect) -> bool {
-        self.thumb_hit.intersects(*r) || self.label_hit.intersects(*r)
+        if self.thumb_hit.intersects(*r) {
+            return true;
+        }
+        if self.line_count == 0 {
+            self.label_hit.intersects(*r)
+        } else {
+            self.line_hits[..self.line_count as usize].iter().any(|lr| lr.intersects(*r))
+        }
     }
 }
 
@@ -982,6 +1043,158 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridThumbSlot {
+    pub center: Pos2,
+    pub max_w: f32,
+    pub max_h: f32,
+}
+
+#[inline]
+pub(crate) fn compute_grid_thumb_slot(rect: Rect, item_w: f32, item_h: f32) -> GridThumbSlot {
+    let icon_area_h = (item_h * 0.48).round();
+    let max_w = (item_w - 12.0).max(24.0);
+    let max_h = (icon_area_h - 4.0).max(24.0);
+    let center = Pos2::new(rect.center().x, rect.min.y + 3.0 + max_h / 2.0);
+    GridThumbSlot { center, max_w, max_h }
+}
+
+/// Fits a texture of `tex_size` inside `max_w x max_h` preserving its aspect ratio.
+pub(crate) fn fit_thumb_to_box(center: Pos2, max_w: f32, max_h: f32, tex_size: Vec2) -> Rect {
+    let safe_w = max_w.max(1.0);
+    let safe_h = max_h.max(1.0);
+    let aspect = if tex_size.y > 0.0 && tex_size.x > 0.0 {
+        (tex_size.x / tex_size.y).clamp(0.2, 5.0)
+    } else {
+        1.0
+    };
+    let (tw, th) = if aspect >= (safe_w / safe_h) {
+        (safe_w, (safe_w / aspect).round().clamp(1.0, safe_h))
+    } else {
+        ((safe_h * aspect).round().clamp(1.0, safe_w), safe_h)
+    };
+    Rect::from_center_size(center, Vec2::new(tw, th))
+}
+
+/// Computes an icon galley positioned so its actual painted `mesh_bounds` center
+/// lands cleanly on `center` (eliminating Nerd Font / sidebearing horizontal drift).
+pub(crate) fn compute_centered_icon_galley(
+    fonts: &epaint::Fonts,
+    center: Pos2,
+    glyph: &str,
+    font_id: FontId,
+    color: Color32,
+) -> (std::sync::Arc<egui::Galley>, Pos2, Rect) {
+    let galley = fonts.layout_no_wrap(glyph.to_string(), font_id, color);
+    let visual = if galley.mesh_bounds.is_finite() && galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds
+    } else {
+        galley.rect
+    };
+    let top_left = center - visual.center().to_vec2();
+    let screen_rect = visual.translate(top_left.to_vec2());
+    (galley, top_left, screen_rect)
+}
+
+#[inline]
+pub(crate) fn draw_centered_icon_glyph(
+    ui: &Ui,
+    painter: &Painter,
+    center: Pos2,
+    glyph: &str,
+    font_id: FontId,
+    color: Color32,
+) -> Rect {
+    let (galley, top_left, screen_rect) =
+        ui.fonts(|f| compute_centered_icon_galley(f, center, glyph, font_id, color));
+    painter.galley(top_left, galley, color);
+    screen_rect
+}
+
+fn resolve_effective_thumb_target(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    entry: &FileEntry,
+    allow_spawn_cover_probe: bool,
+) -> Option<String> {
+    if entry.is_dir {
+        if !t.effects.folder_cover_enabled {
+            return None;
+        }
+        let cov_id = egui::Id::new(format!("folder_cover_path_{}", entry.path));
+        let cached: Option<Option<String>> = ctx.data_mut(|d| d.get_temp(cov_id));
+        match cached {
+            Some(Some(p)) => Some(p),
+            Some(None) => None,
+            None => {
+                if allow_spawn_cover_probe && !crate::backend::du_cache::is_virtual_or_protected_dir(&entry.path) {
+                    let req_id = egui::Id::new(format!("folder_cover_req_{}", entry.path));
+                    let asking: bool = ctx.data_mut(|d| d.get_temp(req_id).unwrap_or(false));
+                    if !asking {
+                        ctx.data_mut(|d| d.insert_temp(req_id, true));
+                        let dir_c = entry.path.clone();
+                        let ctx_c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let found = ["folder.jpg", "folder.png", "folder.webp", "cover.jpg", "cover.png", ".folder.png"]
+                                .iter()
+                                .map(|name| std::path::Path::new(&dir_c).join(name))
+                                .find(|p| p.is_file())
+                                .map(|p| p.to_string_lossy().to_string());
+                            ctx_c.data_mut(|d| d.insert_temp(cov_id, found));
+                            ctx_c.request_repaint();
+                        });
+                    }
+                }
+                None
+            }
+        }
+    } else if is_media_entry(entry) {
+        Some(entry.path.clone())
+    } else {
+        None
+    }
+}
+
+fn lookup_active_grid_thumb_tex_size(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    entry: &FileEntry,
+    thumb_q: crate::backend::thumbnails::ThumbQuality,
+) -> Option<Vec2> {
+    let effective_target = resolve_effective_thumb_target(ctx, t, entry, false)?;
+    let root_epoch = crate::backend::fs_ops::root_vault_epoch();
+    let is_gif = !entry.is_dir && entry.extension.eq_ignore_ascii_case("gif");
+    let animate_gifs: bool = ctx.data_mut(|d| {
+        d.get_temp(egui::Id::new("perf_animate_grid_gifs")).unwrap_or(true)
+    });
+    if is_gif && animate_gifs {
+        let gif_id = egui::Id::new(format!("gif_cache_{}_{}", entry.path, root_epoch));
+        let frames: Option<Vec<egui::TextureHandle>> = ctx.data_mut(|d| d.get_temp(gif_id));
+        if let Some(ref flist) = frames {
+            if let Some(h) = flist.first() {
+                return Some(h.size_vec2());
+            }
+        }
+        return None;
+    }
+    let cache_key = format!("thumb_{}_{}_{}", effective_target, thumb_q.suffix(), root_epoch);
+    let thumb_id = egui::Id::new(&cache_key);
+    let handle: Option<egui::TextureHandle> = ctx.data_mut(|d| d.get_temp(thumb_id));
+    handle.map(|h| h.size_vec2())
+}
+
+fn resolve_grid_thumb_rect_for_slot(
+    ctx: &egui::Context,
+    t: &AexTheme,
+    entry: &FileEntry,
+    slot: GridThumbSlot,
+    thumb_q: crate::backend::thumbnails::ThumbQuality,
+) -> Option<Rect> {
+    let tex_size = lookup_active_grid_thumb_tex_size(ctx, t, entry, thumb_q)?;
+    Some(fit_thumb_to_box(slot.center, slot.max_w, slot.max_h, tex_size))
+}
+
+#[cfg(test)]
 fn get_grid_thumb_rect(
     ctx: &egui::Context,
     entry: &FileEntry,
@@ -991,51 +1204,12 @@ fn get_grid_thumb_rect(
     max_thumb_h: f32,
     thumb_q: crate::backend::thumbnails::ThumbQuality,
 ) -> Rect {
-    let icon_box_sz = (item_w * 0.50).clamp(26.0, 64.0);
-    let tight_icon_rect = Rect::from_center_size(thumb_center, Vec2::splat(icon_box_sz));
-
-    let ext = entry.extension.to_lowercase();
-    let is_media = !entry.is_dir && matches!(ext.as_str(),
-        "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg"
-        |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"
-        |"mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
-
-    if !is_media {
-        return tight_icon_rect;
-    }
-
-    if ext == "gif" {
-        let gif_id = egui::Id::new(format!("gif_cache_{}", entry.path));
-        let frames: Option<Vec<egui::TextureHandle>> = ctx.data_mut(|d| d.get_temp(gif_id));
-        if let Some(ref flist) = frames {
-            if let Some(h) = flist.first() {
-                let tex_size = h.size_vec2();
-                let aspect = if tex_size.y > 0.0 { (tex_size.x / tex_size.y).clamp(0.2, 5.0) } else { 1.0 };
-                let (tw, th) = if aspect >= (max_thumb_w / max_thumb_h) {
-                    (max_thumb_w, (max_thumb_w / aspect).round())
-                } else {
-                    (((max_thumb_h * aspect).round()).min(max_thumb_w), max_thumb_h)
-                };
-                return Rect::from_center_size(thumb_center, Vec2::new(tw, th));
-            }
-        }
-    } else {
-        let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
-        let thumb_id = egui::Id::new(&cache_key);
-        let handle: Option<egui::TextureHandle> = ctx.data_mut(|d| d.get_temp(thumb_id));
-        if let Some(ref h) = handle {
-            let tex_size = h.size_vec2();
-            let aspect = if tex_size.y > 0.0 { (tex_size.x / tex_size.y).clamp(0.2, 5.0) } else { 1.0 };
-            let (tw, th) = if aspect >= (max_thumb_w / max_thumb_h) {
-                (max_thumb_w, (max_thumb_w / aspect).round())
-            } else {
-                (((max_thumb_h * aspect).round()).min(max_thumb_w), max_thumb_h)
-            };
-            return Rect::from_center_size(thumb_center, Vec2::new(tw, th));
-        }
-    }
-
-    tight_icon_rect
+    let slot = GridThumbSlot { center: thumb_center, max_w: max_thumb_w, max_h: max_thumb_h };
+    resolve_grid_thumb_rect_for_slot(ctx, &AexTheme::default(), entry, slot, thumb_q)
+        .unwrap_or_else(|| {
+            let icon_box_sz = (item_w * 0.50).clamp(26.0, 64.0);
+            Rect::from_center_size(thumb_center, Vec2::splat(icon_box_sz))
+        })
 }
 
 fn masonry_grid_item(
@@ -1056,21 +1230,20 @@ fn masonry_grid_item(
     let is_cut = false;
     let is_renaming = state.rename_target.as_deref() == Some(&entry.path);
 
+    let active_tex_size = lookup_active_grid_thumb_tex_size(ui.ctx(), t, entry, thumb_q);
     let is_media = is_media_entry(entry);
 
-    let (thumb_h, _) = if is_media {
-        let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
-        let thumb_id = egui::Id::new(&cache_key);
-        let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(thumb_id));
-        let aspect = if let Some(ref h) = handle {
-            (h.size_vec2().x / h.size_vec2().y).clamp(0.4, 2.4)
+    let thumb_h = if let Some(tex_sz) = active_tex_size {
+        let aspect = if tex_sz.y > 0.0 && tex_sz.x > 0.0 {
+            (tex_sz.x / tex_sz.y).clamp(0.4, 2.4)
         } else {
             1.25
         };
-        let th = ((item_w - 6.0) / aspect).clamp(item_w * 0.45, item_w * 1.5).round();
-        (th, aspect)
+        ((item_w - 6.0) / aspect).clamp(item_w * 0.45, item_w * 1.5).round()
+    } else if is_media {
+        ((item_w - 6.0) / 1.25).clamp(item_w * 0.45, item_w * 1.5).round()
     } else {
-        ((item_w * 0.65).round(), 1.0)
+        (item_w * 0.65).round()
     };
 
     let name_font  = (item_w * 0.102).round().clamp(10.0, 13.0);
@@ -1081,12 +1254,19 @@ fn masonry_grid_item(
     // Standart öğelerde maksimum 3 satır; yalnızca sonda ve altında öğe yoksa (can_expand) 20 satır
     let max_lines = if can_expand { 20 } else { 3 };
     let name_lines = wrap_name_multiline_measured(ui, &entry.name, &font_id, max_text_w, max_lines);
+    let disp_lines: Vec<String> = name_lines.iter().enumerate().map(|(li, line)| {
+        if li + 1 == name_lines.len() {
+            truncate_to_width(ui, line, &font_id, max_text_w)
+        } else {
+            line.clone()
+        }
+    }).collect();
 
     let line_spacing = name_font * 1.20;
     let label_h = if can_expand {
-        (name_lines.len() as f32 * line_spacing + 4.0).max(16.0)
+        (disp_lines.len() as f32 * line_spacing + 4.0).max(16.0)
     } else {
-        (name_lines.len() as f32 * line_spacing + 4.0).clamp(16.0, 52.0)
+        (disp_lines.len() as f32 * line_spacing + 4.0).clamp(16.0, 52.0)
     };
     let has_badge = entry.is_dir || entry.size > 0;
     let badge_h = if entry.is_dir {
@@ -1109,68 +1289,101 @@ fn masonry_grid_item(
 
     let thumb_rect = Rect::from_min_size(
         rect.min + Vec2::new(3.0, 3.0),
-        Vec2::new(item_w - 6.0, thumb_h),
+        Vec2::new((item_w - 6.0).max(24.0), thumb_h.max(24.0)),
     );
+    let thumb_slot = GridThumbSlot {
+        center: thumb_rect.center(),
+        max_w: thumb_rect.width(),
+        max_h: thumb_rect.height(),
+    };
 
-    let text_w = name_lines.iter().map(|line| {
-        let galley = ui.painter().layout_no_wrap(line.clone(), font_id.clone(), Color32::WHITE);
-        galley.size().x
-    }).fold(0.0_f32, f32::max);
-    let name_text_w = (text_w + 8.0).clamp(24.0, max_text_w);
     let label_top_y = rect.min.y + thumb_h + 6.0;
     let name_center_y = label_top_y + label_h / 2.0;
+
+    let line_sizes: Vec<Vec2> = ui.fonts(|f| {
+        disp_lines.iter().map(|l| f.layout_no_wrap(l.clone(), font_id.clone(), Color32::WHITE).size()).collect()
+    });
+    let text_w = line_sizes.iter().map(|sz| sz.x).fold(0.0_f32, f32::max);
+    let name_text_w = (text_w + 8.0).clamp(16.0, max_text_w);
     let label_pill_rect = Rect::from_center_size(
         Pos2::new(rect.center().x, name_center_y),
         Vec2::new(name_text_w, label_h),
     );
-    let label_bottom_y = if has_badge {
-        rect.max.y - 4.0
+
+    // Resolve exact thumbnail bounds or icon ink bounds (mesh_bounds) so hitbox and visual match
+    let icon_str = file_icon(t, entry);
+    let icon_color = icon_color_for(t, entry);
+    let opacity = if is_cut { 0.4 } else { 1.0 };
+    let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
+    let icon_font_id = FontId::new(icon_font, FontFamily::Proportional);
+    let icon_color_tinted = Color32::from_rgba_unmultiplied(
+        icon_color.r(), icon_color.g(), icon_color.b(),
+        (255.0 * opacity) as u8,
+    );
+    let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y - 3.0) / 2.0);
+    let prepared_icon = if active_tex_size.is_none() {
+        Some(ui.fonts(|f| compute_centered_icon_galley(f, icon_center, icon_str, icon_font_id, icon_color_tinted)))
     } else {
-        label_pill_rect.max.y
+        None
     };
 
-    // Nemo connected hitbox layout:
-    // Tightened icon box for masonry when not media or thumbnail not yet ready
-    let icon_box_sz = (item_w * 0.50).clamp(26.0, 64.0);
-    let visual_thumb = if is_media {
-        let has_thumb = if entry.extension.eq_ignore_ascii_case("gif") {
-            let gif_id = egui::Id::new(format!("gif_cache_{}", entry.path));
-            let frames: Option<Vec<egui::TextureHandle>> = ui.ctx().data_mut(|d| d.get_temp(gif_id));
-            frames.map_or(false, |f| !f.is_empty())
-        } else {
-            let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
-            let thumb_id = egui::Id::new(&cache_key);
-            let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(thumb_id));
-            handle.is_some()
-        };
-        if has_thumb {
-            thumb_rect
-        } else {
-            Rect::from_center_size(Pos2::new(rect.center().x, thumb_rect.center().y), Vec2::splat(icon_box_sz))
+    let visual_thumb = if let Some(tex_sz) = active_tex_size {
+        fit_thumb_to_box(thumb_slot.center, thumb_slot.max_w, thumb_slot.max_h, tex_sz)
+    } else if let Some((_, _, icon_screen_rect)) = prepared_icon {
+        icon_screen_rect
+    } else {
+        thumb_rect
+    };
+
+    // Tight Nemo-style per-line hitboxes
+    let mut hit_lines: Vec<Rect> = Vec::with_capacity(disp_lines.len() + 2);
+    if is_renaming {
+        hit_lines.push(Rect::from_center_size(Pos2::new(rect.center().x, name_center_y), Vec2::new(max_text_w, 20.0)));
+    } else {
+        let start_y = name_center_y - ((disp_lines.len().saturating_sub(1)) as f32 * line_spacing) / 2.0;
+        for (li, sz) in line_sizes.iter().enumerate() {
+            let ly = start_y + li as f32 * line_spacing;
+            let lr = Rect::from_center_size(
+                Pos2::new(rect.center().x, ly),
+                Vec2::new((sz.x + 4.0).min(max_text_w), sz.y.max(name_font) + 3.0),
+            );
+            hit_lines.push(lr);
         }
-    } else {
-        Rect::from_center_size(Pos2::new(rect.center().x, thumb_rect.center().y), Vec2::splat(icon_box_sz))
-    };
+    }
+    if has_badge {
+        let badge_font_id = FontId::new(badge_font, FontFamily::Proportional);
+        if entry.is_dir {
+            let (l1, l2) = format_grid_two_lines(&state.du_sizes, entry, ui.ctx());
+            let d1 = truncate_to_width(ui, &l1, &badge_font_id, max_text_w);
+            let d2 = truncate_to_width(ui, &l2, &badge_font_id, max_text_w);
+            let step = badge_font * 1.15;
+            let y2 = rect.max.y - 5.0;
+            let y1 = y2 - if !d2.is_empty() { step } else { 0.0 };
+            ui.fonts(|f| {
+                let s1 = f.layout_no_wrap(d1, badge_font_id.clone(), Color32::WHITE).size();
+                hit_lines.push(Rect::from_center_size(
+                    Pos2::new(rect.center().x, y1 - s1.y / 2.0),
+                    Vec2::new((s1.x + 4.0).min(max_text_w), s1.y + 3.0),
+                ));
+                if !d2.is_empty() {
+                    let s2 = f.layout_no_wrap(d2, badge_font_id.clone(), Color32::WHITE).size();
+                    hit_lines.push(Rect::from_center_size(
+                        Pos2::new(rect.center().x, y2 - s2.y / 2.0),
+                        Vec2::new((s2.x + 4.0).min(max_text_w), s2.y + 3.0),
+                    ));
+                }
+            });
+        } else if entry.size > 0 {
+            let d = truncate_to_width(ui, &format_nemo_size(entry.size), &badge_font_id, max_text_w);
+            let sd = ui.fonts(|f| f.layout_no_wrap(d, badge_font_id, Color32::WHITE).size());
+            hit_lines.push(Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.max.y - 6.0 - sd.y / 2.0),
+                Vec2::new((sd.x + 4.0).min(max_text_w), sd.y + 3.0),
+            ));
+        }
+    }
 
-    // 1) Thumbnail hitbox: bounds of thumbnail box with 2px margin on left, top, right;
-    //    extending its bottom margin all the way down to connect seamlessly with the label hitbox!
-    // 2) Label hitbox: text/pill bounds with ~2px margin, extending its top up to meet thumbnail.
-    // 3) Together, covers the entire active interactive area of the card with zero dead zones.
-    let thumb_margin = 2.0_f32;
-    let label_margin = 2.0_f32;
-    let thumb_hit = Rect::from_min_max(
-        Pos2::new(visual_thumb.min.x - thumb_margin, visual_thumb.min.y - thumb_margin),
-        Pos2::new(visual_thumb.max.x + thumb_margin, (label_top_y + 1.0).max(visual_thumb.max.y + thumb_margin)),
-    );
-    let label_hit = Rect::from_min_max(
-        Pos2::new(label_pill_rect.min.x - label_margin, visual_thumb.max.y.min(label_top_y - label_margin)),
-        Pos2::new(label_pill_rect.max.x + label_margin, label_bottom_y + label_margin),
-    );
-
-    let hit_area = GridHitArea {
-        thumb_hit,
-        label_hit,
-    };
+    let hit_area = GridHitArea::with_lines(visual_thumb.expand(2.0), &hit_lines);
 
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
     let is_hovered_on_item = resp.hovered() && pointer_pos.map_or(false, |p| hit_area.contains(p));
@@ -1182,7 +1395,6 @@ fn masonry_grid_item(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        let opacity = if is_cut { 0.4 } else { 1.0 };
 
         let card_comp = &t.components.file_card;
         let card_rad = Rounding::same(card_comp.radius.unwrap_or(s.radius_md));
@@ -1200,6 +1412,7 @@ fn masonry_grid_item(
             let border_alpha = (255.0 * sel_factor) as u8;
             let border_col = Color32::from_rgba_unmultiplied(b_base.r(), b_base.g(), b_base.b(), border_alpha);
             painter.rect_stroke(rect, card_rad, Stroke::new(card_bw, border_col));
+            let _ = label_pill_rect;
         } else if hover_factor > 0.001 {
             let hov_base = card_comp.bg_hover_color().unwrap_or_else(|| c.bg_surface2());
             let hover_alpha = if card_comp.bg_hover.trim().is_empty() {
@@ -1222,50 +1435,14 @@ fn masonry_grid_item(
             }
         }
 
-        let animate_gifs: bool = ui.ctx().data_mut(|d| {
-            d.get_temp(egui::Id::new("perf_animate_grid_gifs")).unwrap_or(true)
-        });
-        let drew_thumb = if is_media && !(animate_gifs && entry.extension.eq_ignore_ascii_case("gif")) {
-            let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
-            let thumb_id = egui::Id::new(&cache_key);
-            let handle: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(thumb_id));
-            let tint = Color32::from_rgba_unmultiplied(255, 255, 255, if is_cut { 102 } else { (255.0 * opacity) as u8 });
-            if let Some(ref h) = handle {
-                painter.rect_filled(thumb_rect, Rounding::same(s.radius_sm), Color32::from_black_alpha(30));
-                painter.image(
-                    h.id(),
-                    thumb_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    tint,
-                );
-                true
-            } else {
-                draw_grid_thumbnail(ui, t, entry, rect, item_w, thumb_h, thumb_q, is_cut, opacity)
-            }
-        } else {
-            draw_grid_thumbnail(ui, t, entry, rect, item_w, thumb_h, thumb_q, is_cut, opacity)
-        };
+        let drew_thumb = draw_grid_thumbnail_in_slot(ui, t, entry, rect, Some(thumb_slot), item_w, thumb_h, thumb_q, is_cut, opacity);
 
         if !drew_thumb {
-            let icon_str = file_icon(t, entry);
-            let icon_color = icon_color_for(t, entry);
-            let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
-            let icon_font_id = FontId::new(icon_font, FontFamily::Proportional);
-            let icon_color_tinted = Color32::from_rgba_unmultiplied(
-                icon_color.r(), icon_color.g(), icon_color.b(),
-                (255.0 * opacity) as u8,
-            );
-            let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
-            painter.text(
-                icon_center,
-                Align2::CENTER_CENTER,
-                icon_str,
-                icon_font_id,
-                icon_color_tinted,
-            );
+            if let Some((galley, top_left, _)) = prepared_icon {
+                painter.galley(top_left, galley, icon_color_tinted);
+            }
         }
 
-        let name_center_y = rect.min.y + thumb_h + 6.0 + label_h / 2.0;
         if is_renaming {
             let te_rect = Rect::from_center_size(
                 Pos2::new(rect.center().x, name_center_y),
@@ -1288,16 +1465,9 @@ fn masonry_grid_item(
                 Color32::from_rgba_unmultiplied(c.text_primary().r(), c.text_primary().g(), c.text_primary().b(), (255.0 * opacity) as u8)
             };
 
-            let start_y = name_center_y - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
-            for (li, line) in name_lines.iter().enumerate() {
+            let start_y = name_center_y - ((disp_lines.len().saturating_sub(1)) as f32 * line_spacing) / 2.0;
+            for (li, display_line) in disp_lines.iter().enumerate() {
                 let ly = start_y + li as f32 * line_spacing;
-                let is_last = li + 1 == name_lines.len();
-                // Ara satırlarda ASLA ellipsis olmamalıdır! Yalnızca son satır kesilebilir.
-                let display_line = if is_last {
-                    truncate_to_width(ui, line, &font_id, max_text_w)
-                } else {
-                    line.clone()
-                };
                 painter.text(
                     Pos2::new(rect.center().x, ly),
                     Align2::CENTER_CENTER,
@@ -1446,57 +1616,44 @@ fn grid_item(
 
     let label_top_y = rect.min.y + label_top_y_offset;
 
-    // Visual calculations: Proportional layout coordinates (Nemo style)
-    let max_thumb_w = (item_w - 12.0).max(24.0);
-    let max_thumb_h = (icon_area_h - 6.0).max(24.0);
-    let visual_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
-    let visual_thumb = get_grid_thumb_rect(ui.ctx(), entry, visual_center, item_w, max_thumb_w, max_thumb_h, thumb_q);
+    // Visual calculations: unified thumb/icon slot shared between renderer and hitbox
+    let thumb_slot = compute_grid_thumb_slot(rect, item_w, item_h);
+    let disp_lines: Vec<String> = name_lines.iter().enumerate().map(|(li, line)| {
+        if li + 1 == name_lines.len() {
+            truncate_to_width(ui, line, &name_font_id, max_text_w)
+        } else {
+            line.clone()
+        }
+    }).collect();
+    let line_sizes: Vec<Vec2> = ui.fonts(|f| {
+        disp_lines.iter().map(|line| f.layout_no_wrap(line.clone(), name_font_id.clone(), Color32::WHITE).size()).collect()
+    });
+    let text_w = line_sizes.iter().map(|sz| sz.x).fold(0.0_f32, f32::max);
+    let name_text_w = (text_w + 6.0).clamp(16.0, max_text_w);
 
-    let text_w = name_lines.iter().map(|line| {
-        let galley = ui.painter().layout_no_wrap(line.clone(), name_font_id.clone(), Color32::WHITE);
-        galley.size().x
-    }).fold(0.0_f32, f32::max);
-    let name_text_w = (text_w + 8.0).clamp(24.0, max_text_w);
-
-    let (name_pill_h, y_name, y_size, y_type, label_bottom_y, show_details) = if !can_expand {
+    let (name_pill_h, y_name, y_size, y_type, show_details) = if !can_expand {
         let label_avail_h = (rect.min.y + item_h - 3.0 - label_top_y).max(18.0);
         let pill_h = if is_renaming {
             20.0_f32
         } else {
-            (name_lines.len() as f32 * line_spacing + 4.0).min(label_avail_h - 2.0)
+            (disp_lines.len() as f32 * line_spacing + 4.0).min(label_avail_h - 2.0)
         };
         let y_n = label_top_y + pill_h / 2.0;
-        // y_s asla isim kutucuğunun üstüne çıkamaz!
         let y_s = y_n + pill_h / 2.0 + sub_font * 0.7 + 2.0;
         let y_t = y_s + sub_line_step;
-        // Kart küçüldüğünde (item_h < 96.0) veya yer kalmadığında boyut/tür etiketlerini gizle (overlap önlenir)
         let show = item_h >= 96.0 && (y_s + sub_font * 0.7 <= rect.min.y + item_h - 1.5);
-        let l_bottom = if show {
-            if y_t + sub_font * 0.7 <= rect.min.y + item_h - 1.0 {
-                y_t + sub_font * 0.7
-            } else {
-                y_s + sub_font * 0.7
-            }
-        } else {
-            y_n + pill_h / 2.0
-        };
-        (pill_h, y_n, y_s, y_t, l_bottom, show)
+        (pill_h, y_n, y_s, y_t, show)
     } else {
         let pill_h = if is_renaming {
             20.0_f32
         } else {
-            name_lines.len() as f32 * line_spacing + 4.0
+            disp_lines.len() as f32 * line_spacing + 4.0
         };
         let y_n = label_top_y + pill_h / 2.0;
         let y_s = y_n + pill_h / 2.0 + sub_font * 0.7 + 2.0;
         let y_t = y_s + sub_line_step;
         let show = item_h >= 96.0;
-        let l_bottom = if show {
-            y_t + sub_font * 0.7
-        } else {
-            y_n + pill_h / 2.0
-        };
-        (pill_h, y_n, y_s, y_t, l_bottom, show)
+        (pill_h, y_n, y_s, y_t, show)
     };
 
     let label_pill_rect = Rect::from_center_size(
@@ -1504,27 +1661,81 @@ fn grid_item(
         Vec2::new(name_text_w, name_pill_h),
     );
 
-    // Nemo connected hitbox layout:
-    // 1) Thumbnail hitbox: bounds of thumbnail/icon with 2px margin on left, top, right;
-    //    extending its bottom margin all the way down to connect seamlessly with the label hitbox!
-    // 2) Label hitbox: text/pill bounds with ~2px margin, extending its top up to meet thumbnail.
-    // 3) Together, covers the entire active interactive area of the card with zero dead zones.
-    let thumb_margin = 2.0_f32;
-    let label_margin = 2.0_f32;
-
-    let thumb_hit = Rect::from_min_max(
-        Pos2::new(visual_thumb.min.x - thumb_margin, visual_thumb.min.y - thumb_margin),
-        Pos2::new(visual_thumb.max.x + thumb_margin, (label_top_y + 1.0).max(visual_thumb.max.y + thumb_margin)),
-    );
-    let label_hit = Rect::from_min_max(
-        Pos2::new(label_pill_rect.min.x - label_margin, visual_thumb.max.y.min(label_top_y - label_margin)),
-        Pos2::new(label_pill_rect.max.x + label_margin, label_bottom_y + label_margin),
+    let opacity = if is_cut { 0.4 } else { 1.0 };
+    let icon_str = file_icon(t, entry);
+    let icon_color = icon_color_for(t, entry);
+    let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
+    let icon_font_id = FontId::new(icon_font, FontFamily::Proportional);
+    let icon_color_tinted = Color32::from_rgba_unmultiplied(
+        icon_color.r(), icon_color.g(), icon_color.b(),
+        (255.0 * opacity) as u8,
     );
 
-    let hit_area = GridHitArea {
-        thumb_hit,
-        label_hit,
+    let active_thumb_rect = resolve_grid_thumb_rect_for_slot(ui.ctx(), t, entry, thumb_slot, thumb_q);
+    let prepared_icon = if active_thumb_rect.is_none() {
+        Some(ui.fonts(|f| compute_centered_icon_galley(f, thumb_slot.center, icon_str, icon_font_id, icon_color_tinted)))
+    } else {
+        None
     };
+
+    let visual_thumb = if let Some(tr) = active_thumb_rect {
+        tr
+    } else if let Some((_, _, icon_screen_rect)) = prepared_icon {
+        icon_screen_rect
+    } else {
+        Rect::from_center_size(thumb_slot.center, Vec2::splat((item_w * 0.50).clamp(26.0, 64.0)))
+    };
+
+    // Prepare detail sublines once for both exact hitboxes and painting
+    let prepared_sublines: Option<(String, String)> = if show_details {
+        let (l1, l2) = format_grid_two_lines(&state.du_sizes, entry, ui.ctx());
+        let d1 = truncate_to_width(ui, &l1, &sub_font_id, max_text_w);
+        let d2 = if !l2.is_empty() && y_type + sub_font * 0.60 <= rect.max.y - 1.0 {
+            truncate_to_width(ui, &l2, &sub_font_id, max_text_w)
+        } else {
+            String::new()
+        };
+        Some((d1, d2))
+    } else {
+        None
+    };
+
+    // Nemo-tight hitboxes:
+    // 1) thumb_hit: exact rendered thumbnail aspect box OR exact painted glyph ink box (+2px margin)
+    // 2) label_hit / per-line rects: hugs each rendered filename line and each detail subline tightly
+    let mut hit_lines: Vec<Rect> = Vec::with_capacity(disp_lines.len() + 2);
+    if is_renaming {
+        hit_lines.push(Rect::from_center_size(Pos2::new(rect.center().x, y_name), Vec2::new(max_text_w, 20.0)));
+    } else {
+        let start_y = y_name - ((disp_lines.len().saturating_sub(1)) as f32 * line_spacing) / 2.0;
+        for (li, sz) in line_sizes.iter().enumerate() {
+            let ly = start_y + li as f32 * line_spacing;
+            hit_lines.push(Rect::from_center_size(
+                Pos2::new(rect.center().x, ly),
+                Vec2::new((sz.x + 4.0).min(max_text_w), sz.y.max(name_font) + 3.0),
+            ));
+        }
+    }
+    if let Some((ref d1, ref d2)) = prepared_sublines {
+        ui.fonts(|f| {
+            if !d1.is_empty() {
+                let s1 = f.layout_no_wrap(d1.clone(), sub_font_id.clone(), Color32::WHITE).size();
+                hit_lines.push(Rect::from_center_size(
+                    Pos2::new(rect.center().x, y_size),
+                    Vec2::new((s1.x + 4.0).min(max_text_w), s1.y.max(sub_font) + 3.0),
+                ));
+            }
+            if !d2.is_empty() {
+                let s2 = f.layout_no_wrap(d2.clone(), sub_font_id.clone(), Color32::WHITE).size();
+                hit_lines.push(Rect::from_center_size(
+                    Pos2::new(rect.center().x, y_type),
+                    Vec2::new((s2.x + 4.0).min(max_text_w), s2.y.max(sub_font) + 3.0),
+                ));
+            }
+        });
+    }
+
+    let hit_area = GridHitArea::with_lines(visual_thumb.expand(2.0), &hit_lines);
 
     // Store item rect for rubber-band and click deselect
     let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
@@ -1541,7 +1752,6 @@ fn grid_item(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        let opacity = if is_cut { 0.4 } else { 1.0 };
 
         // ── Card Selection & Hover Backgrounds with Smooth Interpolation ──
         let card_comp = &t.components.file_card;
@@ -1598,27 +1808,13 @@ fn grid_item(
         }
 
         // Thumbnail çizildiyse icon çizme (native aspect ratio korunur)
-        let drew_thumb = draw_grid_thumbnail(ui, t, entry, rect, item_w, item_h, thumb_q, is_cut, opacity);
+        let drew_thumb = draw_grid_thumbnail_in_slot(ui, t, entry, rect, Some(thumb_slot), item_w, item_h, thumb_q, is_cut, opacity);
 
-        // Icon — sadece thumbnail yoksa çiz
+        // Icon — sadece thumbnail yoksa çiz (visual mesh_bounds centered on thumb_slot.center)
         if !drew_thumb {
-            let icon_str = file_icon(t, entry);
-            let icon_color = icon_color_for(t, entry);
-            let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
-            let icon_font_id = FontId::new(icon_font, FontFamily::Proportional);
-            let icon_color_tinted = Color32::from_rgba_unmultiplied(
-                icon_color.r(), icon_color.g(), icon_color.b(),
-                (255.0 * opacity) as u8,
-            );
-
-            let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
-            painter.text(
-                icon_center,
-                Align2::CENTER_CENTER,
-                icon_str,
-                icon_font_id,
-                icon_color_tinted,
-            );
+            if let Some((galley, top_left, _)) = prepared_icon {
+                painter.galley(top_left, galley, icon_color_tinted);
+            }
         }
 
         // Symlink indicator
@@ -1659,16 +1855,9 @@ fn grid_item(
                 )
             };
 
-            let start_y = y_name - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
-            for (li, line) in name_lines.iter().enumerate() {
+            let start_y = y_name - ((disp_lines.len().saturating_sub(1)) as f32 * line_spacing) / 2.0;
+            for (li, display_line) in disp_lines.iter().enumerate() {
                 let ly = start_y + li as f32 * line_spacing;
-                let is_last = li + 1 == name_lines.len();
-                // Ara satırlarda ASLA ellipsis olmamalıdır! Yalnızca son satır kesilebilir.
-                let display_line = if is_last {
-                    truncate_to_width(ui, line, &name_font_id, max_text_w)
-                } else {
-                    line.clone()
-                };
                 painter.text(
                     Pos2::new(rect.center().x, ly),
                     Align2::CENTER_CENTER,
@@ -1680,21 +1869,23 @@ fn grid_item(
         }
 
         // Lines 2 & 3: Klasörlerde öğe sayısı + altında boyut; dosyalarda boyut + altında tür
-        if show_details {
-            draw_grid_two_sublines(
-                ui,
-                &painter,
-                c,
-                &state.du_sizes,
-                entry,
-                rect.center().x,
-                max_text_w,
-                y_size,
-                y_type,
-                rect.max.y,
-                &sub_font_id,
-                sub_font,
+        if let Some((ref d1, ref d2)) = prepared_sublines {
+            painter.text(
+                Pos2::new(rect.center().x, y_size),
+                Align2::CENTER_CENTER,
+                d1,
+                sub_font_id.clone(),
+                c.text_hint(),
             );
+            if !d2.is_empty() {
+                painter.text(
+                    Pos2::new(rect.center().x, y_type),
+                    Align2::CENTER_CENTER,
+                    d2,
+                    sub_font_id.clone(),
+                    c.text_hint(),
+                );
+            }
         }
 
         // Git status badge (eğer repo içindeyse ve değiştirildiyse)
@@ -2148,9 +2339,10 @@ fn list_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
                     }
 
                     if !drew_thumb {
-                        ui.painter().text(
+                        draw_centered_icon_glyph(
+                            ui,
+                            ui.painter(),
                             Pos2::new(icon_cx, rect.center().y),
-                            Align2::CENTER_CENTER,
                             file_icon(t, entry),
                             FontId::new(icon_display_sz, FontFamily::Monospace),
                             icon_color_for(t, entry),
@@ -2911,10 +3103,7 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                         let item_rect_id = Id::new(format!("item_rect_{}_{}", pane_tag, entry.path));
                         ui.ctx().data_mut(|d| d.insert_temp(item_rect_id, rect));
 
-                        current_frame_rects.push(GridHitArea {
-                            thumb_hit: rect,
-                            label_hit: rect,
-                        });
+                        current_frame_rects.push(GridHitArea::new(rect, rect));
 
                         if ui.is_rect_visible(rect) {
                             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -2960,9 +3149,10 @@ fn compact_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[File
                                 }
                             }
                             if !drew_thumb {
-                                painter.text(
+                                draw_centered_icon_glyph(
+                                    ui,
+                                    &painter,
                                     icon_rect.center(),
-                                    Align2::CENTER_CENTER,
                                     file_icon(t, entry),
                                     FontId::monospace(icon_sz * 0.85),
                                     icon_color_for(t, entry),
@@ -4274,7 +4464,7 @@ pub(crate) fn draw_entry_tag_badges(painter: &Painter, t: &AexTheme, path: &str,
 
 fn draw_grid_thumbnail(
     ui: &mut Ui,
-    _t: &AexTheme,
+    t: &AexTheme,
     entry: &FileEntry,
     rect: Rect,
     item_w: f32,
@@ -4283,54 +4473,30 @@ fn draw_grid_thumbnail(
     is_cut: bool,
     opacity: f32,
 ) -> bool {
-    let ext      = entry.extension.to_lowercase();
-    let is_gif   = ext == "gif";
-    let is_media = matches!(ext.as_str(),
-        "png"|"jpg"|"jpeg"|"webp"|"bmp"|"gif"|"ico"|"svg"
-        |"mp4"|"mkv"|"avi"|"mov"|"webm"|"flv"|"wmv"|"m4v"|"ts"
-        |"mp3"|"flac"|"ogg"|"wav"|"aac"|"m4a"|"opus"|"wma");
+    draw_grid_thumbnail_in_slot(ui, t, entry, rect, None, item_w, item_h, thumb_q, is_cut, opacity)
+}
+
+fn draw_grid_thumbnail_in_slot(
+    ui: &mut Ui,
+    _t: &AexTheme,
+    entry: &FileEntry,
+    rect: Rect,
+    slot_override: Option<GridThumbSlot>,
+    item_w: f32,
+    item_h: f32,
+    thumb_q: crate::backend::thumbnails::ThumbQuality,
+    is_cut: bool,
+    opacity: f32,
+) -> bool {
+    let ext = entry.extension.to_lowercase();
+    let is_gif = ext == "gif";
 
     // Harici SCSS/Lua tema `folder-cover: true` açtıysa klasör içinde folder.jpg/cover.png varsa minyatür kapak göster
-    let effective_target = if entry.is_dir {
-        if !_t.effects.folder_cover_enabled {
-            return false;
-        }
-        let cov_id = egui::Id::new(format!("folder_cover_path_{}", entry.path));
-        let cached: Option<Option<String>> = ui.ctx().data_mut(|d| d.get_temp(cov_id));
-        match cached {
-            Some(Some(p)) => p,
-            Some(None) => return false,
-            None => {
-                let req_id = egui::Id::new(format!("folder_cover_req_{}", entry.path));
-                let asking: bool = ui.ctx().data_mut(|d| d.get_temp(req_id).unwrap_or(false));
-                if !asking && !crate::backend::du_cache::is_virtual_or_protected_dir(&entry.path) {
-                    ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
-                    let dir_c = entry.path.clone();
-                    let ctx_c = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let found = ["folder.jpg", "folder.png", "folder.webp", "cover.jpg", "cover.png", ".folder.png"]
-                            .iter()
-                            .map(|name| std::path::Path::new(&dir_c).join(name))
-                            .find(|p| p.is_file())
-                            .map(|p| p.to_string_lossy().to_string());
-                        ctx_c.data_mut(|d| d.insert_temp(cov_id, found));
-                        ctx_c.request_repaint();
-                    });
-                }
-                return false;
-            }
-        }
-    } else {
-        if !is_media {
-            return false;
-        }
-        entry.path.clone()
+    let Some(effective_target) = resolve_effective_thumb_target(ui.ctx(), _t, entry, true) else {
+        return false;
     };
 
-    let icon_area_h = (item_h * 0.52).round();
-    let max_thumb_w = (item_w - 12.0).max(24.0);
-    let max_thumb_h = (icon_area_h - 6.0).max(24.0);
-    let thumb_center = Pos2::new(rect.center().x, rect.min.y + 3.0 + max_thumb_h / 2.0);
+    let slot = slot_override.unwrap_or_else(|| compute_grid_thumb_slot(rect, item_w, item_h));
     let tint_alpha = if is_cut {
         102
     } else if entry.is_dir {
@@ -4370,14 +4536,7 @@ fn draw_grid_thumbnail(
                 acc += d; if elapsed < acc { fidx = i; break; } fidx = i;
             }
             let h = &flist[fidx];
-            let tex_size = h.size_vec2();
-            let aspect = if tex_size.y > 0.0 { (tex_size.x / tex_size.y).clamp(0.2, 5.0) } else { 1.0 };
-            let (tw, th) = if aspect >= (max_thumb_w / max_thumb_h) {
-                (max_thumb_w, (max_thumb_w / aspect).round())
-            } else {
-                (((max_thumb_h * aspect).round()).min(max_thumb_w), max_thumb_h)
-            };
-            let tr = Rect::from_center_size(thumb_center, Vec2::new(tw, th));
+            let tr = fit_thumb_to_box(slot.center, slot.max_w, slot.max_h, h.size_vec2());
             ui.painter().rect_filled(tr, Rounding::same(4.0), Color32::from_black_alpha(25));
             ui.painter().image(h.id(), tr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
@@ -4452,14 +4611,7 @@ fn draw_grid_thumbnail(
         ui.ctx().data_mut(|d| d.get_temp(thumb_id));
 
     if let Some(ref h) = handle {
-        let tex_size = h.size_vec2();
-        let aspect = if tex_size.y > 0.0 { (tex_size.x / tex_size.y).clamp(0.2, 5.0) } else { 1.0 };
-        let (tw, th) = if aspect >= (max_thumb_w / max_thumb_h) {
-            (max_thumb_w, (max_thumb_w / aspect).round())
-        } else {
-            (((max_thumb_h * aspect).round()).min(max_thumb_w), max_thumb_h)
-        };
-        let tr = Rect::from_center_size(thumb_center, Vec2::new(tw, th));
+        let tr = fit_thumb_to_box(slot.center, slot.max_w, slot.max_h, h.size_vec2());
         ui.painter().rect_filled(tr, Rounding::same(4.0), Color32::from_black_alpha(25));
         ui.painter().image(h.id(), tr,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
@@ -4817,11 +4969,11 @@ pub fn render_snapshot_styled(
                                         let can_expand = col_assignments[col_i].last() == Some(&idx);
                                         let is_sel = snap.selection.is_selected(&entry.path);
                                         let is_media = is_media_entry(entry);
-                                        let thumb_h = if is_media {
-                                            let cache_key = format!("thumb_{}_{}", entry.path, thumb_q.suffix());
-                                            let handle: Option<egui::TextureHandle> = col_ui.ctx().data_mut(|d| d.get_temp(egui::Id::new(&cache_key)));
-                                            let aspect = handle.as_ref().map(|h| (h.size_vec2().x / h.size_vec2().y).clamp(0.4, 2.4)).unwrap_or(1.25);
+                                        let thumb_h = if let Some(tex_sz) = lookup_active_grid_thumb_tex_size(col_ui.ctx(), t, entry, thumb_q) {
+                                            let aspect = if tex_sz.y > 0.0 && tex_sz.x > 0.0 { (tex_sz.x / tex_sz.y).clamp(0.4, 2.4) } else { 1.25 };
                                             ((col_w - 6.0) / aspect).clamp(col_w * 0.45, col_w * 1.5).round()
+                                        } else if is_media {
+                                            ((col_w - 6.0) / 1.25).clamp(col_w * 0.45, col_w * 1.5).round()
                                         } else {
                                             (col_w * 0.65).round()
                                         };
@@ -4858,12 +5010,14 @@ pub fn render_snapshot_styled(
                                                 let hov_bg = Color32::from_rgba_unmultiplied(c.bg_surface2().r(), c.bg_surface2().g(), c.bg_surface2().b(), 95);
                                                 painter.rect_filled(rect, Rounding::same(s.radius_md), hov_bg);
                                             }
-                                            let drew_thumb = draw_grid_thumbnail(col_ui, t, entry, rect, col_w, thumb_h, thumb_q, false, 1.0);
+                                            let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(3.0, 3.0), Vec2::new((col_w - 6.0).max(24.0), thumb_h.max(24.0)));
+                                            let preview_slot = GridThumbSlot { center: thumb_rect.center(), max_w: thumb_rect.width(), max_h: thumb_rect.height() };
+                                            let drew_thumb = draw_grid_thumbnail_in_slot(col_ui, t, entry, rect, Some(preview_slot), col_w, thumb_h, thumb_q, false, 1.0);
                                             let label_top_y = rect.min.y + thumb_h + 6.0;
                                             if !drew_thumb {
                                                 let icon_font = (col_w * 0.46).clamp(24.0, 60.0);
-                                                let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
-                                                painter.text(icon_center, Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
+                                                let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y - 3.0) / 2.0);
+                                                draw_centered_icon_glyph(col_ui, &painter, icon_center, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
                                             }
                                             let name_center_y = label_top_y + label_h / 2.0;
                                             let start_y = name_center_y - ((name_lines.len() - 1) as f32 * line_spacing) / 2.0;
@@ -4957,11 +5111,11 @@ pub fn render_snapshot_styled(
                                             }
 
                                             let label_top_y = rect.min.y + label_top_y_offset;
-                                            let drew_thumb = draw_grid_thumbnail(ui, t, entry, rect, item_w, item_h, thumb_q, false, 1.0);
+                                            let preview_slot = compute_grid_thumb_slot(rect, item_w, item_h);
+                                            let drew_thumb = draw_grid_thumbnail_in_slot(ui, t, entry, rect, Some(preview_slot), item_w, item_h, thumb_q, false, 1.0);
                                             if !drew_thumb {
                                                 let icon_font = (item_w * 0.46).clamp(24.0, 60.0);
-                                                let icon_center = Pos2::new(rect.center().x, (rect.min.y + 3.0 + label_top_y) / 2.0);
-                                                painter.text(icon_center, Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
+                                                draw_centered_icon_glyph(ui, &painter, preview_slot.center, file_icon(t, entry), FontId::new(icon_font, FontFamily::Proportional), icon_color_for(t, entry));
                                             }
                                             if entry.is_symlink {
                                                 painter.text(rect.min + Vec2::new(item_w * 0.76, item_h * 0.16), Align2::CENTER_CENTER, icon(t, "symlink"), FontId::new(sub_font, FontFamily::Monospace), c.info());
@@ -5073,7 +5227,7 @@ pub fn render_snapshot_styled(
                                             }
                                         }
                                         if !drew_thumb {
-                                            painter.text(icon_rect.center(), Align2::CENTER_CENTER, file_icon(t, entry), FontId::monospace(icon_sz * 0.85), icon_color_for(t, entry));
+                                            draw_centered_icon_glyph(ui, &painter, icon_rect.center(), file_icon(t, entry), FontId::monospace(icon_sz * 0.85), icon_color_for(t, entry));
                                         }
 
                                         let size_font = FontId::proportional((row_h * 0.38).round().clamp(10.0, 12.0));
@@ -5183,7 +5337,7 @@ pub fn render_snapshot_styled(
                                     }
                                 }
                                 if !drew_thumb {
-                                    ui.painter().text(Pos2::new(icon_cx, rect.center().y), Align2::CENTER_CENTER, file_icon(t, entry), FontId::new(icon_display_sz, FontFamily::Monospace), icon_color_for(t, entry));
+                                    draw_centered_icon_glyph(ui, ui.painter(), Pos2::new(icon_cx, rect.center().y), file_icon(t, entry), FontId::new(icon_display_sz, FontFamily::Monospace), icon_color_for(t, entry));
                                 }
 
                                 render_list_name_cell(
@@ -5240,7 +5394,7 @@ mod tests {
         let thumb_hit = Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(50.0, 50.0)).expand(5.0);
         let label_hit = Rect::from_min_max(Pos2::new(20.0, 60.0), Pos2::new(40.0, 80.0)).expand(5.0);
 
-        let hit_area = GridHitArea { thumb_hit, label_hit };
+        let hit_area = GridHitArea::new(thumb_hit, label_hit);
 
         // Inside thumbnail area -> hit!
         assert!(hit_area.contains(Pos2::new(30.0, 30.0)));
@@ -5287,7 +5441,7 @@ mod tests {
             Pos2::new(label_pill_rect.max.x + label_margin, label_bottom_y + label_margin),
         );
 
-        let hit_area = GridHitArea { thumb_hit, label_hit };
+        let hit_area = GridHitArea::new(thumb_hit, label_hit);
 
         // 1. Inside thumbnail image (with 2px margin)
         assert!(hit_area.contains(Pos2::new(50.0, 40.0)));
