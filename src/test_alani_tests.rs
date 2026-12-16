@@ -7882,23 +7882,55 @@ mod tests {
 
     #[test]
     fn test_110_archive_preview_tree_connectors_backdrop_and_search_style() {
-        use crate::backend::preview::{ArchivePreviewEntry, FilePreview};
+        use crate::backend::preview::{sort_archive_entries_tree, ArchivePreviewEntry, FilePreview};
         use crate::state::AppState;
         use crate::ui::preview_panel::build_archive_tree_rows;
 
-        let e_root = ArchivePreviewEntry { inner_path: ".build-id/".into(), is_dir: true, size: 0 };
-        let e_sub = ArchivePreviewEntry { inner_path: ".build-id/4a/".into(), is_dir: true, size: 0 };
-        let e_file = ArchivePreviewEntry { inner_path: ".build-id/4a/arch-explorer-bin.debug".into(), is_dir: false, size: 2048 };
-        let e_pkg = ArchivePreviewEntry { inner_path: ".PKGINFO".into(), is_dir: false, size: 231 };
-        let refs = vec![&e_root, &e_sub, &e_file, &e_pkg];
+        // Kök dosyalar (.BUILDINFO, .MTREE, .PKGINFO) ile iç içe klasör dosyalarının sırası karışmamalı!
+        let mut raw = vec![
+            ArchivePreviewEntry { inner_path: ".BUILDINFO".into(), is_dir: false, size: 120 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/usr/bin/arch-explorer.debug".into(), is_dir: false, size: 2048 },
+            ArchivePreviewEntry { inner_path: ".PKGINFO".into(), is_dir: false, size: 231 },
+            ArchivePreviewEntry { inner_path: "usr/lib/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/.build-id/41/c87601.debug".into(), is_dir: false, size: 512 },
+            ArchivePreviewEntry { inner_path: "usr/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/.build-id/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/.build-id/41/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/usr/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: "usr/lib/debug/usr/bin/".into(), is_dir: true, size: 0 },
+            ArchivePreviewEntry { inner_path: ".MTREE".into(), is_dir: false, size: 190 },
+        ];
+        sort_archive_entries_tree(&mut raw);
+        let ordered: Vec<&str> = raw.iter().map(|e| e.inner_path.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "usr/",
+                "usr/lib/",
+                "usr/lib/debug/",
+                "usr/lib/debug/.build-id/",
+                "usr/lib/debug/.build-id/41/",
+                "usr/lib/debug/.build-id/41/c87601.debug",
+                "usr/lib/debug/usr/",
+                "usr/lib/debug/usr/bin/",
+                "usr/lib/debug/usr/bin/arch-explorer.debug",
+                ".BUILDINFO",
+                ".MTREE",
+                ".PKGINFO",
+            ],
+            "İç içe klasör dosyaları kendi klasörlerinin hemen altında gelmeli, kök dosyaların altına düşmemeli"
+        );
 
+        let refs: Vec<&ArchivePreviewEntry> = raw.iter().collect();
         let tree = build_archive_tree_rows(&refs);
         assert_eq!(tree[0].depth, 0);
-        assert_eq!(tree[0].leaf, ".build-id");
+        assert_eq!(tree[0].leaf, "usr");
         assert_eq!(tree[1].depth, 1);
-        assert_eq!(tree[1].leaf, "4a");
-        assert_eq!(tree[2].depth, 2);
-        assert_eq!(tree[3].depth, 0);
+        assert_eq!(tree[1].leaf, "lib");
+        assert_eq!(tree[5].leaf, "c87601.debug");
+        assert_eq!(tree[9].depth, 0);
+        assert_eq!(tree[9].leaf, ".BUILDINFO");
 
         let ctx = egui::Context::default();
         let theme = crate::theme::ThemeEngine::init().active;
@@ -7911,8 +7943,8 @@ mod tests {
                 kind: "archive".to_string(),
                 mime_type: "application/zstd".to_string(),
                 size: 4096,
-                line_count: Some(4),
-                archive_entries: Some(vec![e_root, e_sub, e_file, e_pkg]),
+                line_count: Some(raw.len()),
+                archive_entries: Some(raw),
                 ..Default::default()
             }),
         );
@@ -7933,14 +7965,20 @@ mod tests {
             },
         );
 
-        let mut poly_count = 0usize;
+        let mut line_seg_count = 0usize;
+        let mut closed_poly_count = 0usize;
         let mut search_non_black = false;
-        let mut panel_rects = Vec::new();
-        fn walk(s: &egui::Shape, poly: &mut usize, search_ok: &mut bool, rects: &mut Vec<(egui::Rect, egui::Color32)>, expected_search: egui::Color32) {
+        fn walk(
+            s: &egui::Shape,
+            lines: &mut usize,
+            polys: &mut usize,
+            search_ok: &mut bool,
+            expected_search: egui::Color32,
+        ) {
             match s {
-                egui::Shape::Path(_) => *poly += 1,
+                egui::Shape::LineSegment { .. } => *lines += 1,
+                egui::Shape::Path(_) => *polys += 1,
                 egui::Shape::Rect(rs) => {
-                    rects.push((rs.rect, rs.fill));
                     if rs.fill.r() == expected_search.r()
                         && rs.fill.g() == expected_search.g()
                         && rs.fill.b() == expected_search.b()
@@ -7952,7 +7990,7 @@ mod tests {
                 }
                 egui::Shape::Vec(v) => {
                     for item in v {
-                        walk(item, poly, search_ok, rects, expected_search);
+                        walk(item, lines, polys, search_ok, expected_search);
                     }
                 }
                 _ => {}
@@ -7961,9 +7999,9 @@ mod tests {
         let s1 = theme.colors.bg_surface1();
         let expected_search = egui::Color32::from_rgba_unmultiplied(s1.r(), s1.g(), s1.b(), 215);
         for cs in &out.shapes {
-            walk(&cs.shape, &mut poly_count, &mut search_non_black, &mut panel_rects, expected_search);
+            walk(&cs.shape, &mut line_seg_count, &mut closed_poly_count, &mut search_non_black, expected_search);
         }
-        assert!(poly_count >= 2, "İç içe arşiv dalları için '--->' ok üçgenleri çizilmeli, çizilen={}", poly_count);
+        assert!(line_seg_count >= 16, "Kesintisiz ağaç çizgileri ve açık '>' okları çizilmeli, çizilen={}", line_seg_count);
         assert!(search_non_black, "Arama kutusu aşırı siyah yerine temalı bg_surface1 zeminine sahip olmalı");
     }
 

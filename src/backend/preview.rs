@@ -995,6 +995,34 @@ fn parse_tar_tvf_entries(output: &str) -> Vec<ArchivePreviewEntry> {
     entries
 }
 
+/// Arşiv öğelerini ağaç hiyerarşisine (DFS ön-sıralı: her klasörün altında kendi alt klasörleri
+/// ve dosyaları gelecek biçimde) sıralar; böylece üst dizin dosyaları iç içe klasör öğelerinin üstüne karışmaz.
+pub fn sort_archive_entries_tree(list: &mut [ArchivePreviewEntry]) {
+    list.sort_by(|a, b| {
+        let a_trim = a.inner_path.trim_end_matches('/');
+        let b_trim = b.inner_path.trim_end_matches('/');
+        let ac: Vec<&str> = if a_trim.is_empty() { Vec::new() } else { a_trim.split('/').collect() };
+        let bc: Vec<&str> = if b_trim.is_empty() { Vec::new() } else { b_trim.split('/').collect() };
+        let common = ac.len().min(bc.len());
+        for k in 0..common {
+            let a_is_dir_seg = (k + 1 < ac.len()) || a.is_dir;
+            let b_is_dir_seg = (k + 1 < bc.len()) || b.is_dir;
+            if a_is_dir_seg != b_is_dir_seg {
+                return b_is_dir_seg.cmp(&a_is_dir_seg);
+            }
+            let ord = ac[k].to_lowercase().cmp(&bc[k].to_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            let raw_ord = ac[k].cmp(bc[k]);
+            if raw_ord != std::cmp::Ordering::Equal {
+                return raw_ord;
+            }
+        }
+        ac.len().cmp(&bc.len())
+    });
+}
+
 pub fn list_archive_entries(archive_path: &str) -> Option<(Vec<ArchivePreviewEntry>, usize, u64)> {
     let lower = archive_path.to_lowercase();
     let is_tar_family = [
@@ -1067,11 +1095,7 @@ pub fn list_archive_entries(archive_path: &str) -> Option<(Vec<ArchivePreviewEnt
     let mut list = raw_entries?;
     let total_count = list.len();
     let total_bytes: u64 = list.iter().map(|e| e.size).sum();
-    list.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.inner_path.to_lowercase().cmp(&b.inner_path.to_lowercase()),
-    });
+    sort_archive_entries_tree(&mut list);
     if list.len() > MAX_ARCHIVE_PREVIEW_ENTRIES {
         list.truncate(MAX_ARCHIVE_PREVIEW_ENTRIES);
     }

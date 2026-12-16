@@ -2920,7 +2920,7 @@ pub(crate) fn build_archive_tree_rows<'a>(
         let mut ancestor_continues = [false; 5];
         if depth > 0 {
             let prefix_parts = trimmed.split('/').take(depth).collect::<Vec<_>>();
-            // Yukarıdan aşağı her ata katmanı için sonraki kardeş kontrolü
+            // Yukarıdan aşağı her ata katmanı için sonraki kardeş kontrolü (dizin sınırı gözetilerek)
             for anc_d in 0..depth.saturating_sub(1) {
                 let anc_parent = if anc_d == 0 {
                     String::new()
@@ -2928,6 +2928,12 @@ pub(crate) fn build_archive_tree_rows<'a>(
                     prefix_parts[..anc_d].join("/")
                 };
                 let anc_target = prefix_parts[..=anc_d].join("/");
+                let anc_target_prefix = format!("{}/", anc_target);
+                let anc_parent_prefix = if anc_parent.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", anc_parent)
+                };
                 let mut found_later_sibling = false;
                 for j in (idx + 1)..norm_paths.len() {
                     let (other_trim, _) = norm_paths[j];
@@ -2935,16 +2941,15 @@ pub(crate) fn build_archive_tree_rows<'a>(
                     if od < anc_d {
                         break;
                     }
-                    if !other_trim.starts_with(&anc_target)
-                        && (anc_parent.is_empty() || other_trim.starts_with(&format!("{}/", anc_parent)))
-                    {
+                    let same_subtree = other_trim == anc_target || other_trim.starts_with(&anc_target_prefix);
+                    let under_same_parent = anc_parent.is_empty() || other_trim.starts_with(&anc_parent_prefix);
+                    if !same_subtree && under_same_parent {
                         found_later_sibling = true;
                         break;
                     }
                 }
                 ancestor_continues[anc_d] = found_later_sibling;
             }
-            let _ = prefix_parts.len();
         }
 
         out.push(ArchiveTreeRowMeta {
@@ -3102,8 +3107,11 @@ fn render_archive(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| state.active_context_path());
 
-                let tree_line_col = Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 150);
-                let arrow_col = Color32::from_rgba_unmultiplied(c.accent().r(), c.accent().g(), c.accent().b(), 200);
+                // Satırlar arası dikey boşluğu sıfırla ki ağaç çizgileri kesintisiz uzansın
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                let tree_line_col = Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 155);
+                let chevron_col = Color32::from_rgba_unmultiplied(c.text_secondary().r(), c.text_secondary().g(), c.text_secondary().b(), 210);
                 let step_w = 14.0_f32;
                 let row_h = 22.0_f32;
 
@@ -3131,43 +3139,44 @@ fn render_archive(
                     if r_idx % 2 == 1 {
                         ui.painter().rect_filled(
                             row_rect,
-                            Rounding::same(3.0),
-                            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 55),
+                            Rounding::ZERO,
+                            Color32::from_rgba_unmultiplied(c.bg_surface0().r(), c.bg_surface0().g(), c.bg_surface0().b(), 42),
                         );
                     }
 
-                    let mut cur_x = row_rect.min.x + 4.0;
+                    let base_x = row_rect.min.x + 6.0;
                     let mid_y = row_rect.center().y;
+                    let icon_center = Pos2::new(base_x + depth as f32 * step_w + 7.0, mid_y);
 
-                    // Ağaç dikey rehberleri ve yatay "--->" ok bağlayıcıları
+                    // Ağaç dikey rehberleri: her üst klasörün ikonu hizasından (col_x = base_x + d*step_w + 7.0) kesintisiz iner
+                    // ve child satırında yatay dal + açık '>' oku ile ikona bağlanır.
                     if depth > 0 {
                         for anc in 0..(depth - 1) {
                             if row.ancestor_continues[anc] {
-                                let vx = cur_x + anc as f32 * step_w + 5.0;
+                                let vx = base_x + anc as f32 * step_w + 7.0;
                                 ui.painter().vline(vx, row_rect.min.y..=row_rect.max.y, Stroke::new(1.0_f32, tree_line_col));
                             }
                         }
-                        let branch_x = cur_x + (depth - 1) as f32 * step_w + 5.0;
-                        let arrow_tip_x = cur_x + depth as f32 * step_w + 8.0;
+                        let branch_x = base_x + (depth - 1) as f32 * step_w + 7.0;
+                        let chevron_tip_x = (icon_center.x - 10.0).max(branch_x + 5.0);
                         let v_end = if row.has_next_sibling { row_rect.max.y } else { mid_y };
                         ui.painter().vline(branch_x, row_rect.min.y..=v_end, Stroke::new(1.0_f32, tree_line_col));
-                        ui.painter().hline(branch_x..=(arrow_tip_x - 4.0), mid_y, Stroke::new(1.0_f32, tree_line_col));
-                        // Küçük ---> ok ucu
-                        let ah = 3.0_f32;
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![
-                                Pos2::new(arrow_tip_x, mid_y),
-                                Pos2::new(arrow_tip_x - 4.5, mid_y - ah),
-                                Pos2::new(arrow_tip_x - 4.5, mid_y + ah),
-                            ],
-                            arrow_col,
-                            Stroke::NONE,
-                        ));
-                        cur_x = arrow_tip_x + 5.0;
+                        ui.painter().hline(branch_x..=chevron_tip_x, mid_y, Stroke::new(1.0_f32, tree_line_col));
+                        // Kapalı kırmızı üçgen yerine ince açık '>' oku
+                        let cw = 3.5_f32;
+                        let ch = 2.8_f32;
+                        let ch_stroke = Stroke::new(1.25_f32, chevron_col);
+                        ui.painter().line_segment(
+                            [Pos2::new(chevron_tip_x - cw, mid_y - ch), Pos2::new(chevron_tip_x, mid_y)],
+                            ch_stroke,
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(chevron_tip_x - cw, mid_y + ch), Pos2::new(chevron_tip_x, mid_y)],
+                            ch_stroke,
+                        );
                     }
 
                     // İkon (metinle yapışmaması için mesh_bounds ile merkezlenmiş + net nefes payı)
-                    let icon_center = Pos2::new(cur_x + 7.0, mid_y);
                     let (ico_galley, ico_pos, _) = ui.fonts(|f| {
                         crate::ui::file_grid::compute_centered_icon_galley(
                             f,
@@ -3178,7 +3187,7 @@ fn render_archive(
                         )
                     });
                     ui.painter().galley(ico_pos, ico_galley, ico_col);
-                    cur_x += 23.0; // 14px ikon kutusu + 9px net nefes payı
+                    let cur_x = icon_center.x + 15.0; // ikon sağından net nefes payı
 
                     // Sağdaki sabit sütunlar: "Çıkart" butonu + boyut
                     let extract_btn_w = if item.is_dir { 0.0 } else { 48.0 };
