@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::theme::types::AexTheme;
 use super::{icon, human_size};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct EditPermState {
     path: String,
     octal: String,
@@ -27,12 +27,25 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
     let c  = &t.colors; let s = &t.shape; let sp = &t.spacing;
     let screen = ctx.screen_rect();
 
+    let mut close_props = false;
+    let panel_rect_id = Id::new("properties_panel_rect");
+    let prev_panel_rect: Option<Rect> = ctx.data_mut(|d| d.get_temp(panel_rect_id));
+
     egui::Area::new(Id::new("properties_backdrop"))
         .fixed_pos(screen.min).order(Order::Background)
         .show(ctx, |ui| {
             ui.painter().rect_filled(screen, Rounding::ZERO,
                 Color32::from_rgba_unmultiplied(0,0,0,130));
-            if ui.allocate_rect(screen, Sense::click()).clicked() { state.panels.close(); }
+            let bd_resp = ui.allocate_rect(screen, Sense::click());
+            if bd_resp.clicked() {
+                let inside_panel = bd_resp
+                    .interact_pointer_pos()
+                    .and_then(|p| prev_panel_rect.map(|r| r.contains(p)))
+                    .unwrap_or(false);
+                if !inside_panel {
+                    close_props = true;
+                }
+            }
         });
 
     let pw = 480.0_f32;
@@ -78,6 +91,9 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
         })
     });
 
+    let mut state_changed = false;
+    let prev_snapshot = edit_state.clone();
+
     if edit_state.path != path {
         #[cfg(unix)]
         let (initial_octal, initial_rwx) = if let Some(ref m) = meta {
@@ -104,11 +120,10 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
             checksum: None,
             is_calculating_hash: false,
         };
+        state_changed = true;
     }
 
-    let mut state_changed = false;
-
-    egui::Area::new(Id::new("properties_panel"))
+    let panel_area = egui::Area::new(Id::new("properties_panel"))
         .fixed_pos(Pos2::new(screen.center().x - pw/2.0, (screen.center().y - max_h/2.0).max(20.0)))
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -139,7 +154,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("✕").color(c.text_hint()))
                             .fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                            state.panels.close();
+                            close_props = true;
                         }
                     });
                 });
@@ -322,15 +337,17 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                     }
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(egui::Button::new(
-                                            RichText::new("✏ Değiştir").color(c.accent()).size(t.typography.size_xs))
-                                            .fill(c.bg_surface0()).stroke(Stroke::new(1.0, c.border()))
-                                            .rounding(Rounding::same(s.radius_sm))).clicked() {
-                                            edit_state.is_editing = true;
-                                            edit_state.octal = current_octal_str.clone();
-                                            edit_state.rwx = octal_to_rwx(&edit_state.octal);
-                                            state_changed = true;
-                                        }
+                                        ui.push_id("perm_edit_btn", |ui| {
+                                            if ui.add(egui::Button::new(
+                                                RichText::new("✏ Değiştir").color(c.accent()).size(t.typography.size_xs))
+                                                .fill(c.bg_surface0()).stroke(Stroke::new(1.0, c.border()))
+                                                .rounding(Rounding::same(s.radius_sm))).clicked() {
+                                                edit_state.is_editing = true;
+                                                edit_state.octal = current_octal_str.clone();
+                                                edit_state.rwx = octal_to_rwx(&edit_state.octal);
+                                                state_changed = true;
+                                            }
+                                        });
                                     });
                                 });
                             } else {
@@ -445,7 +462,19 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
 
                                     if is_dir {
                                         ui.add_space(2.0);
-                                        ui.checkbox(&mut edit_state.recursive, RichText::new("Alt dizin ve dosyalara da uygula (-R)").size(10.0).color(c.text_secondary()));
+                                        ui.push_id("perm_recursive_chk", |ui| {
+                                            if ui
+                                                .checkbox(
+                                                    &mut edit_state.recursive,
+                                                    RichText::new("Alt dizin ve dosyalara da uygula (-R)")
+                                                        .size(10.0)
+                                                        .color(c.text_secondary()),
+                                                )
+                                                .changed()
+                                            {
+                                                state_changed = true;
+                                            }
+                                        });
                                     }
 
                                     ui.add_space(sp.xs);
@@ -462,12 +491,14 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                             }
                                         }
 
-                                        if ui.add(egui::Button::new(
-                                            RichText::new("✕ İptal").color(c.text_hint()).size(t.typography.size_xs))
-                                            .fill(c.bg_surface1()).stroke(Stroke::NONE).rounding(Rounding::same(s.radius_sm))).clicked() {
-                                            edit_state.is_editing = false;
-                                            state_changed = true;
-                                        }
+                                        ui.push_id("perm_cancel_btn", |ui| {
+                                            if ui.add(egui::Button::new(
+                                                RichText::new("✕ İptal").color(c.text_hint()).size(t.typography.size_xs))
+                                                .fill(c.bg_surface1()).stroke(Stroke::NONE).rounding(Rounding::same(s.radius_sm))).clicked() {
+                                                edit_state.is_editing = false;
+                                                state_changed = true;
+                                            }
+                                        });
                                     });
                                 });
                             }
@@ -487,15 +518,17 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                 ui.label(RichText::new(format!("({}:{})", uid, gid)).color(c.text_hint()).size(t.typography.size_xs).monospace());
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add(egui::Button::new(
-                                        RichText::new("✏ Değiştir").color(c.accent()).size(t.typography.size_xs))
-                                        .fill(c.bg_surface0()).stroke(Stroke::new(1.0, c.border()))
-                                        .rounding(Rounding::same(s.radius_sm))).clicked() {
-                                        edit_state.is_editing_owner = true;
-                                        edit_state.owner_str = owner_name.clone();
-                                        edit_state.group_str = group_name.clone();
-                                        state_changed = true;
-                                    }
+                                    ui.push_id("owner_edit_btn", |ui| {
+                                        if ui.add(egui::Button::new(
+                                            RichText::new("✏ Değiştir").color(c.accent()).size(t.typography.size_xs))
+                                            .fill(c.bg_surface0()).stroke(Stroke::new(1.0, c.border()))
+                                            .rounding(Rounding::same(s.radius_sm))).clicked() {
+                                            edit_state.is_editing_owner = true;
+                                            edit_state.owner_str = owner_name.clone();
+                                            edit_state.group_str = group_name.clone();
+                                            state_changed = true;
+                                        }
+                                    });
                                 });
                             });
                         } else {
@@ -508,17 +541,47 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                             }.show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Sahip:").color(c.text_secondary()).size(t.typography.size_xs).strong());
-                                    ui.add_sized(Vec2::new(100.0, 22.0), egui::TextEdit::singleline(&mut edit_state.owner_str).font(FontId::new(t.typography.size_xs, FontFamily::Monospace)));
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(100.0, 22.0),
+                                            egui::TextEdit::singleline(&mut edit_state.owner_str)
+                                                .font(FontId::new(t.typography.size_xs, FontFamily::Monospace)),
+                                        )
+                                        .changed()
+                                    {
+                                        state_changed = true;
+                                    }
 
                                     ui.add_space(sp.sm);
 
                                     ui.label(RichText::new("Grup:").color(c.text_secondary()).size(t.typography.size_xs).strong());
-                                    ui.add_sized(Vec2::new(100.0, 22.0), egui::TextEdit::singleline(&mut edit_state.group_str).font(FontId::new(t.typography.size_xs, FontFamily::Monospace)));
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(100.0, 22.0),
+                                            egui::TextEdit::singleline(&mut edit_state.group_str)
+                                                .font(FontId::new(t.typography.size_xs, FontFamily::Monospace)),
+                                        )
+                                        .changed()
+                                    {
+                                        state_changed = true;
+                                    }
                                 });
 
                                 if is_dir {
                                     ui.add_space(2.0);
-                                    ui.checkbox(&mut edit_state.recursive, RichText::new("Alt dizin ve dosyalara da uygula (-R)").size(10.0).color(c.text_secondary()));
+                                    ui.push_id("owner_recursive_chk", |ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut edit_state.recursive,
+                                                RichText::new("Alt dizin ve dosyalara da uygula (-R)")
+                                                    .size(10.0)
+                                                    .color(c.text_secondary()),
+                                            )
+                                            .changed()
+                                        {
+                                            state_changed = true;
+                                        }
+                                    });
                                 }
 
                                 ui.add_space(sp.xs);
@@ -531,12 +594,14 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                         state_changed = true;
                                     }
 
-                                    if ui.add(egui::Button::new(
-                                        RichText::new("✕ İptal").color(c.text_hint()).size(t.typography.size_xs))
-                                        .fill(c.bg_surface1()).stroke(Stroke::NONE).rounding(Rounding::same(s.radius_sm))).clicked() {
-                                        edit_state.is_editing_owner = false;
-                                        state_changed = true;
-                                    }
+                                    ui.push_id("owner_cancel_btn", |ui| {
+                                        if ui.add(egui::Button::new(
+                                            RichText::new("✕ İptal").color(c.text_hint()).size(t.typography.size_xs))
+                                            .fill(c.bg_surface1()).stroke(Stroke::NONE).rounding(Rounding::same(s.radius_sm))).clicked() {
+                                            edit_state.is_editing_owner = false;
+                                            state_changed = true;
+                                        }
+                                    });
                                 });
                             });
                         }
@@ -559,20 +624,24 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("MD5:").color(c.text_secondary()).size(9.5).strong());
                                         ui.label(RichText::new(md5).color(c.text_primary()).size(9.5).monospace());
-                                        if ui.add(egui::Button::new(RichText::new("📋").size(10.0).color(c.text_hint())).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("MD5 Kopyala").clicked() {
-                                            crate::backend::clipboard::copy_to_system_clipboard_async(md5.clone());
-                                            state.notify.success("MD5 panoya kopyalandı".into());
-                                        }
+                                        ui.push_id("md5_copy_btn", |ui| {
+                                            if ui.add(egui::Button::new(RichText::new("📋").size(10.0).color(c.text_hint())).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("MD5 Kopyala").clicked() {
+                                                crate::backend::clipboard::copy_to_system_clipboard_async(md5.clone());
+                                                state.notify.success("MD5 panoya kopyalandı".into());
+                                            }
+                                        });
                                     });
 
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("SHA256:").color(c.text_secondary()).size(9.5).strong());
                                         let short_sha = if sha256.len() > 24 { format!("{}…{}", &sha256[..12], &sha256[sha256.len()-12..]) } else { sha256.clone() };
                                         ui.label(RichText::new(short_sha).color(c.text_primary()).size(9.5).monospace()).on_hover_text(sha256);
-                                        if ui.add(egui::Button::new(RichText::new("📋").size(10.0).color(c.text_hint())).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("SHA256 Kopyala").clicked() {
-                                            crate::backend::clipboard::copy_to_system_clipboard_async(sha256.clone());
-                                            state.notify.success("SHA256 panoya kopyalandı".into());
-                                        }
+                                        ui.push_id("sha_copy_btn", |ui| {
+                                            if ui.add(egui::Button::new(RichText::new("📋").size(10.0).color(c.text_hint())).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("SHA256 Kopyala").clicked() {
+                                                crate::backend::clipboard::copy_to_system_clipboard_async(sha256.clone());
+                                                state.notify.success("SHA256 panoya kopyalandı".into());
+                                            }
+                                        });
                                     });
                                 });
                             } else if edit_state.is_calculating_hash {
@@ -615,7 +684,7 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
                             RichText::new("Tamam").color(c.bg_crust()).size(t.typography.size_sm).strong())
                             .fill(c.accent()).stroke(Stroke::NONE)
                             .rounding(Rounding::same(s.radius_sm))).clicked() {
-                            state.panels.close();
+                            close_props = true;
                         }
                     });
                 });
@@ -631,11 +700,24 @@ pub fn render(ctx: &Context, t: &AexTheme, state: &mut AppState, path: &str) {
         }
     }
 
-    if state_changed {
-        ctx.data_mut(|d| d.insert_temp(prop_state_id, edit_state));
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        close_props = true;
     }
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) { state.panels.close(); }
+    if close_props {
+        ctx.data_mut(|d| {
+            d.remove::<EditPermState>(prop_state_id);
+            d.remove::<Rect>(panel_rect_id);
+        });
+        state.panels.close();
+    } else {
+        ctx.data_mut(|d| {
+            d.insert_temp(panel_rect_id, panel_area.response.rect);
+            if state_changed || edit_state != prev_snapshot {
+                d.insert_temp(prop_state_id, edit_state);
+            }
+        });
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -800,6 +882,7 @@ fn apply_permissions(path: &str, mode: u32, recursive: bool, state: &mut AppStat
 
         if res {
             state.notify.success("İzinler başarıyla güncellendi".into());
+            state.refresh();
         } else {
             // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
             let mode_str = format!("{:o}", mode);
@@ -810,6 +893,7 @@ fn apply_permissions(path: &str, mode: u32, recursive: bool, state: &mut AppStat
             };
             if crate::backend::fs_ops::run_elevated_3tier("chmod", &chmod_args).is_ok() {
                 state.notify.success("İzinler root yetkisiyle güncellendi".into());
+                state.refresh();
                 return;
             }
 
@@ -838,6 +922,7 @@ fn apply_owner(path: &str, owner: &str, group: &str, recursive: bool, state: &mu
     let res = cmd.output().map(|out| out.status.success()).unwrap_or(false);
     if res {
         state.notify.success("Sahiplik başarıyla güncellendi".into());
+        state.refresh();
     } else {
         // 3 Kademeli Yetkilendirme (Polkit -> bash pkexec -> Dahili diyalog)
         let chown_args: Vec<&str> = if recursive && is_dir {
@@ -847,6 +932,7 @@ fn apply_owner(path: &str, owner: &str, group: &str, recursive: bool, state: &mu
         };
         if crate::backend::fs_ops::run_elevated_3tier("chown", &chown_args).is_ok() {
             state.notify.success("Sahiplik root yetkisiyle güncellendi".into());
+            state.refresh();
             return;
         }
 

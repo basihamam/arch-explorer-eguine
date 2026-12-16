@@ -7350,4 +7350,146 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_104_properties_recursive_subfolder_checkbox_and_apply() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::state::AppState;
+
+        let tmp = std::env::temp_dir().join(format!("ae_t104_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sub = tmp.join("alt_klasor");
+        let child_file = sub.join("test.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&child_file, b"hello").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&child_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dir_str = tmp.to_string_lossy().to_string();
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeEngine::init().active;
+        let mut st = AppState::new();
+        st.panels.open_properties(dir_str.clone());
+
+        fn collect_text_rects(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+            fn visit(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(ts) => {
+                        out.push((ts.galley.job.text.clone(), egui::Rect::from_min_size(ts.pos, ts.galley.rect.size())));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for i in v {
+                            visit(i, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                visit(&cs.shape, out);
+            }
+        }
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0));
+        let run_props = |raw_events: Vec<egui::Event>, time: f64, state: &mut AppState| -> Vec<(String, egui::Rect)> {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events: raw_events,
+                    ..Default::default()
+                },
+                |c| crate::ui::properties::render(c, &theme, state, &dir_str),
+            );
+            let mut texts = Vec::new();
+            collect_text_rects(&out.shapes, &mut texts);
+            texts
+        };
+
+        let sim_clock = std::cell::Cell::new(0.9_f64);
+        let next_t = || -> f64 {
+            let t = sim_clock.get() + 0.05;
+            sim_clock.set(t);
+            t
+        };
+        let mut click_at = |pos: egui::Pos2, state: &mut AppState| -> Vec<(String, egui::Rect)> {
+            let _ = run_props(vec![egui::Event::PointerMoved(pos)], next_t(), state);
+            let _ = run_props(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                next_t(),
+                state,
+            );
+            let _ = run_props(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                next_t(),
+                state,
+            );
+            run_props(vec![], next_t(), state)
+        };
+
+        // Frame 1 (layout ölçümü) + Frame 2: İzinler bölümündeki "✏ Değiştir" butonunun konumunu bul ve tıkla
+        let _ = run_props(vec![], next_t(), &mut st);
+        let texts1 = run_props(vec![], next_t(), &mut st);
+        let edit_btn_pos = texts1
+            .iter()
+            .find(|(t, _)| t.contains("✏ Değiştir"))
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("İzinler Değiştir butonu çizilmeli: {:?}", texts1));
+
+        // Düzenleme paneli açıldı; "Alt dizin ve dosyalara da uygula (-R)" onay kutusunu bul ve tıkla
+        let texts2 = click_at(edit_btn_pos, &mut st);
+        let rec_rect = texts2
+            .iter()
+            .find(|(t, _)| t.contains("Alt dizin ve dosyalara da uygula"))
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Alt dizin onay kutusu görünmeli (active={:?}): {:?}", st.panels.active, texts2));
+        let rec_click = egui::pos2(rec_rect.min.x - 10.0, rec_rect.center().y);
+
+        let _ = click_at(rec_click, &mut st);
+        // Sonraki frame'lerde EditPermState.recursive hala true kalmalı (kaybolmamalı!)
+        let texts3 = run_props(vec![], next_t(), &mut st);
+        assert!(
+            texts3.iter().any(|(t, _)| t.contains("İzinleri Kaydet")),
+            "Onay kutusuna tıklanınca düzenleme paneli açık kalmalı"
+        );
+        // "755 (Standart)" preset'ine tıkla
+        let preset_pos = texts3
+            .iter()
+            .find(|(t, _)| t.contains("755 (Standart)"))
+            .map(|(_, r)| r.center())
+            .expect("755 preset bulunmalı");
+        let texts4 = click_at(preset_pos, &mut st);
+
+        // "✓ İzinleri Kaydet" butonuna bas -> alt_klasor ve test.txt de 755 olmalı!
+        let save_pos = texts4
+            .iter()
+            .find(|(t, _)| t.contains("İzinleri Kaydet"))
+            .map(|(_, r)| r.center())
+            .expect("İzinleri Kaydet butonu görünmeli");
+        let _ = click_at(save_pos, &mut st);
+
+        let sub_mode = std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&child_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sub_mode, 0o755, "Alt klasör izinleri (-R) güncellenmiş olmalı");
+        assert_eq!(file_mode, 0o755, "Alt dosya izinleri (-R) güncellenmiş olmalı");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
