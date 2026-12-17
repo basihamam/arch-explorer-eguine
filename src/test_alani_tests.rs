@@ -8099,4 +8099,161 @@ mod tests {
         assert!(hits[0].label_lines().is_empty(), "Sadece-ikon modunda metin hitbox satırı olmamalı");
         assert!(hits[1].label_lines().is_empty());
     }
+
+    #[test]
+    fn test_112_theme_studio_switch_protected_theme_without_edits_no_fork() {
+        use crate::ui::theme_studio_window::{StudioPaneTab, StudioTarget, ThemeStudioApp};
+
+        let _cfg = ThemeCfgGuard::acquire();
+        let cfg_dir = dirs::config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("arch-explorer");
+        let extra_paths = [
+            cfg_dir.join("perf_settings.json"),
+            cfg_dir.join("themes").join("nord-1.aex"),
+            cfg_dir.join("theme_overrides").join("nord-1.toml"),
+            cfg_dir.join("themes").join("chooser-nord.aex"),
+            cfg_dir.join("theme_overrides").join("chooser-nord.toml"),
+            cfg_dir.join("themes").join("chooser-nord-1.aex"),
+            cfg_dir.join("theme_overrides").join("chooser-nord-1.toml"),
+        ];
+        struct ExtraCleanup(Vec<(std::path::PathBuf, Option<Vec<u8>>)>);
+        impl Drop for ExtraCleanup {
+            fn drop(&mut self) {
+                for (p, orig) in &self.0 {
+                    match orig {
+                        Some(bytes) => { let _ = std::fs::write(p, bytes); }
+                        None => { let _ = std::fs::remove_file(p); }
+                    }
+                }
+            }
+        }
+        let _extra = ExtraCleanup(
+            extra_paths
+                .iter()
+                .map(|p| (p.clone(), std::fs::read(p).ok()))
+                .collect(),
+        );
+        // Temiz test başlangıcı için varsa önceki nord-1 kopyasını test ortamından geçici kaldır
+        let nord_1_aex = cfg_dir.join("themes").join("nord-1.aex");
+        let _ = std::fs::remove_file(&nord_1_aex);
+
+        let ctx = egui::Context::default();
+        let mut studio = ThemeStudioApp::new_headless();
+        studio.set_target_mode(StudioTarget::Main, &ctx);
+        studio.active_tab = StudioPaneTab::ThemesAndEffects;
+        studio.draft_main_id = "default".to_string();
+        studio.draft_main_theme = crate::theme::defaults::default_theme();
+        studio.saved_main_checkpoint = ("default".to_string(), studio.draft_main_theme.clone());
+        studio.main_dirty = false;
+        studio.main_theme_edited = false;
+        studio.engine.refresh_available();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 760.0));
+        let mut t_sec = 0.2_f64;
+        let run_studio = |studio: &mut ThemeStudioApp, events: Vec<egui::Event>, time_s: &mut f64| -> Vec<(String, egui::Rect)> {
+            *time_s += 0.05;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(*time_s),
+                    ..Default::default()
+                },
+                |c| studio.render_workspace(c),
+            );
+            let mut texts = Vec::new();
+            fn visit_rects(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(ts) => {
+                        out.push((
+                            ts.galley.job.text.clone(),
+                            egui::Rect::from_min_size(ts.pos, ts.galley.rect.size()),
+                        ));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for item in v {
+                            visit_rects(item, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                visit_rects(&cs.shape, &mut texts);
+            }
+            texts
+        };
+        let click_label = |studio: &mut ThemeStudioApp, needle: &str, time_s: &mut f64| {
+            let _ = run_studio(studio, Vec::new(), time_s);
+            let texts = run_studio(studio, Vec::new(), time_s);
+            let (_, rect) = texts
+                .iter()
+                .find(|(txt, _)| txt.trim() == needle || txt.contains(needle))
+                .unwrap_or_else(|| panic!("Theme Studio içinde '{}' bulunamadı: {:?}", needle, texts));
+            let pos = rect.center();
+            let _ = run_studio(
+                studio,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                time_s,
+            );
+            let _ = run_studio(
+                studio,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                time_s,
+            );
+        };
+
+        // 1. Hiçbir değişiklik yapmadan "Nord" temasını seç ve "Kaydet *" butonuna bas -> nord-1 OLUŞMAMALI!
+        click_label(&mut studio, "Nord", &mut t_sec);
+        assert_eq!(studio.draft_main_id, "nord", "Nord seçildiğinde hemen fork olmamalı");
+        assert!(studio.main_dirty, "Tema seçimi henüz kaydedilmediği için Kaydet* görünmeli");
+        assert!(!studio.main_theme_edited, "Nord üzerinde stil düzenlemesi yapılmamış olmalı");
+
+        click_label(&mut studio, "Kaydet", &mut t_sec);
+        assert_eq!(studio.draft_main_id, "nord", "Hiçbir değişiklik yapılmadan Kaydet'e basıldığında nord-1 oluşmamalı!");
+        assert_eq!(studio.engine.active_id, "nord");
+        assert!(!studio.main_dirty);
+        assert!(!nord_1_aex.exists(), "Değişiklik olmadan Kaydet basıldığında nord-1.aex yazılmamalı");
+
+        // 2. Nord aktifken GERÇEKTEN bir stil değişikliği ("Emoji" ikon stili) yap -> o zaman nord-1'e dallanmalı!
+        click_label(&mut studio, "Emoji", &mut t_sec);
+        assert!(
+            studio.draft_main_id.starts_with("nord-"),
+            "Nord içeriği gerçekten düzenlendiğinde koruma amaçlı dallanmalı, gelen={}",
+            studio.draft_main_id
+        );
+        assert!(studio.main_theme_edited);
+        click_label(&mut studio, "Kaydet", &mut t_sec);
+        assert!(studio.engine.active_id.starts_with("nord-"));
+        assert!(!studio.main_dirty);
+
+        // 3. Dosya Seçici (Chooser) hedefinde de Nord seçip değişiklik yapmadan Kaydet'e basınca nord-1 olmamalı!
+        studio.set_target_mode(StudioTarget::Chooser, &ctx);
+        studio.perf.chooser_theme_id = "default".to_string();
+        studio.chooser_working = studio.engine.chooser_theme_for_edit("default");
+        studio.chooser_dirty = false;
+        studio.chooser_theme_edited = false;
+        studio.engine.refresh_available();
+
+        click_label(&mut studio, "Nord", &mut t_sec);
+        assert_eq!(studio.perf.chooser_theme_id, "nord");
+        assert!(!studio.chooser_theme_edited);
+        click_label(&mut studio, "Kaydet", &mut t_sec);
+        assert_eq!(studio.perf.chooser_theme_id, "nord", "Dosya Seçici'de de düzenlemesiz Nord seçiminde nord-1 olmamalı!");
+        assert!(!studio.chooser_dirty);
+    }
 }

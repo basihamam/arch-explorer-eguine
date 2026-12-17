@@ -261,6 +261,9 @@ pub struct ThemeStudioApp {
     pub saved_perf: crate::state::PerfSettings,
     pub main_dirty: bool,
     pub chooser_dirty: bool,
+    pub main_theme_edited: bool,
+    pub chooser_theme_edited: bool,
+    pub css_edit_pending: bool,
     pub selected_component: String,
     pub active_tab: StudioPaneTab,
     pub auto_apply_css: bool,
@@ -313,6 +316,9 @@ impl ThemeStudioApp {
             perf,
             main_dirty: false,
             chooser_dirty: false,
+            main_theme_edited: false,
+            chooser_theme_edited: false,
+            css_edit_pending: false,
             selected_component: "file_card".to_string(),
             active_tab: StudioPaneTab::ThemesAndEffects,
             auto_apply_css: true,
@@ -385,6 +391,8 @@ impl ThemeStudioApp {
                 self.perf.icon_scale = self.saved_perf.icon_scale;
                 self.perf.context_menu_scale = self.saved_perf.context_menu_scale;
                 self.main_dirty = false;
+                self.main_theme_edited = false;
+                self.css_edit_pending = false;
                 if self.is_live_window {
                     crate::theme::clear_studio_preview_main();
                 }
@@ -402,6 +410,8 @@ impl ThemeStudioApp {
                 self.perf.chooser_sidebar_width = self.saved_perf.chooser_sidebar_width;
                 self.perf.font_scale = self.saved_perf.font_scale;
                 self.chooser_dirty = false;
+                self.chooser_theme_edited = false;
+                self.css_edit_pending = false;
                 if self.is_live_window {
                     crate::theme::clear_studio_preview_chooser();
                 }
@@ -429,18 +439,44 @@ impl ThemeStudioApp {
         ctx.request_repaint();
     }
 
+    fn select_theme_without_fork(&mut self, theme_id: &str) -> AexTheme {
+        self.css_edit_pending = false;
+        if self.target == StudioTarget::Main {
+            let (th, _) = crate::theme::load_theme_with_watches(theme_id)
+                .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
+            self.draft_main_id = theme_id.to_string();
+            self.draft_main_theme = th.clone();
+            self.main_theme_edited = false;
+            th
+        } else {
+            self.perf.chooser_theme_id = theme_id.to_string();
+            let th = self.engine.chooser_theme_for_edit(theme_id);
+            self.chooser_working = th.clone();
+            self.chooser_theme_edited = false;
+            th
+        }
+    }
+
     pub fn commit_save_active_target(&mut self, working: &mut AexTheme, ctx: &Context) {
+        self.css_edit_pending = false;
         crate::theme::external_style::apply_custom_css_rules(working);
         match self.target {
             StudioTarget::Main => {
-                if self.main_dirty && crate::theme::is_protected_base_theme(&self.draft_main_id) {
+                if self.main_theme_edited && crate::theme::is_protected_base_theme(&self.draft_main_id) {
                     let _ = self.fork_active_draft_if_protected(working);
                 }
-                crate::theme::absolutize_relative_assets(working);
-                self.draft_main_theme = working.clone();
-                self.engine.active_id = self.draft_main_id.clone();
-                self.engine.active = working.clone();
-                self.engine.save_active_theme();
+                if self.main_theme_edited {
+                    crate::theme::absolutize_relative_assets(working);
+                    self.draft_main_theme = working.clone();
+                    self.engine.active_id = self.draft_main_id.clone();
+                    self.engine.active = working.clone();
+                    self.engine.save_active_theme();
+                } else {
+                    // Ana tema içeriğinde değişiklik yapılmadan yalnızca başka tema seçilip Kaydet'e
+                    // basıldıysa, orijinal temayı `<id>-1` olarak kopyalamadan doğrudan aktif et.
+                    self.engine.switch_to(&self.draft_main_id, ctx);
+                    self.draft_main_theme = self.engine.active.clone();
+                }
                 self.saved_perf.ui_scale = self.perf.ui_scale;
                 self.saved_perf.font_scale = self.perf.font_scale;
                 self.saved_perf.icon_scale = self.perf.icon_scale;
@@ -448,6 +484,7 @@ impl ThemeStudioApp {
                 crate::state::save_perf_settings_to_disk(&self.saved_perf);
                 self.saved_main_checkpoint = (self.draft_main_id.clone(), self.draft_main_theme.clone());
                 self.main_dirty = false;
+                self.main_theme_edited = false;
                 if self.is_live_window {
                     crate::theme::clear_studio_preview_main();
                 }
@@ -464,7 +501,7 @@ impl ThemeStudioApp {
             }
             StudioTarget::Chooser => {
                 let chooser_base = self.chooser_base_id();
-                if self.chooser_dirty && crate::theme::is_protected_base_theme(&chooser_base) {
+                if self.chooser_theme_edited && crate::theme::is_protected_base_theme(&chooser_base) {
                     let _ = self.fork_active_draft_if_protected(working);
                 }
                 crate::theme::absolutize_relative_assets(working);
@@ -472,8 +509,13 @@ impl ThemeStudioApp {
                 let save_id = self.perf.chooser_theme_id.trim().to_string();
                 if save_id.is_empty() {
                     crate::theme::save_chooser_theme_name("");
-                } else {
+                    self.engine.invalidate_chooser_theme_cache();
+                } else if self.chooser_theme_edited {
                     self.engine.save_chooser_theme(&save_id, &self.chooser_working);
+                } else {
+                    crate::theme::save_chooser_theme_name(&save_id);
+                    self.engine.invalidate_chooser_theme_cache();
+                    self.chooser_working = self.engine.resolve_chooser_theme(&save_id);
                 }
                 self.saved_perf.chooser_theme_id = save_id.clone();
                 self.saved_perf.chooser_ui_scale = self.perf.chooser_ui_scale;
@@ -483,6 +525,7 @@ impl ThemeStudioApp {
                 crate::state::save_perf_settings_to_disk(&self.saved_perf);
                 self.saved_chooser_checkpoint = (save_id.clone(), self.chooser_working.clone());
                 self.chooser_dirty = false;
+                self.chooser_theme_edited = false;
                 if self.is_live_window {
                     crate::theme::clear_studio_preview_chooser();
                 }
@@ -598,22 +641,14 @@ impl ThemeStudioApp {
                                     StudioTarget::Main => self.draft_main_id == meta.id,
                                     StudioTarget::Chooser => self.chooser_base_id() == meta.id,
                                 };
-                                if ui.selectable_label(is_cur, format!("{} [{}]", meta.name, meta.id)).clicked() {
-                                    if self.target == StudioTarget::Main {
-                                        let (th, _) = crate::theme::load_theme_with_watches(&meta.id)
-                                            .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
-                                        self.draft_main_id = meta.id.clone();
-                                        self.draft_main_theme = th.clone();
-                                        working = th;
-                                    } else {
-                                        self.perf.chooser_theme_id = meta.id.clone();
-                                        self.chooser_working = self.engine.chooser_theme_for_edit(&meta.id);
-                                        working = self.chooser_working.clone();
-                                    }
+                                if ui.selectable_label(is_cur, format!("{} [{}]", meta.name, meta.id)).clicked() && !is_cur {
+                                    working = self.select_theme_without_fork(&meta.id);
                                     switched_base_theme_only = true;
                                     dirty = true;
                                     flush_preview_now = true;
-                                    perf_dirty = true;
+                                    if self.target == StudioTarget::Chooser {
+                                        perf_dirty = true;
+                                    }
                                     self.status_msg = Some((
                                         format!("Tema önizleniyor: {} (Kaydet'e basılmadan diske yazılmaz)", meta.name),
                                         true,
@@ -634,6 +669,7 @@ impl ThemeStudioApp {
                         {
                             self.perf.chooser_theme_id.clear();
                             self.chooser_working = self.draft_main_theme.clone();
+                            self.chooser_theme_edited = false;
                             working = self.chooser_working.clone();
                             switched_base_theme_only = true;
                             dirty = true;
@@ -819,6 +855,11 @@ impl ThemeStudioApp {
         if dirty {
             if !switched_base_theme_only {
                 let _ = self.fork_active_draft_if_protected(&mut working);
+                if self.target == StudioTarget::Main {
+                    self.main_theme_edited = true;
+                } else {
+                    self.chooser_theme_edited = true;
+                }
             }
             if self.target == StudioTarget::Main {
                 self.draft_main_theme = working.clone();
@@ -895,15 +936,9 @@ impl ThemeStudioApp {
                     .clicked()
                     && !is_cur
                 {
-                    if self.target == StudioTarget::Main {
-                        let (th, _) = crate::theme::load_theme_with_watches(&meta.id)
-                            .unwrap_or_else(|| (crate::theme::defaults::default_theme(), Vec::new()));
-                        self.draft_main_id = meta.id.clone();
-                        *working = th;
-                    } else {
-                        self.perf.chooser_theme_id = meta.id.clone();
+                    *working = self.select_theme_without_fork(&meta.id);
+                    if self.target == StudioTarget::Chooser {
                         *perf_dirty = true;
-                        *working = self.engine.chooser_theme_for_edit(&meta.id);
                     }
                     *switched_base_theme_only = true;
                     *dirty = true;
@@ -1311,11 +1346,15 @@ impl ThemeStudioApp {
                 .code_editor()
                 .hint_text(":root { --bs-primary: #ff6b9d; }\n.file-card { border-radius: 14px; }\n.file-card:hover { border-color: var(--bs-primary); }"),
         );
-        if te.changed() && self.auto_apply_css {
-            crate::theme::external_style::apply_custom_css_rules(working);
-            *dirty = true;
+        if te.changed() {
+            self.css_edit_pending = true;
+            if self.auto_apply_css {
+                crate::theme::external_style::apply_custom_css_rules(working);
+                *dirty = true;
+            }
         }
-        if te.lost_focus() {
+        if te.lost_focus() && self.css_edit_pending {
+            self.css_edit_pending = false;
             crate::theme::external_style::apply_custom_css_rules(working);
             *dirty = true;
             *save_now = true;
@@ -1473,6 +1512,7 @@ impl ThemeStudioApp {
                     self.draft_main_theme = th.clone();
                     *working = th;
                     self.main_dirty = true;
+                    self.main_theme_edited = false;
                     if self.is_live_window {
                         crate::theme::save_studio_preview_main(&self.draft_main_id, &self.draft_main_theme);
                     }
@@ -1481,6 +1521,7 @@ impl ThemeStudioApp {
                     self.chooser_working = self.engine.chooser_theme_for_edit(&new_id);
                     *working = self.chooser_working.clone();
                     self.chooser_dirty = true;
+                    self.chooser_theme_edited = false;
                     if self.is_live_window {
                         crate::theme::save_studio_preview_chooser(&new_id, &self.chooser_working);
                         crate::state::save_studio_preview_perf(&self.perf);
