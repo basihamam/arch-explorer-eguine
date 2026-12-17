@@ -3107,12 +3107,12 @@ fn render_archive(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| state.active_context_path());
 
-                // Satırlar arası dikey boşluğu sıfırla ki ağaç çizgileri kesintisiz uzansın
-                ui.spacing_mut().item_spacing.y = 0.0;
+                // Satırlar arası dikey boşluğu tamamen sıfırla (dikey | çizgileri kesintisiz uzansın)
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 let tree_line_col = Color32::from_rgba_unmultiplied(c.text_hint().r(), c.text_hint().g(), c.text_hint().b(), 155);
-                let chevron_col = Color32::from_rgba_unmultiplied(c.text_secondary().r(), c.text_secondary().g(), c.text_secondary().b(), 210);
-                let step_w = 14.0_f32;
+                let arrow_col = Color32::from_rgba_unmultiplied(c.text_secondary().r(), c.text_secondary().g(), c.text_secondary().b(), 205);
+                let step_w = 24.0_f32;
                 let row_h = 22.0_f32;
 
                 for (r_idx, row) in tree_rows.iter().enumerate() {
@@ -3146,33 +3146,25 @@ fn render_archive(
 
                     let base_x = row_rect.min.x + 6.0;
                     let mid_y = row_rect.center().y;
-                    let icon_center = Pos2::new(base_x + depth as f32 * step_w + 7.0, mid_y);
+                    let icon_center = Pos2::new(base_x + 7.0 + depth as f32 * step_w, mid_y);
 
-                    // Ağaç dikey rehberleri: her üst klasörün ikonu hizasından (col_x = base_x + d*step_w + 7.0) kesintisiz iner
-                    // ve child satırında yatay dal + açık '>' oku ile ikona bağlanır.
+                    // Kesintisiz dikey | çizgileri + sade ASCII "-->" ok işareti (widget taşırmadan sıfır boşluk)
                     if depth > 0 {
                         for anc in 0..(depth - 1) {
                             if row.ancestor_continues[anc] {
-                                let vx = base_x + anc as f32 * step_w + 7.0;
+                                let vx = base_x + 7.0 + anc as f32 * step_w;
                                 ui.painter().vline(vx, row_rect.min.y..=row_rect.max.y, Stroke::new(1.0_f32, tree_line_col));
                             }
                         }
-                        let branch_x = base_x + (depth - 1) as f32 * step_w + 7.0;
-                        let chevron_tip_x = (icon_center.x - 10.0).max(branch_x + 5.0);
+                        let branch_x = base_x + 7.0 + (depth - 1) as f32 * step_w;
                         let v_end = if row.has_next_sibling { row_rect.max.y } else { mid_y };
                         ui.painter().vline(branch_x, row_rect.min.y..=v_end, Stroke::new(1.0_f32, tree_line_col));
-                        ui.painter().hline(branch_x..=chevron_tip_x, mid_y, Stroke::new(1.0_f32, tree_line_col));
-                        // Kapalı kırmızı üçgen yerine ince açık '>' oku
-                        let cw = 3.5_f32;
-                        let ch = 2.8_f32;
-                        let ch_stroke = Stroke::new(1.25_f32, chevron_col);
-                        ui.painter().line_segment(
-                            [Pos2::new(chevron_tip_x - cw, mid_y - ch), Pos2::new(chevron_tip_x, mid_y)],
-                            ch_stroke,
-                        );
-                        ui.painter().line_segment(
-                            [Pos2::new(chevron_tip_x - cw, mid_y + ch), Pos2::new(chevron_tip_x, mid_y)],
-                            ch_stroke,
+                        ui.painter().text(
+                            Pos2::new(branch_x + 2.0, mid_y),
+                            Align2::LEFT_CENTER,
+                            "-->",
+                            FontId::monospace(9.5),
+                            arrow_col,
                         );
                     }
 
@@ -3189,22 +3181,28 @@ fn render_archive(
                     ui.painter().galley(ico_pos, ico_galley, ico_col);
                     let cur_x = icon_center.x + 15.0; // ikon sağından net nefes payı
 
-                    // Sağdaki sabit sütunlar: "Çıkart" butonu + boyut
-                    let extract_btn_w = if item.is_dir { 0.0 } else { 48.0 };
+                    // Sağdaki sabit sütunlar: "Çıkart" butonu + boyut (cursor taşırmayan painter + interact)
+                    let extract_btn_w = if item.is_dir { 0.0 } else { 46.0 };
                     let size_col_w = if item.is_dir { 0.0 } else { 52.0 };
                     let right_reserved = extract_btn_w + size_col_w + if item.is_dir { 4.0 } else { 14.0 };
                     let name_w = (row_rect.max.x - right_reserved - cur_x).max(40.0);
 
+                    let name_font = FontId::proportional(11.0);
+                    let disp_name = crate::ui::file_grid::truncate_to_width(ui, leaf, &name_font, name_w);
                     let name_rect = Rect::from_min_size(Pos2::new(cur_x, row_rect.min.y), Vec2::new(name_w, row_h));
-                    ui.allocate_ui_at_rect(name_rect, |ui| {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(leaf).color(c.text_primary()).size(11.0))
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                            )
-                            .on_hover_text(&item.inner_path);
-                        });
-                    });
+                    ui.painter().text(
+                        Pos2::new(name_rect.min.x, mid_y),
+                        Align2::LEFT_CENTER,
+                        disp_name,
+                        name_font,
+                        c.text_primary(),
+                    );
+                    ui.interact(
+                        name_rect,
+                        ui.make_persistent_id(("arch_name_hov", r_idx, &item.inner_path)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(&item.inner_path);
 
                     if !item.is_dir {
                         let sz_rect = Rect::from_min_size(
@@ -3223,41 +3221,47 @@ fn render_archive(
                             Pos2::new(row_rect.max.x - extract_btn_w - 2.0, row_rect.min.y + 2.0),
                             Vec2::new(extract_btn_w, row_h - 4.0),
                         );
-                        ui.allocate_ui_at_rect(btn_rect, |ui| {
-                            if ui
-                                .add_sized(
-                                    Vec2::new(extract_btn_w, row_h - 4.0),
-                                    egui::Button::new(RichText::new("Çıkart").size(9.5).color(c.accent()))
-                                        .fill(c.bg_surface0())
-                                        .stroke(Stroke::new(1.0_f32, c.accent_dim()))
-                                        .rounding(Rounding::same(s.radius_sm)),
-                                )
-                                .on_hover_text(format!("Sadece '{}' dosyasını buraya çıkar", item.inner_path))
-                                .clicked()
-                            {
-                                let arch_p = path.to_string();
-                                let inner_p = item.inner_path.clone();
-                                let out_d = dest_dir.clone();
-                                let tx_bg = tx.clone();
-                                std::thread::spawn(move || {
-                                    match crate::backend::preview::extract_single_archive_entry(&arch_p, &inner_p, &out_d) {
-                                        Ok(saved) => {
-                                            let fname = saved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                                            let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
-                                                success: true,
-                                                message: format!("Dosya çıkarıldı: {}", fname),
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
-                                                success: false,
-                                                message: e,
-                                            });
-                                        }
+                        let btn_resp = ui
+                            .interact(
+                                btn_rect,
+                                ui.make_persistent_id(("arch_ext_btn", r_idx, &item.inner_path)),
+                                Sense::click(),
+                            )
+                            .on_hover_text(format!("Sadece '{}' dosyasını buraya çıkar", item.inner_path));
+                        let btn_fill = if btn_resp.hovered() { c.bg_surface1() } else { c.bg_surface0() };
+                        let btn_stroke = if btn_resp.hovered() { c.accent() } else { c.accent_dim() };
+                        ui.painter().rect_filled(btn_rect, Rounding::same(s.radius_sm), btn_fill);
+                        ui.painter().rect_stroke(btn_rect, Rounding::same(s.radius_sm), Stroke::new(1.0_f32, btn_stroke));
+                        ui.painter().text(
+                            btn_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Çıkart",
+                            FontId::proportional(9.5),
+                            c.accent(),
+                        );
+                        if btn_resp.clicked() {
+                            let arch_p = path.to_string();
+                            let inner_p = item.inner_path.clone();
+                            let out_d = dest_dir.clone();
+                            let tx_bg = tx.clone();
+                            std::thread::spawn(move || {
+                                match crate::backend::preview::extract_single_archive_entry(&arch_p, &inner_p, &out_d) {
+                                    Ok(saved) => {
+                                        let fname = saved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                            success: true,
+                                            message: format!("Dosya çıkarıldı: {}", fname),
+                                        });
                                     }
-                                });
-                            }
-                        });
+                                    Err(e) => {
+                                        let _ = tx_bg.send(crate::app::BackendMsg::ArchiveDone {
+                                            success: false,
+                                            message: e,
+                                        });
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             });

@@ -7966,18 +7966,22 @@ mod tests {
         );
 
         let mut line_seg_count = 0usize;
-        let mut closed_poly_count = 0usize;
+        let mut arrow_text_count = 0usize;
         let mut search_non_black = false;
         fn walk(
             s: &egui::Shape,
             lines: &mut usize,
-            polys: &mut usize,
+            arrows: &mut usize,
             search_ok: &mut bool,
             expected_search: egui::Color32,
         ) {
             match s {
                 egui::Shape::LineSegment { .. } => *lines += 1,
-                egui::Shape::Path(_) => *polys += 1,
+                egui::Shape::Text(ts) => {
+                    if ts.galley.job.text == "-->" {
+                        *arrows += 1;
+                    }
+                }
                 egui::Shape::Rect(rs) => {
                     if rs.fill.r() == expected_search.r()
                         && rs.fill.g() == expected_search.g()
@@ -7990,7 +7994,7 @@ mod tests {
                 }
                 egui::Shape::Vec(v) => {
                     for item in v {
-                        walk(item, lines, polys, search_ok, expected_search);
+                        walk(item, lines, arrows, search_ok, expected_search);
                     }
                 }
                 _ => {}
@@ -7999,24 +8003,28 @@ mod tests {
         let s1 = theme.colors.bg_surface1();
         let expected_search = egui::Color32::from_rgba_unmultiplied(s1.r(), s1.g(), s1.b(), 215);
         for cs in &out.shapes {
-            walk(&cs.shape, &mut line_seg_count, &mut closed_poly_count, &mut search_non_black, expected_search);
+            walk(&cs.shape, &mut line_seg_count, &mut arrow_text_count, &mut search_non_black, expected_search);
         }
-        assert!(line_seg_count >= 16, "Kesintisiz ağaç çizgileri ve açık '>' okları çizilmeli, çizilen={}", line_seg_count);
+        assert!(line_seg_count >= 8, "Kesintisiz '|' dikey ağaç çizgileri çizilmeli, çizilen={}", line_seg_count);
+        assert!(arrow_text_count >= 6, "Sade ASCII '-->' okları çizilmeli, çizilen={}", arrow_text_count);
         assert!(search_non_black, "Arama kutusu aşırı siyah yerine temalı bg_surface1 zeminine sahip olmalı");
     }
 
     #[test]
     fn test_111_grid_ultra_compact_zoom_icon_only_hides_labels() {
-        use crate::state::{AppState, ViewMode};
+        use crate::state::{AppState, ViewMode, MIN_VIEW_SCALE};
         use crate::backend::fs_ops::FileEntry;
         use crate::ui::file_grid::GridHitArea;
 
         let ctx = egui::Context::default();
-        let theme = crate::theme::ThemeEngine::init().active;
+        let mut theme = crate::theme::ThemeEngine::init().active;
+        // rose-dark gibi 160px büyük grid temalarında dahi en küçük ölçeğe inip metinleri gizleyebilmeli!
+        theme.layout.grid_item_size = 160.0;
         let mut st = AppState::new();
         st.view_mode = ViewMode::Grid;
-        st.view_scale = 0.30; // item_size <= 54.0 -> icon-only mode!
         st.nav.current_path = "/tmp/compact_icon_zoom".to_string();
+        st.set_view_scale_for_current_dir(MIN_VIEW_SCALE);
+        assert!((st.view_scale - MIN_VIEW_SCALE).abs() < 0.001, "MIN_VIEW_SCALE ({}) altına kilitlenmemeli, gelen={}", MIN_VIEW_SCALE, st.view_scale);
 
         let dir = FileEntry {
             name: "discord-rofi-fix".to_string(),

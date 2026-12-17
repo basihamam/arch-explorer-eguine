@@ -1002,7 +1002,7 @@ impl ThemeStudioApp {
         let sliders: [(&str, &mut f32, std::ops::RangeInclusive<f32>, bool); 4] = if self.target == StudioTarget::Chooser {
             [
                 ("Seçici UI Ölçeği", &mut self.perf.chooser_ui_scale, 0.75..=1.50, false),
-                ("Seçici Dosya Ölçeği", &mut self.perf.chooser_view_scale, 0.60..=2.00, false),
+                ("Seçici Dosya Ölçeği", &mut self.perf.chooser_view_scale, 0.22..=2.00, false),
                 ("Yazı Boyutu Çarpanı", &mut self.perf.font_scale, 0.80..=1.40, false),
                 ("Seçici Kenar Çubuğu (px)", &mut self.perf.chooser_sidebar_width, 130.0..=340.0, true),
             ]

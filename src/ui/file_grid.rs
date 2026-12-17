@@ -1051,7 +1051,7 @@ fn grid_view(ui: &mut Ui, t: &AexTheme, state: &mut AppState, entries: &[FileEnt
         });
 }
 
-pub const GRID_ICON_ONLY_THRESHOLD: f32 = 54.0;
+pub const GRID_ICON_ONLY_THRESHOLD: f32 = 58.0;
 
 #[inline]
 pub fn is_grid_icon_only(item_size: f32) -> bool {

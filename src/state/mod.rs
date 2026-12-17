@@ -11,6 +11,9 @@ use crate::backend::mounts::BlockDevice;
 
 // ─── Enums ───────────────────────────────────────────────────────────────────
 
+pub const MIN_VIEW_SCALE: f32 = 0.22;
+pub const MAX_VIEW_SCALE: f32 = 3.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ViewMode {
     Grid,
@@ -2738,7 +2741,7 @@ impl AppState {
             drag:      DragState::new(),
 
             view_mode:   ViewMode::Grid,
-            view_scale:  crate::theme::load_saved_view_scale().unwrap_or(1.0).clamp(0.4, 3.0),
+            view_scale:  crate::theme::load_saved_view_scale().unwrap_or(1.0).clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE),
             media_grid_style: crate::theme::load_saved_media_grid_style().unwrap_or(MediaGridStyle::NemoGrid),
             needs_reload: true,
 
@@ -2843,7 +2846,7 @@ impl AppState {
                 app_state.view_mode = vm;
             }
             if let Some(vs) = sess.view_scale {
-                app_state.view_scale = vs.clamp(0.4, 3.0);
+                app_state.view_scale = vs.clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE);
             }
             if let Some(mgs) = sess.media_grid_style {
                 app_state.media_grid_style = mgs;
@@ -2945,7 +2948,7 @@ impl AppState {
             self.view_mode = vm;
         }
         if let Some(vs) = sess.view_scale {
-            self.view_scale = vs.clamp(0.4, 3.0);
+            self.view_scale = vs.clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE);
         }
         if let Some(mgs) = sess.media_grid_style {
             self.media_grid_style = mgs;
@@ -3098,7 +3101,7 @@ impl AppState {
 
         if self.file_chooser.is_some() {
             let mode = PerfSettings::parse_view_mode_str(&self.perf_settings.chooser_view_mode);
-            let scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
+            let scale = self.perf_settings.chooser_view_scale.clamp(MIN_VIEW_SCALE, 2.0);
             let mgs = PerfSettings::parse_media_grid_style_str(&self.perf_settings.chooser_media_grid_style);
             self.view_mode = mode.clone();
             self.view_scale = scale;
@@ -3495,7 +3498,7 @@ impl AppState {
             if let Some(vs) = tab.view_scale {
                 self.view_scale = vs;
             } else if self.file_chooser.is_some() {
-                self.view_scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
+                self.view_scale = self.perf_settings.chooser_view_scale.clamp(MIN_VIEW_SCALE, 2.0);
             } else if let Some(&saved_scale) = self.dir_view_scales.get(key) {
                 self.view_scale = saved_scale;
             } else {
@@ -3671,7 +3674,7 @@ impl AppState {
             if let Some(vs) = tab.view_scale {
                 self.view_scale = vs;
             } else if self.file_chooser.is_some() {
-                self.view_scale = self.perf_settings.chooser_view_scale.clamp(0.45, 2.0);
+                self.view_scale = self.perf_settings.chooser_view_scale.clamp(MIN_VIEW_SCALE, 2.0);
             } else if let Some(&saved_scale) = self.dir_view_scales.get(key) {
                 self.view_scale = saved_scale;
             } else {
@@ -3936,11 +3939,11 @@ impl AppState {
     }
 
     pub fn set_view_scale_for_current_dir(&mut self, scale: f32) {
-        let clamped = scale.clamp(0.4, 3.0);
+        let clamped = scale.clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE);
         self.view_scale = clamped;
         self.tabs.active_mut().view_scale = Some(clamped);
         if self.is_independent_chooser() {
-            self.perf_settings.chooser_view_scale = clamped.clamp(0.45, 2.0);
+            self.perf_settings.chooser_view_scale = clamped.clamp(MIN_VIEW_SCALE, 2.0);
             self.save_perf_settings();
             return;
         }
